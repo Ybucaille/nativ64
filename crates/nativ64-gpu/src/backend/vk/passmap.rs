@@ -807,7 +807,15 @@ impl VkBackend<'_> {
                     // SAFETY: committed title memory.
                     let b = unsafe { std::slice::from_raw_parts(address as *const u8, n as usize) };
                     let z = b.iter().filter(|&&x| x != 0).count();
-                    format!("{head} (title memory: nonzero bytes {z}/{n})")
+                    let up = format!(
+                        "uploads {} hash {:?} seen {} submission {} layout {}",
+                        t.uploads,
+                        t.uploaded,
+                        t.seen,
+                        self.tex.submission,
+                        t.layout.as_ref().map_or(0, |l| l.size)
+                    );
+                    format!("{head} (title memory: nonzero bytes {z}/{n}; {up})")
                 } else {
                     format!("{head} (title memory not readable)")
                 }
