@@ -103,6 +103,13 @@ pub struct Gpu {
     /// memory can be exported as a dma-buf (the xmem pool on drivers that refuse host imports
     /// of shared memory, see `pool`).
     pub(super) dma_buf: Option<khr::external_memory_fd::Device>,
+    /// Sparse buffers can be bound on the queue (`sparseBinding`, `sparseResidencyBuffer`, the
+    /// queue family flag): a pool range over scattered slots is then one device range.
+    pub(super) sparse: bool,
+    /// The queue sparse binds go to when the main family cannot bind (its own family).
+    pub(super) sparse_queue: Option<Mutex<vk::Queue>>,
+    /// The chunk memory type sparse buffers bind to (None: they cannot), found on first use.
+    pub(super) sparse_ty: std::sync::OnceLock<Option<u32>>,
     /// The persistent pipeline cache (`persist_pipelines`), if the run keeps one.
     cache: Option<PipelineCache>,
     /// Command pool, buffer and fence `submit_once` reuses (created on first use).
@@ -383,6 +390,14 @@ impl Gpu {
                 let memory_budget = have_exts
                     .iter()
                     .any(|e| e.extension_name_as_c_str() == Ok(memory_budget::NAME));
+                let sparse_family = Self::sparse_family(&instance, phys, queue_family);
+                let sparse = have.core.sparse_binding != 0
+                    && have.core.sparse_residency_buffer != 0
+                    && sparse_family.is_some();
+                // SAFETY: the family was asked for at device creation.
+                let sparse_queue = sparse_family
+                    .filter(|&f| sparse && f != queue_family)
+                    .map(|f| Mutex::new(unsafe { device.get_device_queue(f, 0) }));
                 let dma_buf = super::pool::dma_buf_offered(&have_exts)
                     .then(|| khr::external_memory_fd::Device::new(&instance, &device));
                 caps.conservative = have_exts
@@ -399,6 +414,9 @@ impl Gpu {
                     subgroups,
                     memory_budget,
                     dma_buf,
+                    sparse,
+                    sparse_queue,
+                    sparse_ty: std::sync::OnceLock::new(),
                     device,
                     ext_host,
                     queue: Mutex::new(queue),
@@ -477,15 +495,38 @@ impl Gpu {
     }
 
     /// The device and whether `VK_KHR_swapchain` was enabled on it.
+    /// A queue family that binds sparse memory: `family` when it does, else one of its own.
+    fn sparse_family(instance: &Instance, phys: vk::PhysicalDevice, family: u32) -> Option<u32> {
+        // SAFETY: a query on a physical device of this instance.
+        let qs = unsafe { instance.get_physical_device_queue_family_properties(phys) };
+        let can = |i: usize| {
+            qs.get(i)
+                .is_some_and(|q| q.queue_flags.contains(vk::QueueFlags::SPARSE_BINDING))
+        };
+        if can(family as usize) {
+            Some(family)
+        } else {
+            (0..qs.len()).find(|&i| can(i)).map(|i| i as u32)
+        }
+    }
+
     fn create_device(
         instance: &Instance,
         phys: vk::PhysicalDevice,
         family: u32,
     ) -> Result<(Device, bool)> {
         let prio = [1.0f32];
-        let qi = [vk::DeviceQueueCreateInfo::default()
+        let mut qi = vec![vk::DeviceQueueCreateInfo::default()
             .queue_family_index(family)
             .queue_priorities(&prio)];
+        // a family of its own for sparse binding (RADV): one queue of it to bind on
+        if let Some(sf) = Self::sparse_family(instance, phys, family).filter(|&f| f != family) {
+            qi.push(
+                vk::DeviceQueueCreateInfo::default()
+                    .queue_family_index(sf)
+                    .queue_priorities(&prio),
+            );
+        }
         // Everything `missing` checked, plus the optional features the pipelines use when they
         // are there (clip distances, sample shading, wireframe, depth bounds, anisotropy,
         // geometry shaders, vertex and fragment stores and atomics).
@@ -506,7 +547,10 @@ impl Gpu {
             .geometry_shader(have_f.core.geometry_shader != 0)
             .multi_draw_indirect(have_f.core.multi_draw_indirect != 0)
             .draw_indirect_first_instance(have_f.core.draw_indirect_first_instance != 0);
+        let sparse_ok = have_f.core.sparse_binding != 0 && have_f.core.sparse_residency_buffer != 0;
         let core = core
+            .sparse_binding(sparse_ok)
+            .sparse_residency_buffer(sparse_ok)
             .vertex_pipeline_stores_and_atomics(have_f.core.vertex_pipeline_stores_and_atomics != 0)
             .fragment_stores_and_atomics(have_f.core.fragment_stores_and_atomics != 0);
         let mut f11 = vk::PhysicalDeviceVulkan11Features::default().shader_draw_parameters(true);
