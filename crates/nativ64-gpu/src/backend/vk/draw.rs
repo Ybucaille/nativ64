@@ -903,7 +903,7 @@ impl<'g> VkBackend<'g> {
         let mem = &mut self.draw.mem;
         let list = &self.draw.list;
         let block = rootblock::fill(&built.rows, &list.root, view_table, &mut |a| {
-            let m = mem.translate(a, 1)?;
+            let m = mem.translate_unsized(a)?;
             Some((m.address, mem.reach(a)))
         })
         .map_err(|e| match e {

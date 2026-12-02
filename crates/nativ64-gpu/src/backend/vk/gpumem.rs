@@ -644,6 +644,20 @@ impl<'g> GpuMemory<'g> {
         Some(Some(()))
     }
 
+    /// Device side of a pointer a shader gets with no size (a root descriptor): the memory is
+    /// imported from `va` to the end of its committed run, at most `WINDOW`, not just the byte
+    /// under it. Pages the title has not touched yet are otherwise left out of the import, and
+    /// a shader writing through the pointer into them faults the GPU past the end of the import.
+    /// Falls back to the byte when the longer range cannot be imported.
+    pub fn translate_unsized(&mut self, va: u64) -> Option<Mapped> {
+        let ahead = usize::try_from(va)
+            .ok()
+            .and_then(|at| self.run_around(at).map(|(_, end)| end.saturating_sub(at)))
+            .map_or(1, |n| n.clamp(1, WINDOW));
+        self.translate(va, ahead as u64)
+            .or_else(|| self.translate(va, 1))
+    }
+
     /// The bytes imported from title address `va` on, in the import holding it (0 if none):
     /// how far a shader may read from its device address.
     pub fn reach(&self, va: u64) -> u64 {
