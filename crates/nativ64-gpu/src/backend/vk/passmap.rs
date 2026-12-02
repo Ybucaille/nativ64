@@ -46,6 +46,8 @@ const BUFFER_CAP: u64 = 1 << 20;
 /// per sample would pass the device's allocation limit.
 const CHUNK: u64 = 32 << 20;
 const DIMENSION_BUFFER: u32 = 1;
+/// Slots of a root table a full pass shows.
+const TABLE_SLOTS: u64 = 24;
 /// Words of a buffer a full pass dumps.
 const DUMP_WORDS: usize = 256;
 
@@ -73,6 +75,13 @@ fn parse_hashes(text: &str) -> Vec<String> {
         .filter(|w| w.len() >= 6 && w.bytes().all(|b| b.is_ascii_hexdigit()))
         .map(str::to_ascii_lowercase)
         .collect()
+}
+
+/// A view without the bulk of its description.
+fn short(v: &View) -> String {
+    let mut t = format!("{v:?}");
+    t.truncate(160);
+    t
 }
 
 /// Whether the arm file holds the word `only`.
@@ -409,6 +418,36 @@ fn is_draw(c: &Command) -> bool {
 }
 
 impl VkBackend<'_> {
+    /// The raw words and the view of the first slots of each root table a whole pass uses, and
+    /// where its constants lie: a bindless shader names its buffers through them.
+    fn table_words(&mut self) -> String {
+        let args = self.draw.list.croot.clone();
+        let mut out = format!("\n  constants {:?}", args.constants);
+        for (&i, &base) in &args.tables {
+            for k in 0..TABLE_SLOTS {
+                let at = base + 32 * k;
+                let page = at & !4095;
+                let ok = *self.pm.pages.entry(page).or_insert_with(|| readable(page));
+                if !ok {
+                    let _ = write!(out, "\n  table {i} +{k}: not readable");
+                    break;
+                }
+                // SAFETY: a readable page; a slot is 32 bytes at a 32 byte alignment.
+                let w: [u32; 8] = unsafe { (at as *const [u32; 8]).read_unaligned() };
+                if w == [0; 8] {
+                    continue;
+                }
+                let hex: Vec<String> = w.iter().map(|x| format!("{x:08x}")).collect();
+                let _ = write!(out, "\n  table {i} +{k}: {}", hex.join(" "));
+                if let Some(v) = view(at) {
+                    let place = self.place_of(&v, false);
+                    let _ = write!(out, " view {:?} place {place:?}", short(&v));
+                }
+            }
+        }
+        out
+    }
+
     fn bound_pipeline(&self) -> Option<&'static PipelineData> {
         let p = self.draw.list.pipeline;
         // SAFETY: the pointer was recorded from a live pipeline object of ours.
@@ -1043,10 +1082,15 @@ impl VkBackend<'_> {
             Command::Dispatch { .. } | Command::ExecuteIndirect { .. }
         ) {
             let p = self.describe_bound_pipeline();
-            if self.pm.full_hashes.iter().any(|h| p.contains(h.as_str())) {
+            let whole = self.pm.full_hashes.iter().any(|h| p.contains(h.as_str()));
+            if whole {
                 self.pm.full.insert(number);
             }
             let _ = write!(head, " pipeline {p}");
+            if whole {
+                let t = self.table_words();
+                head.push_str(&t);
+            }
         }
         self.pm.text(format!("pass {number} {head}"));
         if let (Command::Dispatch { .. }, Some(pd), true) = (c, pd, operands.is_empty()) {
