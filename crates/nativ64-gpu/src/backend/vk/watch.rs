@@ -463,6 +463,52 @@ mod tests {
         unmap(a, 8);
     }
 
+    /// A view of device-memory pool pages (a dma-buf mapping): whether the watch registers it and
+    /// sees CPU writes. Printed, not asserted: the pool falls back to hashing when it does not.
+    #[test]
+    fn a_dma_buf_view_of_the_pool_is_watched_or_refused() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(g) = super::super::tests::gpu_or_skip() else {
+            return;
+        };
+        if !g.can_export_pool() {
+            println!("skipped: no dma-buf export");
+            return;
+        }
+        let chunk = g.pool_chunk(1 << 20).unwrap();
+        // SAFETY: a fixed view of the chunk in a reservation of this test.
+        let a = unsafe {
+            let a = libc::mmap(
+                std::ptr::null_mut(),
+                1 << 20,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                chunk.fd,
+                0,
+            );
+            assert_ne!(a, libc::MAP_FAILED);
+            a as usize
+        };
+        let run = (a, a + (1 << 20));
+        if !watch(run) {
+            println!("dma-buf view: write watch refused");
+        } else {
+            let mut c = Cursor::default();
+            let first = written(run, &mut c);
+            let again = written(run, &mut c);
+            // SAFETY: inside the view.
+            unsafe { *((a + 5 * PAGE) as *mut u8) = 9 };
+            let after = written(run, &mut c);
+            let page = written((a + 5 * PAGE, a + 6 * PAGE), &mut Cursor::default());
+            let quiet = written((a + 9 * PAGE, a + 10 * PAGE), &mut c);
+            println!(
+                "dma-buf view: first {first:?} again {again:?} after write {after:?} page {page:?} other page {quiet:?}"
+            );
+        }
+        unmap(a, 256);
+        g.free_pool_chunk(chunk);
+    }
+
     #[test]
     fn a_read_by_the_kernel_into_a_page_is_a_write() {
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());

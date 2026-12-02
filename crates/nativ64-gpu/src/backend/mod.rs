@@ -120,6 +120,33 @@ fn save_at_exit(gpu: &'static vk::Gpu) {
     }
 }
 
+/// Whether this run uses the Vulkan backend (a window, a dump directory or `vulkan` forced).
+pub(crate) fn vulkan_wanted() -> bool {
+    let backend = std::env::var("NATIV64_GPU_BACKEND");
+    backend.as_deref() != Ok("null")
+        && (backend.as_deref() == Ok("vulkan")
+            || dump_dir().is_some()
+            || main_window().and_then(window_surface).is_some())
+}
+
+/// The run's Vulkan device, opened on first use (by the backend or by the xmem pool, which
+/// needs it before the backend does) and never dropped.
+pub(crate) fn shared_gpu() -> Option<&'static vk::Gpu> {
+    static GPU: OnceLock<Option<&'static vk::Gpu>> = OnceLock::new();
+    *GPU.get_or_init(|| match vk::Gpu::open() {
+        Ok(mut gpu) => {
+            gpu.persist_pipelines();
+            let gpu: &'static vk::Gpu = Box::leak(Box::new(gpu));
+            save_at_exit(gpu);
+            Some(gpu)
+        }
+        Err(e) => {
+            eprintln!("nativ64-gpu: no Vulkan ({e})");
+            None
+        }
+    })
+}
+
 /// The backend for this run, and whether to choose again at the next call.
 fn select() -> (Box<dyn Backend>, bool) {
     let null = |retry| (Box::new(NullBackend::default()) as Box<dyn Backend>, retry);
@@ -133,8 +160,8 @@ fn select() -> (Box<dyn Backend>, bool) {
     if !has_window && dump.is_none() && !forced {
         return null(true);
     }
-    match vk::Gpu::open() {
-        Ok(mut gpu) => {
+    match shared_gpu() {
+        Some(gpu) => {
             eprintln!(
                 "nativ64-gpu: Vulkan backend on {} ({})",
                 gpu.name(),
@@ -146,17 +173,14 @@ fn select() -> (Box<dyn Backend>, bool) {
                     "headless"
                 }
             );
-            gpu.persist_pipelines();
-            let gpu: &'static vk::Gpu = Box::leak(Box::new(gpu));
-            save_at_exit(gpu);
             let mut b = vk::VkBackend::new(gpu);
             if let Some(d) = dump {
                 b.set_dump_dir(d);
             }
             (Box::new(VulkanBackend(b, Default::default())), false)
         }
-        Err(e) => {
-            eprintln!("nativ64-gpu: no Vulkan ({e}); null backend");
+        None => {
+            eprintln!("nativ64-gpu: null backend");
             null(false)
         }
     }

@@ -26,6 +26,7 @@ mod parallel;
 mod passmap;
 mod pipecache;
 mod pipeline;
+pub(crate) mod pool;
 #[cfg(test)]
 mod pool_chunks_probe;
 #[cfg(test)]

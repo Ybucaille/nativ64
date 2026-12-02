@@ -74,13 +74,15 @@ pub(super) enum Count {
     MeshMemory,
     MeshTarget,
     MeshState,
+    /// Spans of device-memory pool pages made for the GPU (no driver call).
+    PoolSpans,
 }
 
 const PHASES: [&str; 17] = [
     "sync", "watch", "hash", "upload", "record", "dump", "image", "descr", "syncrec", "hostup",
     "placedup", "begin", "views", "import", "cmds", "disp", "mesh",
 ];
-const COUNTS: [&str; 23] = [
+const COUNTS: [&str; 24] = [
     "looked",
     "skipped",
     "scan_none",
@@ -104,10 +106,11 @@ const COUNTS: [&str; 23] = [
     "mesh_memory_skips",
     "mesh_target_skips",
     "mesh_state_skips",
+    "pool_spans",
 ];
 
 static NANOS: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
-static COUNT: [AtomicU64; 23] = [const { AtomicU64::new(0) }; 23];
+static COUNT: [AtomicU64; 24] = [const { AtomicU64::new(0) }; 24];
 
 pub(super) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

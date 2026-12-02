@@ -8,6 +8,7 @@
 //! slots are reused. At most `MAX_PHYSICAL_PAGES` pages are outstanding. The attributes are
 //! recorded by no one: all pages are the same ordinary host memory.
 
+use crate::backend::vk::pool::PoolChunk;
 use nativ64::api_ms_win_core_memory::Placement;
 // Keep memory queries consistent with the console profile the title is told about.
 use nativ64::output::console;
@@ -113,8 +114,14 @@ const MAX_PHYSICAL_PAGES: usize = 1 << 18;
 
 #[derive(Default)]
 struct PhysicalPool {
-    /// The memfd, created on first use.
+    /// The memfd, created on first use (None when the pool lives in Vulkan device memory).
     fd: Option<libc::c_int>,
+    /// Device memory the slots live in instead of the memfd (`backend::vk::pool`): chunk `c`
+    /// holds slots `c * CHUNK_SLOTS ..`. Empty with a memfd pool.
+    chunks: Vec<PoolChunk>,
+    /// Free slots of the chunks, as runs (a run never crosses a chunk).
+    free_runs: FreeRuns,
+
     /// Pages the file spans (slots ever handed out).
     spanned: usize,
     free: Vec<usize>,
@@ -191,8 +198,229 @@ pub struct MapStats {
     pub allocs: [u64; 4],
 }
 
-/// Slots of one chunk of the planned chunked import (256 MiB): a device range cannot cross it.
+/// Slots of one chunk of device memory (256 MiB, below the allocation limit of every driver
+/// seen): a device range cannot cross it.
 const CHUNK_SLOTS: usize = 4096;
+
+/// Whether the pool lives in Vulkan device memory (set once, when the backing is chosen).
+static CHUNKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the pool slots live in device memory: GPU addresses of pool pages are then
+/// `pool_span`s, not host imports.
+pub fn chunked() -> bool {
+    CHUNKED.load(Ordering::Acquire)
+}
+
+/// Free slots as runs of consecutive slots, `start -> length`. Runs never merge across a chunk
+/// boundary, so a run is always one device range. Allocation is best fit (the smallest run that
+/// holds the request, from its start): the slots of a request are consecutive when any run can
+/// hold them, which keeps a buffer the title lays over several pages one device range.
+#[derive(Default, Debug)]
+struct FreeRuns {
+    runs: std::collections::BTreeMap<usize, usize>,
+}
+
+impl FreeRuns {
+    /// All slots of chunk `c` are free.
+    fn add_chunk(&mut self, c: usize) {
+        self.runs.insert(c * CHUNK_SLOTS, CHUNK_SLOTS);
+    }
+
+    /// `n` consecutive free slots (best fit); None when no run holds `n`.
+    fn take(&mut self, n: usize) -> Option<usize> {
+        let (&start, &len) = self
+            .runs
+            .iter()
+            .filter(|&(_, &l)| l >= n)
+            .min_by_key(|&(&s, &l)| (l, s))?;
+        self.runs.remove(&start);
+        if len > n {
+            self.runs.insert(start + n, len - n);
+        }
+        Some(start)
+    }
+
+    /// The start and length of the longest run, at most `max` slots of it taken.
+    fn take_longest(&mut self, max: usize) -> Option<(usize, usize)> {
+        let (&start, &len) = self.runs.iter().max_by_key(|&(&s, &l)| (l.min(max), !s))?;
+        let n = len.min(max);
+        self.take_at(start, n).map(|s| (s, n))
+    }
+
+    fn take_at(&mut self, start: usize, n: usize) -> Option<usize> {
+        let len = self.runs.remove(&start)?;
+        if len > n {
+            self.runs.insert(start + n, len - n);
+        }
+        Some(start)
+    }
+
+    /// Gives `slot` back, merging with the free neighbours of its chunk.
+    fn free(&mut self, slot: usize) {
+        let (mut start, mut len) = (slot, 1);
+        if !slot.is_multiple_of(CHUNK_SLOTS) {
+            if let Some((&ps, &pl)) = self.runs.range(..slot).next_back() {
+                if ps + pl == slot {
+                    self.runs.remove(&ps);
+                    start = ps;
+                    len += pl;
+                }
+            }
+        }
+        if !(slot + 1).is_multiple_of(CHUNK_SLOTS) {
+            if let Some(nl) = self.runs.remove(&(slot + 1)) {
+                len += nl;
+            }
+        }
+        self.runs.insert(start, len);
+    }
+
+    fn total(&self) -> usize {
+        self.runs.values().sum()
+    }
+}
+
+/// The device range of consecutive pool pages (see `pool_span`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PoolSpan {
+    /// The address is not in a page of a device-memory pool.
+    NotPool,
+    /// Pool pages, but the range is unmapped in part or its pages are not consecutive slots of
+    /// one chunk: no single device range.
+    Broken,
+    /// The longest run of pages around the range that view consecutive slots of one chunk (at
+    /// most one `SPAN_BAND` each side of the range's own band): its host addresses, the buffer,
+    /// and the device address of `start`.
+    Span {
+        start: usize,
+        end: usize,
+        buffer: ash::vk::Buffer,
+        address: u64,
+    },
+}
+
+/// Spans are cut at multiples of this (host addresses), unless the range itself crosses.
+const SPAN_BAND: usize = 64 << 20;
+
+/// Where `at..end` lies on the device when the pool is in device memory.
+pub fn pool_span(at: usize, end: usize) -> PoolSpan {
+    let p = pool().lock().unwrap_or_else(|e| e.into_inner());
+    span_in(&p, at, end)
+}
+
+fn span_in(p: &PhysicalPool, at: usize, end: usize) -> PoolSpan {
+    if p.chunks.is_empty() {
+        return PoolSpan::NotPool;
+    }
+    let first = at & !(PHYSICAL_PAGE - 1);
+    let Some(&base) = p.views.get(&first) else {
+        return PoolSpan::NotPool;
+    };
+    let chunk = base / CHUNK_SLOTS;
+    let next = |a: usize, s: usize| p.views.get(&a).is_some_and(|&v| v == s);
+    // the access itself
+    let mut last = first;
+    let mut a = first;
+    while a + PHYSICAL_PAGE < end {
+        let s = base + (a - first) / PHYSICAL_PAGE + 1;
+        if !next(a + PHYSICAL_PAGE, s) || s / CHUNK_SLOTS != chunk {
+            return PoolSpan::Broken;
+        }
+        a += PHYSICAL_PAGE;
+        last = a;
+    }
+    // grown over the neighbours inside its band
+    let band_lo = at & !(SPAN_BAND - 1);
+    let band_hi = band_lo + SPAN_BAND;
+    let (mut lo, mut lo_slot) = (first, base);
+    while lo > band_lo
+        && !lo_slot.is_multiple_of(CHUNK_SLOTS)
+        && next(lo - PHYSICAL_PAGE, lo_slot - 1)
+    {
+        lo -= PHYSICAL_PAGE;
+        lo_slot -= 1;
+    }
+    let (mut hi, mut hi_slot) = (last, base + (last - first) / PHYSICAL_PAGE);
+    while hi + PHYSICAL_PAGE < band_hi
+        && (hi_slot + 1) % CHUNK_SLOTS != 0
+        && next(hi + PHYSICAL_PAGE, hi_slot + 1)
+    {
+        hi += PHYSICAL_PAGE;
+        hi_slot += 1;
+    }
+    let c = &p.chunks[chunk];
+    PoolSpan::Span {
+        start: lo,
+        end: hi + PHYSICAL_PAGE,
+        buffer: c.buffer,
+        address: c.address + ((lo_slot % CHUNK_SLOTS) * PHYSICAL_PAGE) as u64,
+    }
+}
+
+/// Picks where the pool lives: device memory when the run has a Vulkan device whose driver
+/// refuses to import shared memory but exports device memory as dma-bufs; else the memfd.
+/// `NATIV64_XMEM_POOL` = `memfd` or `vulkan` forces one.
+fn choose_vulkan_pool() -> Option<&'static crate::backend::vk::Gpu> {
+    let mode = std::env::var("NATIV64_XMEM_POOL").unwrap_or_default();
+    if mode == "memfd" {
+        return None;
+    }
+    let forced = mode == "vulkan";
+    if !forced && !crate::backend::vulkan_wanted() {
+        return None;
+    }
+    let gpu = crate::backend::shared_gpu()?;
+    if !forced && gpu.imports_shared_memory() {
+        return None;
+    }
+    if !gpu.can_export_pool() {
+        eprintln!("nativ64-gpu: xmem pool stays in a memfd (no dma-buf export of host memory)");
+        return None;
+    }
+    eprintln!(
+        "nativ64-gpu: xmem pool in Vulkan device memory ({} MiB chunks): the driver does not          import shared memory",
+        (CHUNK_SLOTS * PHYSICAL_PAGE) >> 20
+    );
+    Some(gpu)
+}
+
+/// Takes `n` slots from the device-memory pool: consecutive when a free run (or a new chunk)
+/// holds them, else the longest runs available.
+fn take_chunk_slots(p: &mut PhysicalPool, n: usize) -> Option<Vec<usize>> {
+    let gpu = choose_vulkan_pool_gpu()?;
+    let mut out = Vec::with_capacity(n);
+    while out.len() < n {
+        let want = (n - out.len()).min(CHUNK_SLOTS);
+        let start = match p.free_runs.take(want) {
+            Some(s) => Some((s, want)),
+            None => match gpu.pool_chunk(CHUNK_SLOTS * PHYSICAL_PAGE) {
+                Ok(c) => {
+                    p.chunks.push(c);
+                    p.spanned = p.chunks.len() * CHUNK_SLOTS;
+                    p.free_runs.add_chunk(p.chunks.len() - 1);
+                    p.free_runs.take(want).map(|s| (s, want))
+                }
+                Err(e) => {
+                    eprintln!("nativ64-gpu: xmem pool chunk: {e}");
+                    p.free_runs.take_longest(want)
+                }
+            },
+        };
+        let Some((s, k)) = start else {
+            for &s in &out {
+                p.free_runs.free(s);
+            }
+            return None;
+        };
+        out.extend(s..s + k);
+    }
+    Some(out)
+}
+
+fn choose_vulkan_pool_gpu() -> Option<&'static crate::backend::vk::Gpu> {
+    static G: OnceLock<Option<&'static crate::backend::vk::Gpu>> = OnceLock::new();
+    *G.get_or_init(choose_vulkan_pool)
+}
 
 /// What the GPU asked of pool memory since the last `take_access_stats`: ranges, and those
 /// whose pages view consecutive slots of one chunk.
@@ -360,7 +588,9 @@ fn map_physical(address: *mut c_void, n: usize, pages: *const usize) -> bool {
             None => return false,
         }
     }
-    let Some(fd) = p.fd else { return false };
+    if p.fd.is_none() && p.chunks.is_empty() {
+        return false;
+    }
     // Inside one reservation, and reported committed from now on.
     let protect = view_protect(base);
     if nativ64::api_ms_win_core_memory::mark_mapped(base, len, protect).is_err() {
@@ -388,8 +618,11 @@ fn map_physical(address: *mut c_void, n: usize, pages: *const usize) -> bool {
         let run = 1 + slots[i + 1..]
             .iter()
             .zip(1..)
-            .take_while(|&(s, k)| *s == slots[i] + k)
+            .take_while(|&(s, k)| *s == slots[i] + k && slots_follow(&p, *s - 1))
             .count();
+        let Some((fd, offset)) = slot_file(&p, slots[i]) else {
+            return false;
+        };
         // SAFETY: replaces pages of a reservation the table owns with a view of the pool file.
         let m = unsafe {
             libc::mmap(
@@ -398,7 +631,7 @@ fn map_physical(address: *mut c_void, n: usize, pages: *const usize) -> bool {
                 host_prot(protect),
                 libc::MAP_SHARED | libc::MAP_FIXED,
                 fd,
-                (slots[i] * PHYSICAL_PAGE) as libc::off_t,
+                offset as libc::off_t,
             )
         };
         if m == libc::MAP_FAILED {
@@ -407,6 +640,22 @@ fn map_physical(address: *mut c_void, n: usize, pages: *const usize) -> bool {
         i += run;
     }
     true
+}
+
+/// The file and offset a view of `slot` maps: the memfd, or the dma-buf of the slot's chunk.
+fn slot_file(p: &PhysicalPool, slot: usize) -> Option<(libc::c_int, usize)> {
+    match p.fd {
+        Some(fd) => Some((fd, slot * PHYSICAL_PAGE)),
+        None => p
+            .chunks
+            .get(slot / CHUNK_SLOTS)
+            .map(|c| (c.fd, (slot % CHUNK_SLOTS) * PHYSICAL_PAGE)),
+    }
+}
+
+/// Whether slots `a` and `a + 1` follow each other in their file (never across a chunk).
+fn slots_follow(p: &PhysicalPool, a: usize) -> bool {
+    p.fd.is_some() || !(a + 1).is_multiple_of(CHUNK_SLOTS)
 }
 
 /// Protection a new view at `base` takes: the reservation's, or read/write.
@@ -506,7 +755,9 @@ pub fn alias_pages(dst: usize, src: &[usize]) -> bool {
         return false;
     }
     let mut p = pool().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(fd) = p.fd else { return false };
+    if p.fd.is_none() && p.chunks.is_empty() {
+        return false;
+    }
     let mut slots = Vec::with_capacity(n);
     for &a in src {
         match p.views.get(&a) {
@@ -520,6 +771,9 @@ pub fn alias_pages(dst: usize, src: &[usize]) -> bool {
     }
     forget_views(&mut p, dst, n, Unview::Tile);
     for (i, &s) in slots.iter().enumerate() {
+        let Some((fd, offset)) = slot_file(&p, s) else {
+            return false;
+        };
         // SAFETY: replaces pages of a reservation the table owns with a view of the pool file.
         let m = unsafe {
             libc::mmap(
@@ -528,7 +782,7 @@ pub fn alias_pages(dst: usize, src: &[usize]) -> bool {
                 host_prot(protect),
                 libc::MAP_SHARED | libc::MAP_FIXED,
                 fd,
-                (s * PHYSICAL_PAGE) as libc::off_t,
+                offset as libc::off_t,
             )
         };
         if m == libc::MAP_FAILED {
@@ -683,6 +937,9 @@ pub unsafe fn copy_skipping_holes(at: usize, len: usize) -> Option<Vec<u8>> {
 pub fn pool_usage() -> (u64, u64) {
     let p = pool().lock().unwrap_or_else(|e| e.into_inner());
     let held = (p.in_use * PHYSICAL_PAGE) as u64;
+    if !p.chunks.is_empty() {
+        return (held, (p.chunks.len() * CHUNK_SLOTS * PHYSICAL_PAGE) as u64);
+    }
     let Some(fd) = p.fd else { return (held, 0) };
     // SAFETY: fstat on the pool's own descriptor into a zeroed struct.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -831,6 +1088,15 @@ pub fn pool_breakdown() -> String {
     // 0 viewed, 1..=4 unviewed by `Unview`, 5 never mapped, 6 free
     let (fd, kind, slots) = {
         let mut p = pool().lock().unwrap_or_else(|e| e.into_inner());
+        if !p.chunks.is_empty() {
+            return format!(
+                "pool in device memory: {} chunks of {} MiB, {} slots held, {} free",
+                p.chunks.len(),
+                (CHUNK_SLOTS * PHYSICAL_PAGE) >> 20,
+                p.live.len(),
+                p.free_runs.total()
+            );
+        }
         let Some(fd) = p.fd else {
             return String::from("pool empty");
         };
@@ -899,6 +1165,16 @@ fn take_physical_pages(n: usize) -> Option<Vec<usize>> {
     let mut p = pool().lock().unwrap_or_else(|e| e.into_inner());
     if n == 0 || n > MAX_PHYSICAL_PAGES - p.in_use {
         return None;
+    }
+    if p.fd.is_none() && p.chunks.is_empty() && choose_vulkan_pool_gpu().is_some() {
+        CHUNKED.store(true, Ordering::Release);
+    }
+    if chunked() {
+        let pages = take_chunk_slots(&mut p, n)?;
+        p.in_use += n;
+        ALLOCS[alloc_bucket(n)].fetch_add(1, Ordering::Relaxed);
+        p.live.extend(pages.iter().copied());
+        return Some(pages);
     }
     if p.fd.is_none() {
         // SAFETY: plain syscall with a NUL-terminated name.
@@ -1106,7 +1382,9 @@ nativ64::win32! {
         for &number in std::slice::from_raw_parts(pages, n) {
             let Some(slot) = live_slot(&p, number) else { continue };
             p.live.remove(&slot);
-            p.free.push(slot);
+            if !chunked() {
+                p.free.push(slot);
+            }
             p.in_use -= 1;
             p.unviewed.remove(&slot);
             let views = p.mapped.remove(&slot).unwrap_or_default();
@@ -1123,7 +1401,15 @@ nativ64::win32! {
                 );
                 nativ64::api_ms_win_core_memory::note_change(a, PHYSICAL_PAGE);
             }
-            if let Some(fd) = p.fd {
+            if let Some(c) = p.chunks.get(slot / CHUNK_SLOTS) {
+                // Reused slots start zeroed (a chunk is never punched: it is device memory).
+                std::ptr::write_bytes(
+                    c.ptr.add((slot % CHUNK_SLOTS) * PHYSICAL_PAGE),
+                    0,
+                    PHYSICAL_PAGE,
+                );
+                p.free_runs.free(slot);
+            } else if let Some(fd) = p.fd {
                 // Reused slots start zeroed.
                 libc::fallocate(
                     fd,
@@ -1236,6 +1522,84 @@ mod tests {
     use super::*;
 
     const RW: u32 = 0x04;
+
+    #[test]
+    fn free_runs_best_fit_and_merge_within_a_chunk() {
+        let mut f = FreeRuns::default();
+        f.add_chunk(0);
+        f.add_chunk(1);
+        // from the start of the smallest run that holds the request
+        assert_eq!(f.take(10), Some(0));
+        assert_eq!(f.take(10), Some(10));
+        // a fragment is filled before a whole chunk is split
+        f.free(10);
+        f.free(11);
+        assert_eq!(f.take(2), Some(10));
+        assert_eq!(f.take(CHUNK_SLOTS), Some(CHUNK_SLOTS));
+        // the last slot of chunk 0 and the first of chunk 1 never merge
+        f.free(CHUNK_SLOTS - 1);
+        f.free(CHUNK_SLOTS);
+        assert_eq!(f.runs.get(&(CHUNK_SLOTS - 1)), Some(&1));
+        assert_eq!(f.runs.get(&CHUNK_SLOTS), Some(&1));
+        // too long for any run: nothing, then the longest available
+        assert_eq!(f.take(CHUNK_SLOTS), None);
+        assert_eq!(f.take_longest(3), Some((20, 3)));
+        assert_eq!(f.total(), CHUNK_SLOTS - 23 + 2);
+    }
+
+    #[test]
+    fn spans_follow_consecutive_slots_of_one_chunk() {
+        const P: usize = PHYSICAL_PAGE;
+        let base = 0x7000_0000_0000usize;
+        // pages 0..4 view slots 100..104, page 4 slot 200, pages 5 and 6 the slots around a
+        // chunk end
+        let mut p = PhysicalPool {
+            chunks: vec![PoolChunk::fake(0), PoolChunk::fake(1)],
+            ..Default::default()
+        };
+        for i in 0..4 {
+            p.views.insert(base + i * P, 100 + i);
+        }
+        p.views.insert(base + 4 * P, 200);
+        p.views.insert(base + 5 * P, CHUNK_SLOTS - 1);
+        p.views.insert(base + 6 * P, CHUNK_SLOTS);
+        let addr = |slot: usize| {
+            PoolChunk::fake(slot / CHUNK_SLOTS).address + ((slot % CHUNK_SLOTS) * P) as u64
+        };
+        let span = |a, b| match span_in(&p, a, b) {
+            PoolSpan::Span {
+                start,
+                end,
+                address,
+                ..
+            } => Some((start, end, address)),
+            _ => None,
+        };
+        // inside the run: the whole run, at the device address of its first page
+        assert_eq!(
+            span(base + 2 * P + 8, base + 2 * P + 16),
+            Some((base, base + 4 * P, addr(100)))
+        );
+        // another slot's page is not consecutive: no single device range
+        assert_eq!(
+            span_in(&p, base + 3 * P, base + 4 * P + 1),
+            PoolSpan::Broken
+        );
+        // nor are consecutive slot numbers across a chunk end
+        assert_eq!(
+            span_in(&p, base + 5 * P, base + 6 * P + 1),
+            PoolSpan::Broken
+        );
+        // a lone page is its own span, and an unmapped page is not pool
+        assert_eq!(
+            span(base + 4 * P, base + 4 * P + 4),
+            Some((base + 4 * P, base + 5 * P, addr(200)))
+        );
+        assert_eq!(
+            span_in(&p, base + 9 * P, base + 9 * P + 4),
+            PoolSpan::NotPool
+        );
+    }
 
     #[test]
     fn graphics_memory_lands_at_or_above_4gib() {
