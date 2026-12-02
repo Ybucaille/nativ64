@@ -44,7 +44,8 @@ executable without any compatibility layer, and runs its entry point.
    `NATIV64_NATIVE_MODULES`, comma-separated names) forces nativ64 for those modules. A
    package DLL also brings in every package DLL whose file name it contains (ASCII or UTF-16),
    since it may `LoadLibrary` it (a middleware loader picking its provider); one that fails to
-   map is reported and left out. Each
+   map is reported and left out. A name nothing maps at start is mapped on demand when the guest
+   asks for it (`LoadLibrary*`, see `runtime.rs`). Each
    image with static TLS gets its own index (main image 0, DLLs 1, 2...; at most 64 images).
    `run_main` registers the DLLs with `nativ64::process::register_module` (so `GetModuleHandle*`
    returns the real base and `GetProcAddress` resolves their exports, by name or ordinal), then,
@@ -123,12 +124,21 @@ Other Zen-only instructions are reported as faults, not emulated, until a title 
 - Structured exception handling is done (docs/seh.md); guard-page faults and stack overflow
   (`0xC00000FD`) are not raised, and the shipped vcruntime C++ exceptions were not run on the
   real title yet.
-- Delay-load imports. Ordinal imports resolve only against a package DLL (nativ64 has an
-  ordinal table for `ws2_32` only).
-- `LoadLibrary*` only finds the DLLs mapped at start: the imported ones and those a package DLL
-  names. A DLL that only the exe names, or whose name is built at run time, is not found, and a
-  named DLL runs its `DllMain` at start even if it is never loaded (real run-time loading would
-  need `DllMain`, TLS slots on every live thread and a loader hook).
+- Delay-load imports (data directory 13) are not bound: a call through a delay-load thunk
+  reaches the loader's helper without a resolved pointer. Still to do: the descriptor loop
+  (`grAttrs & dlattrRva` VA form included), the failure hook and ordinal imports (which resolve
+  only against a package DLL; nativ64 has an ordinal table for `ws2_32` only).
+- Run-time loading: `LoadLibrary*` of a package DLL the search directories hold, and that nothing
+  mapped at start, maps, relocates, binds (to the modules already live), registers and
+  initialises it on the spot (`runtime.rs`): its `DllMain(DLL_PROCESS_ATTACH)` runs in dependency
+  order on the loading thread, a `DllMain` that returns FALSE rolls the whole load back, and a
+  name that is not there answers NULL with the error (a plug-in loader that tolerates a missing
+  backend keeps working). Static TLS data is added to every live thread; an image with TLS
+  **callbacks** is refused at run time (running them inside the other threads would mean
+  suspending them), and the thread-attach notifications for the threads that already run are not
+  issued. Still open, as separate items: delay-load import directories, the
+  `LOAD_LIBRARY_AS_DATAFILE` forms, and `FreeLibrary` reference counts (a mapped module stays for
+  the process lifetime).
 - Package DLLs: `DLL_PROCESS_DETACH`, `FreeLibrary` reference
   counts, forwarder cycles between DLLs (the module still loading binds to nativ64), the
   `image+0xOFF` fault report for DLL addresses.

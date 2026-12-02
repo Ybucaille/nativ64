@@ -6,11 +6,14 @@
 //! through [`crate::lookup`]. Guest DLLs the base mapped and registered with
 //! [`crate::process::register_module`] come first: they have their real base as handle and
 //! `GetProcAddress` (by name or ordinal) resolves through their export table. Any other DLL
-//! is not found (`ERROR_MOD_NOT_FOUND`); there is no run-time loading of a guest DLL yet.
+//! is not found (`ERROR_MOD_NOT_FOUND`); an unknown package DLL of the loader's search
+//! directories is mapped, registered and initialised on the spot by the base's runtime loader
+//! (see `nativ64_loader::runtime`), and its base is the handle.
 //!
 //! Gaps: no reference counting (`FreeLibrary` of a valid handle always succeeds), no export
 //! table for the main image (`GetProcAddress` on it fails), no ordinal lookup, no path search
-//! (only the file name of a path is used), `LOAD_LIBRARY_AS_DATAFILE` and friends are ignored.
+//! (only the file name of a path is used) and `LOAD_LIBRARY_AS_DATAFILE` and friends are
+//! ignored.
 //! `GetModuleFileName` of a host module returns `C:\Windows\System32\<name>.dll`; of the main
 //! module, the path given by the base as is.
 
@@ -224,10 +227,18 @@ unsafe fn proc_address(h: usize, name: *const c_char) -> *const c_void {
 }
 
 fn load_library(name: String) -> usize {
-    find_module(&name).unwrap_or_else(|| {
-        set_last_error(ERROR_MOD_NOT_FOUND);
-        0
-    })
+    if let Some(h) = find_module(&name) {
+        return h;
+    }
+    // A package DLL nothing mapped at start: the base maps, registers and initialises it now.
+    // The plug-in loaders ask this way (`GetModuleHandleA`, then `LoadLibraryA`, then
+    // `GetProcAddress`; a NULL handle is a degraded run). A load that fails answers NULL with
+    // the error, never an unwind into the guest.
+    if let Some(base) = crate::process::load_module(file_name(&name)) {
+        return base;
+    }
+    set_last_error(ERROR_MOD_NOT_FOUND);
+    0
 }
 
 win32! {
@@ -369,6 +380,31 @@ mod tests {
             assert_eq!(FreeLibrary(0x1234), 0);
             assert_eq!(GetLastError(), ERROR_INVALID_HANDLE);
         }
+    }
+
+    #[test]
+    fn an_unknown_package_dll_goes_to_the_runtime_loader() {
+        fn loader(name: &str) -> Option<usize> {
+            // the base maps the module and answers its base; anything else is not there
+            (name.eq_ignore_ascii_case("nativ64lazy.dll") || name.eq_ignore_ascii_case("lazy.dll"))
+                .then_some(0x1234_5000)
+        }
+        crate::process::set_module_loader(loader);
+        let wide: Vec<u16> = "nativ64lazy.dll".encode_utf16().chain([0]).collect();
+        let ansi = b"nativ64lazy.dll\0";
+        unsafe {
+            // LoadLibraryA/W hand the mapped module's base back as the handle.
+            assert_eq!(LoadLibraryW(wide.as_ptr()), 0x1234_5000);
+            assert_eq!(LoadLibraryA(ansi.as_ptr().cast()), 0x1234_5000);
+            // The Ex forms ask the same loader.
+            let ex = b"nativ64lazy.dll\0";
+            assert_eq!(LoadLibraryExA(ex.as_ptr().cast(), 0, 0), 0x1234_5000);
+            // The loader answers None for a name it cannot map: a load failure, not a crash.
+            let missing: Vec<u16> = "nativ64missing.dll".encode_utf16().chain([0]).collect();
+            assert_eq!(LoadLibraryW(missing.as_ptr()), 0);
+            assert_eq!(GetLastError(), ERROR_MOD_NOT_FOUND);
+        }
+        crate::process::clear_module_loader();
     }
 
     #[test]

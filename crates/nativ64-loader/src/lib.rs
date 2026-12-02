@@ -7,6 +7,7 @@ mod exports;
 pub mod fault;
 mod image;
 mod pe;
+mod runtime;
 mod stubs;
 pub mod teb;
 mod threads;

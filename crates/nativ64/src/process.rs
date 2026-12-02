@@ -75,9 +75,56 @@ pub fn register_module(name: &str, path: &str, base: usize, lookup: ExportLookup
     });
 }
 
+/// Forgets a registered module by name (tests; the loader keeps its images for the process
+/// lifetime).
+pub fn unregister_module(name: &str) {
+    let name = name.to_ascii_lowercase();
+    MODULES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|m| m.name != name);
+}
+
 /// Forgets every registered module (tests, or a base that unloads everything).
 pub fn clear_modules() {
     MODULES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+/// The base's runtime module loader: maps and registers a package DLL the guest names at
+/// `LoadLibrary` time, returning its base (None: not found, or the base could not load it).
+pub type ModuleLoader = fn(&str) -> Option<usize>;
+
+static MODULE_LOADER: Mutex<Option<ModuleLoader>> = Mutex::new(None);
+
+/// Installs the runtime module loader (by the base, when it can map package DLLs after start).
+pub fn set_module_loader(loader: ModuleLoader) {
+    *MODULE_LOADER.lock().unwrap_or_else(|e| e.into_inner()) = Some(loader);
+}
+
+/// Removes the runtime module loader (tests).
+pub fn clear_module_loader() {
+    *MODULE_LOADER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Asks the base to map and register the package DLL `name` now. `None` when the base has no
+/// loader or the load failed; a failure never unwinds into the guest (the loader reports it and
+/// the caller answers a `LoadLibrary` error).
+pub fn load_module(name: &str) -> Option<usize> {
+    let loader = {
+        let g = MODULE_LOADER.lock().unwrap_or_else(|e| e.into_inner());
+        *g
+    }?;
+    // A load from inside a load (a DllMain calling LoadLibrary) is the loader's business: it
+    // re-enters its own lock for the owner thread. A bug in the loader must fail the call, not
+    // take the title down with it.
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loader(name)));
+    match r {
+        Ok(r) => r,
+        Err(_) => {
+            eprintln!("nativ64: the module loader failed on {name}");
+            None
+        }
+    }
 }
 
 /// A registered module by file name (case-insensitive; `.dll` optional).
@@ -114,6 +161,15 @@ pub fn register_image_range(base: usize, size: usize) {
     v.push((base, size));
     drop(v);
     crate::seh::register_image_table(base, size);
+}
+
+/// Forgets an image range (a loader that unmaps an image, e.g. a failed run-time load).
+pub fn unregister_image_range(base: usize) {
+    IMAGE_RANGES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|r| r.0 != base);
+    crate::seh::register_image_table(base, 0);
 }
 
 /// Base of the registered image containing `addr`, if any.
@@ -242,5 +298,23 @@ mod thread_tests {
         disable_thread_calls(0xdead_0000);
         disable_thread_calls(0xdead_0000);
         assert!(thread_calls_disabled(0xdead_0000));
+    }
+
+    #[test]
+    fn a_module_loader_failure_or_panic_is_a_load_failure() {
+        fn missing(_: &str) -> Option<usize> {
+            None
+        }
+        fn panics(_: &str) -> Option<usize> {
+            panic!("the test loader fails");
+        }
+        clear_module_loader();
+        assert_eq!(load_module("x.dll"), None);
+        set_module_loader(missing);
+        assert_eq!(load_module("x.dll"), None);
+        // A bug in the loader must not unwind into the guest: the call answers None.
+        set_module_loader(panics);
+        assert_eq!(load_module("x.dll"), None);
+        clear_module_loader();
     }
 }
