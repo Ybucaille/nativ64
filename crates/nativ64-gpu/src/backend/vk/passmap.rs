@@ -61,8 +61,17 @@ fn dir() -> Option<&'static PathBuf> {
 
 /// The pass numbers the arm file asks to keep whole.
 fn parse_full(text: &str) -> HashSet<u32> {
-    text.split(|c: char| !c.is_ascii_digit())
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| w.len() < 6)
         .filter_map(|w| w.parse().ok())
+        .collect()
+}
+
+/// The shader hashes the arm file names (words of six hex digits or more, e.g. `a6724f20`).
+fn parse_hashes(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| w.len() >= 6 && w.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_ascii_lowercase)
         .collect()
 }
 
@@ -296,6 +305,8 @@ struct Group {
 pub(super) struct PassMap {
     active: bool,
     full: HashSet<u32>,
+    /// Hex digits of shader hashes: a dispatch whose pipeline has one of them is kept whole.
+    full_hashes: Vec<String>,
     next: u32,
     lines: Vec<Line>,
     group: Option<Group>,
@@ -1011,7 +1022,11 @@ impl VkBackend<'_> {
             c,
             Command::Dispatch { .. } | Command::ExecuteIndirect { .. }
         ) {
-            let _ = write!(head, " pipeline {}", self.describe_bound_pipeline());
+            let p = self.describe_bound_pipeline();
+            if self.pm.full_hashes.iter().any(|h| p.contains(h.as_str())) {
+                self.pm.full.insert(number);
+            }
+            let _ = write!(head, " pipeline {p}");
         }
         self.pm.text(format!("pass {number} {head}"));
         if let (Command::Dispatch { .. }, Some(pd), true) = (c, pd, operands.is_empty()) {
@@ -1190,6 +1205,7 @@ impl VkBackend<'_> {
                 let _ = std::fs::create_dir_all(dir);
                 self.pm.active = true;
                 self.pm.full = parse_full(&text);
+                self.pm.full_hashes = parse_hashes(&text);
             }
         }
     }
@@ -1246,6 +1262,8 @@ mod tests {
     #[test]
     fn full_passes_parsing() {
         assert!(parse_full("").is_empty());
+        assert_eq!(parse_full("12 a6724f20 376a323c").len(), 1);
+        assert_eq!(parse_hashes("12 A6724F20,376a323c"), ["a6724f20", "376a323c"]);
         let f = parse_full("12, 40\n7");
         assert_eq!(f, HashSet::from([7, 12, 40]));
     }
