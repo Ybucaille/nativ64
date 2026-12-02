@@ -212,6 +212,12 @@ impl Vm {
                 176 => bin(&|a, b| u64::from(a < b), &mut val),
                 178 => bin(&|a, b| u64::from(a <= b), &mut val),
                 194 => bin(&|a, b| a >> b, &mut val),
+                195 => {
+                    let n = width[&o[0]];
+                    let sign_extended = ((val[&o[2]] << (64 - n)) as i64) >> (64 - n);
+                    let v = (sign_extended >> val[&o[3]]) as u64 & w(o[0]);
+                    val.insert(o[1], v);
+                }
                 196 => bin(&|a, b| a << b, &mut val),
                 197 => bin(&|a, b| a | b, &mut val),
                 198 => bin(&|a, b| a ^ b, &mut val),
@@ -278,9 +284,11 @@ fn machine(s8: u32, entries: &[(u64, u32)], records: &[(u32, Record)]) -> Vm {
         }
         // the dword a `s_buffer_load` at offset 0x10 of a buffer view reads
         // (from the record's address, or from the V# built from its words: 48 bits)
-        for hi in [r.hi, r.hi & 0xffff] {
-            vm.mem
-                .insert((u64::from(r.lo) | u64::from(hi) << 32) + 0x10, 0);
+        // (a 48-bit base with bit 47 set is sign-extended, as RADV hands out such addresses)
+        let built = u64::from(r.lo) | u64::from(r.hi & 0xffff) << 32;
+        let extended = (((built << 16) as i64) >> 16) as u64;
+        for base in [(u64::from(r.hi) << 32) | u64::from(r.lo), built, extended] {
+            vm.mem.insert(base.wrapping_add(0x10), 0);
         }
     }
     vm
