@@ -798,6 +798,22 @@ impl VkBackend<'_> {
             self.pm.text(format!("{head}: compressed, not sampled"));
             return;
         }
+        // an image the title fills itself: what its memory holds right now, to tell a title that
+        // wrote nothing from an upload that lost the data
+        let head = match key {
+            ImageKey::Placed((address, _)) if !gpu_owned && mip == 0 => {
+                let n = (u64::from(w) * u64::from(h) * u64::from(img.info.bytes)).min(BUFFER_CAP);
+                if n > 0 && committed(address as usize, n as usize) {
+                    // SAFETY: committed title memory.
+                    let b = unsafe { std::slice::from_raw_parts(address as *const u8, n as usize) };
+                    let z = b.iter().filter(|&&x| x != 0).count();
+                    format!("{head} (title memory: nonzero bytes {z}/{n})")
+                } else {
+                    format!("{head} (title memory not readable)")
+                }
+            }
+            _ => head,
+        };
         let depth = img.info.aspect.contains(vk::ImageAspectFlags::DEPTH);
         let bytes = if !depth {
             img.info.bytes
