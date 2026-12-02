@@ -291,9 +291,12 @@ impl FreeRuns {
 pub enum PoolSpan {
     /// The address is not in a page of a device-memory pool.
     NotPool,
-    /// Pool pages that are not consecutive slots of one chunk (or are unmapped in part): the
-    /// pieces to bind, in a sparse buffer of `end - start` bytes over host addresses
-    /// `start..end` (page aligned), make it one device range. Pages with no piece are holes.
+    /// The range starts in the pool but runs into pages that do not view it (ordinary memory,
+    /// or unmapped): no device range can cover it, and a hole would read zero and lose writes.
+    Mixed,
+    /// Pool pages that are not consecutive slots of one chunk: the pieces to bind, in a sparse
+    /// buffer of `end - start` bytes over host addresses `start..end` (page aligned), make it
+    /// one device range. Every page of the range has a piece.
     Scattered {
         start: usize,
         end: usize,
@@ -371,33 +374,35 @@ fn span_in(p: &PhysicalPool, at: usize, end: usize) -> PoolSpan {
 }
 
 /// The pieces of `first..end` (page aligned down and up): runs of pages that view consecutive
-/// slots of one chunk, each a bind of that chunk's memory; unmapped and non-pool pages are
-/// holes.
+/// slots of one chunk, each a bind of that chunk's memory. A page that views no pool slot makes
+/// the range `Mixed` (never a hole).
 fn scattered(p: &PhysicalPool, first: usize, end: usize) -> PoolSpan {
     let end = end.next_multiple_of(PHYSICAL_PAGE);
     let mut pieces: Vec<PoolPiece> = Vec::new();
     let mut a = first;
     while a < end {
-        if let Some(&slot) = p.views.get(&a) {
-            if let Some(Some(c)) = p.chunks.get(slot / CHUNK_SLOTS) {
-                let offset = ((slot % CHUNK_SLOTS) * PHYSICAL_PAGE) as u64;
-                let at = (a - first) as u64;
-                match pieces.last_mut() {
-                    Some(l)
-                        if l.memory == c.memory
-                            && l.offset + l.len == at
-                            && l.memory_offset + l.len == offset =>
-                    {
-                        l.len += PHYSICAL_PAGE as u64;
-                    }
-                    _ => pieces.push(PoolPiece {
-                        offset: at,
-                        len: PHYSICAL_PAGE as u64,
-                        memory: c.memory,
-                        memory_offset: offset,
-                    }),
-                }
+        let Some((slot, c)) = p.views.get(&a).and_then(|&slot| {
+            let c = p.chunks.get(slot / CHUNK_SLOTS)?.as_ref()?;
+            Some((slot, c))
+        }) else {
+            return PoolSpan::Mixed;
+        };
+        let offset = ((slot % CHUNK_SLOTS) * PHYSICAL_PAGE) as u64;
+        let at = (a - first) as u64;
+        match pieces.last_mut() {
+            Some(l)
+                if l.memory == c.memory
+                    && l.offset + l.len == at
+                    && l.memory_offset + l.len == offset =>
+            {
+                l.len += PHYSICAL_PAGE as u64;
             }
+            _ => pieces.push(PoolPiece {
+                offset: at,
+                len: PHYSICAL_PAGE as u64,
+                memory: c.memory,
+                memory_offset: offset,
+            }),
         }
         a += PHYSICAL_PAGE;
     }
@@ -453,8 +458,30 @@ fn choose_vulkan_pool() -> Option<&'static crate::backend::vk::Gpu> {
     }
 }
 
-/// The most chunks the pool holds (8 GiB of the run's 10 GB of memory).
-const MAX_CHUNKS: usize = 32;
+/// The most chunks the pool holds whatever the RAM (all the pages a title may hold), and the
+/// fewest it may always reach (2 GiB).
+const MAX_CHUNKS: usize = MAX_PHYSICAL_PAGES.div_ceil(CHUNK_SLOTS);
+const MIN_CHUNKS: usize = 8;
+/// RAM left to the rest of the system when the pool grows.
+const RAM_RESERVE: u64 = 2 << 30;
+
+/// How many chunks the pool may hold given `held` of them now and `available` bytes of RAM
+/// free: what is free beyond the reserve is the room to grow.
+fn chunk_cap(held: usize, available: u64) -> usize {
+    let room = available.saturating_sub(RAM_RESERVE) / (CHUNK_SLOTS * PHYSICAL_PAGE) as u64;
+    (held + room as usize).clamp(MIN_CHUNKS, MAX_CHUNKS)
+}
+
+/// `MemAvailable` in bytes (all of it when unreadable: the fixed cap then rules).
+fn available_ram() -> u64 {
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|s| {
+            let l = s.lines().find(|l| l.starts_with("MemAvailable:"))?;
+            Some(l.split_whitespace().nth(1)?.parse::<u64>().ok()? << 10)
+        })
+        .unwrap_or(u64::MAX)
+}
 /// Free slots the pool lets pile up (slots of chunks beyond what is held, a request included)
 /// before it stops adding chunks to find a consecutive run: the slots of a request are then
 /// taken from what runs there are, and the GPU reaches the pieces through a sparse buffer.
@@ -484,6 +511,17 @@ fn take_chunk_slots(p: &mut PhysicalPool, n: usize) -> Option<Vec<usize>> {
                     <= p.in_use + p.quarantine.len() + out.len() + remaining + GROW_SLACK_SLOTS);
         let start = match p.free_runs.take(want) {
             Some(s) => Some((s, want)),
+            None if grow_ok && live_chunks(p) >= chunk_cap(live_chunks(p), available_ram()) => {
+                // no RAM to grow: the free runs there are, the allocation fails only without
+                static LOGGED: std::sync::Once = std::sync::Once::new();
+                LOGGED.call_once(|| {
+                    eprintln!(
+                        "nativ64-gpu: xmem pool: no RAM for another chunk ({} held)",
+                        live_chunks(p)
+                    )
+                });
+                p.free_runs.take_longest(want)
+            }
             None if grow_ok => match gpu.pool_chunk(CHUNK_SLOTS * PHYSICAL_PAGE) {
                 Ok(c) => {
                     let i = match p.chunks.iter().position(Option::is_none) {
@@ -721,35 +759,126 @@ fn slot_runs(slots: &[usize]) -> usize {
     1 + slots.windows(2).filter(|w| w[1] != w[0] + 1).count()
 }
 
-/// Held for reading by a GPU submission (`gpu_submission`) and for writing by the calls that
-/// replace pages of the title's memory with views of the pool. A userptr import of pages that
-/// became a shared mapping makes the kernel reject every later submission (`EPERM`, the
-/// device is lost), and a change noted for the next submission does not help the one that
-/// imported the pages before the remap: the remaps wait for the submission instead.
-static REMAP_GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
-
-/// A submission in progress: remaps of the title's pages wait until it is dropped.
-pub fn gpu_submission() -> std::sync::RwLockReadGuard<'static, ()> {
-    REMAP_GATE.read().unwrap_or_else(|e| e.into_inner())
+/// The gate between GPU submissions (readers) and the calls that replace pages of the title's
+/// memory with views of the pool (writers). With the pool in device memory only: a userptr
+/// import of pages that became a shared mapping makes the kernel reject every later
+/// submission (`EPERM`, the device is lost), and a change noted for the next submission does
+/// not help the one that imported the pages before the remap, so the remaps wait for the
+/// submission. Writer-preferring: a waiting remap blocks new submissions, so back-to-back
+/// submissions cannot starve it.
+struct Gate {
+    state: std::sync::Mutex<GateState>,
+    cv: std::sync::Condvar,
 }
 
-/// The write side of the gate for a remap, taken before the pool lock. A submission that
-/// outlasts the wait lets the remap go ahead (a stall must not become a deadlock).
-fn remap_gate() -> Option<std::sync::RwLockWriteGuard<'static, ()>> {
-    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        match REMAP_GATE.try_write() {
-            Ok(g) => return Some(g),
-            Err(std::sync::TryLockError::Poisoned(e)) => return Some(e.into_inner()),
-            Err(std::sync::TryLockError::WouldBlock) => {
-                if std::time::Instant::now() >= end {
-                    eprintln!("nativ64-gpu: a remap of title pages did not wait out a submission");
-                    return None;
-                }
-                std::thread::sleep(std::time::Duration::from_micros(200));
+#[derive(Default)]
+struct GateState {
+    readers: usize,
+    writer: bool,
+    writers_waiting: usize,
+}
+
+static REMAP_GATE: Gate = Gate::new();
+
+impl Gate {
+    const fn new() -> Gate {
+        Gate {
+            state: std::sync::Mutex::new(GateState {
+                readers: 0,
+                writer: false,
+                writers_waiting: 0,
+            }),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, GateState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn enter(&self) -> Submission<'_> {
+        let mut g = self.state();
+        while g.writer || g.writers_waiting > 0 {
+            g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        g.readers += 1;
+        Submission(Some(self))
+    }
+
+    /// Waits up to `wait` for the submissions to end; after that goes ahead unprotected (a stall
+    /// must not become a deadlock), logged: it means a stuck GPU (EPERM or device lost on RADV).
+    fn remap(&self, wait: std::time::Duration) -> RemapGate<'_> {
+        let end = std::time::Instant::now() + wait;
+        let mut g = self.state();
+        g.writers_waiting += 1;
+        while g.writer || g.readers > 0 {
+            let left = end.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                g.writers_waiting -= 1;
+                self.cv.notify_all();
+                eprintln!(
+                    "nativ64-gpu: a remap of title pages did not wait out a submission \
+                     (stuck GPU or lost device)"
+                );
+                return RemapGate(None);
+            }
+            g = self
+                .cv
+                .wait_timeout(g, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        g.writers_waiting -= 1;
+        g.writer = true;
+        RemapGate(Some(self))
+    }
+}
+
+/// A submission in progress: remaps of the title's pages wait until it is dropped (no gate
+/// when the pool is not in device memory).
+pub struct Submission<'a>(Option<&'a Gate>);
+
+impl Drop for Submission<'_> {
+    fn drop(&mut self) {
+        if let Some(gate) = self.0 {
+            let mut g = gate.state();
+            g.readers -= 1;
+            if g.readers == 0 {
+                gate.cv.notify_all();
             }
         }
     }
+}
+
+/// Enters a GPU submission. Drop it right after the work that imports the title's pages is
+/// submitted (not across acquire or vsync waits).
+pub fn gpu_submission() -> Submission<'static> {
+    if !chunked() {
+        return Submission(None);
+    }
+    REMAP_GATE.enter()
+}
+
+/// The write side of the gate for a remap, taken before the pool lock.
+pub struct RemapGate<'a>(Option<&'a Gate>);
+
+impl Drop for RemapGate<'_> {
+    fn drop(&mut self) {
+        if let Some(gate) = self.0 {
+            gate.state().writer = false;
+            gate.cv.notify_all();
+        }
+    }
+}
+
+/// How long a remap waits for submissions before going ahead unprotected.
+const REMAP_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn remap_gate() -> RemapGate<'static> {
+    if !chunked() {
+        return RemapGate(None);
+    }
+    REMAP_GATE.remap(REMAP_WAIT)
 }
 
 /// Maps `pages` (numbers) consecutively from `address` over what is there; no pages unmaps `n`
@@ -1745,6 +1874,58 @@ nativ64::win32! {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn chunk_cap_follows_the_free_ram() {
+        let gib = 1u64 << 30;
+        assert_eq!(chunk_cap(4, 100 * gib), MAX_CHUNKS);
+        assert_eq!(chunk_cap(4, 4 * gib), 4 + 8);
+        assert_eq!(chunk_cap(20, 2 * gib), 20);
+        assert_eq!(chunk_cap(2, gib), MIN_CHUNKS);
+    }
+
+    #[test]
+    fn a_waiting_remap_is_not_starved_by_back_to_back_submissions() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        use std::time::{Duration, Instant};
+        static GATE: Gate = Gate::new();
+        static STOP: AtomicBool = AtomicBool::new(false);
+        let readers: Vec<_> = (0..3)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    while !STOP.load(SeqCst) {
+                        let _s = GATE.enter();
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                })
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(20));
+        let t = Instant::now();
+        let g = GATE.remap(Duration::from_secs(10));
+        let waited = t.elapsed();
+        assert!(g.0.is_some(), "the remap took the gate");
+        assert!(waited < Duration::from_millis(500), "waited {waited:?}");
+        drop(g);
+        STOP.store(true, SeqCst);
+        for r in readers {
+            r.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_remap_gives_up_after_the_wait_and_submissions_go_on() {
+        use std::time::Duration;
+        let gate = Gate::new();
+        let s = gate.enter();
+        let g = gate.remap(Duration::from_millis(30));
+        assert!(g.0.is_none(), "went ahead unprotected");
+        drop(g);
+        drop(s);
+        // the gate is free again for both sides
+        drop(gate.enter());
+        assert!(gate.remap(Duration::from_millis(30)).0.is_some());
+    }
+
     use super::*;
 
     const RW: u32 = 0x04;
@@ -1825,7 +2006,7 @@ mod tests {
                 ],
             }
         );
-        // so are consecutive slot numbers across a chunk end, and a hole in the middle is no piece
+        // so are consecutive slot numbers across a chunk end
         assert_eq!(
             span_in(&p, base + 5 * P, base + 6 * P + 1),
             PoolSpan::Scattered {
@@ -1837,11 +2018,13 @@ mod tests {
                 ],
             }
         );
-        let PoolSpan::Scattered { pieces, .. } = span_in(&p, base + 2 * P, base + 8 * P) else {
+        let PoolSpan::Scattered { pieces, .. } = span_in(&p, base + 2 * P, base + 7 * P) else {
             panic!("scattered");
         };
         assert_eq!(pieces.len(), 4, "a run of slots is one piece: {pieces:?}");
         assert_eq!(pieces[0], piece(0, 2 * P as u64, 0, 102));
+        // a range running into a page that is not the pool's is refused, never a hole
+        assert_eq!(span_in(&p, base + 2 * P, base + 8 * P), PoolSpan::Mixed);
         // a lone page is its own span, and an unmapped page is not pool
         assert_eq!(
             span(base + 4 * P, base + 4 * P + 4),

@@ -547,11 +547,24 @@ impl<'g> GpuMemory<'g> {
             if (lo, hi) == (*start, *e) || (lo, hi) == query {
                 break;
             }
+            let grown = crate::xmem::pool_span(lo, hi);
+            if matches!(grown, crate::xmem::PoolSpan::Mixed) {
+                // pages of those imports changed since: keep the access's own span
+                break;
+            }
             query = (lo, hi);
-            span = crate::xmem::pool_span(lo, hi);
+            span = grown;
         }
         let (start, span_end, source) = match span {
             crate::xmem::PoolSpan::NotPool => return None,
+            crate::xmem::PoolSpan::Mixed => {
+                log_once(format!(
+                    "GPU memory: {at:#x} (+{:#x}) starts in pool pages and runs into memory \
+                     the pool does not hold",
+                    end - at
+                ));
+                return Some(None);
+            }
             crate::xmem::PoolSpan::Scattered {
                 start,
                 end: span_end,
@@ -1503,25 +1516,35 @@ mod tests {
         let spans = m.imports();
         assert_eq!(spans, 1);
 
-        // scattered slots (mapped in reverse order, one page unmapped): one sparse range
+        // scattered slots (mapped in reverse order): one sparse range
         let four = alloc(4).expect("4 pages");
         let base2 = reserve(4);
         for (i, &page) in four.iter().rev().enumerate() {
-            if i != 2 {
-                mapped!(map(base2 + i * P, &[page]));
-            }
+            mapped!(map(base2 + i * P, &[page]));
         }
         let t = m
             .translate(base2 as u64 + 0x40, (4 * P - 0x80) as u64)
             .expect("sparse range");
         assert_eq!(t.offset, 0x40);
         assert_eq!(m.imports(), 2, "the scattered range is one import");
-        for i in [0usize, 1, 3] {
+        for i in 0..4usize {
             fill(g, base2 + i * P + 0x40, 16, 0xB000 + i as u32, &mut m);
             assert_eq!(word(base2 + i * P + 0x40), 0xB000 + i as u32, "page {i}");
             assert_eq!(word(base2 + i * P + 0x4c), 0xB000 + i as u32, "page {i}");
         }
         assert_eq!(m.imports(), 2, "the pages hit the sparse import");
+        // a range that runs from the pool into a page it does not hold is refused, not a hole
+        let three = alloc(3).expect("3 pages");
+        let base3 = reserve(3);
+        for (i, &page) in three.iter().enumerate() {
+            if i != 1 {
+                mapped!(map(base3 + i * P, &[page]));
+            }
+        }
+        assert!(
+            m.translate(base3 as u64, (3 * P) as u64).is_none(),
+            "a hole is not translated"
+        );
         // the same slot viewed through the first range sees the write of the second
         let slot_of_page0 = slot_of(four[3]);
         assert!(slot_of_page0 < 1 << 20);
@@ -1589,7 +1612,7 @@ mod tests {
         for b in &blocks {
             free(b);
         }
-        for p in [&pages[..], &four[..]] {
+        for p in [&pages[..], &four[..], &three[..]] {
             free(p);
         }
         for _ in 0..(2 + 64) {
