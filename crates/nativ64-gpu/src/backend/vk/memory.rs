@@ -232,3 +232,71 @@ mod tests {
         unsafe { libc::munmap(p as *mut c_void, len * 2) };
     }
 }
+
+#[cfg(test)]
+mod import_kinds_tests {
+    //! Which host memory the driver imports: anonymous always, shared file memory (the pool)
+    //! only on drivers that allow it (printed, `--nocapture`).
+    use super::super::tests::gpu_or_skip;
+
+    #[test]
+    fn import_kinds_probe() {
+        let Some(g) = gpu_or_skip() else { return };
+        let a = g.import_alignment().max(4096);
+        let len = a * 16;
+        let try_ = |name: &str, p: *mut u8| -> bool {
+            let r = g.import_host(p, len);
+            eprintln!(
+                "IK {name}: {}",
+                r.as_ref()
+                    .map_or_else(|e| e.to_string(), |_| "ok".to_string())
+            );
+            r.is_ok()
+        };
+        unsafe {
+            let anon = libc::mmap(
+                std::ptr::null_mut(),
+                len + a,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            ) as usize;
+            let p = anon.next_multiple_of(a) as *mut u8;
+            std::ptr::write_bytes(p, 1, len);
+            assert!(try_("anon touched", p));
+            let anon2 = libc::mmap(
+                std::ptr::null_mut(),
+                len + a,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            ) as usize;
+            assert!(try_("anon untouched", anon2.next_multiple_of(a) as *mut u8));
+            let fd = libc::memfd_create(c"ik".as_ptr(), 0);
+            libc::ftruncate(fd, (len + a) as i64);
+            let sh = libc::mmap(
+                std::ptr::null_mut(),
+                len + a,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            ) as usize;
+            let p = sh.next_multiple_of(a) as *mut u8;
+            std::ptr::write_bytes(p, 1, len);
+            // drivers that pin pages as anonymous memory only (RADV) refuse these: not asserted
+            let _ = try_("memfd shared touched", p);
+            let sh2 = libc::mmap(
+                std::ptr::null_mut(),
+                len + a,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            ) as usize;
+            let _ = try_("memfd shared 2nd view", sh2.next_multiple_of(a) as *mut u8);
+        }
+    }
+}

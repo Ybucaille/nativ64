@@ -46,6 +46,8 @@ const BUFFER_CAP: u64 = 1 << 20;
 /// per sample would pass the device's allocation limit.
 const CHUNK: u64 = 32 << 20;
 const DIMENSION_BUFFER: u32 = 1;
+/// Words of a buffer a full pass dumps.
+const DUMP_WORDS: usize = 256;
 
 fn dir() -> Option<&'static PathBuf> {
     static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
@@ -62,6 +64,29 @@ fn parse_full(text: &str) -> HashSet<u32> {
     text.split(|c: char| !c.is_ascii_digit())
         .filter_map(|w| w.parse().ok())
         .collect()
+}
+
+/// The words of a buffer a full pass keeps: the first [`DUMP_WORDS`], and where the nonzero ones lie.
+fn dump_words(b: &[u8]) -> String {
+    let words: Vec<u32> = b
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|w| u32::from_le_bytes(*w))
+        .collect();
+    let nz: Vec<usize> = (0..words.len()).filter(|&i| words[i] != 0).collect();
+    let mut out = format!(
+        "\n      words {} nonzero {} first {:?} last {:?}",
+        words.len(),
+        nz.len(),
+        nz.first(),
+        nz.last()
+    );
+    for (i, row) in words.chunks(8).take(DUMP_WORDS / 8).enumerate() {
+        let hex: Vec<String> = row.iter().map(|w| format!("{w:08x}")).collect();
+        let _ = write!(out, "\n      {:5}: {}", i * 8, hex.join(" "));
+    }
+    out
 }
 
 /// The rows sampled of an image `h` rows high: all of a small one, else evenly spread.
@@ -230,7 +255,8 @@ struct Operand {
 enum Line {
     Text(String),
     Image(String, Sample),
-    Buffer(String, u64, u64),
+    /// Head, address, size, and whether the pass keeps every row (its buffers are dumped).
+    Buffer(String, u64, u64, bool),
 }
 
 /// A host-visible buffer holding the samples of a submission.
@@ -674,7 +700,8 @@ impl VkBackend<'_> {
         let (key, mip, layer) = match o.place {
             Place::Buffer { address, size } => {
                 let head = format!("  {way} {}: buffer {address:#x} +{size}", o.slot);
-                self.pm.lines.push(Line::Buffer(head, address, size));
+                let full = self.pm.full.contains(&pass);
+                self.pm.lines.push(Line::Buffer(head, address, size, full));
                 return;
             }
             Place::Image { key, mip, layer } => (key, mip, layer),
@@ -1043,17 +1070,21 @@ impl VkBackend<'_> {
         for line in &mut pm.lines {
             let text = match line {
                 Line::Text(_) => continue,
-                Line::Buffer(head, address, size) => {
+                Line::Buffer(head, address, size, full) => {
                     let n = (*size).min(BUFFER_CAP) as usize;
                     if n == 0 || !committed(*address as usize, n) {
                         format!("{head}: not readable")
                     } else {
                         // SAFETY: committed, readable memory.
                         let b = unsafe { std::slice::from_raw_parts(*address as *const u8, n) };
-                        match b.iter().filter(|&&x| x != 0).count() {
+                        let mut text = match b.iter().filter(|&&x| x != 0).count() {
                             0 => format!("{head}: ALL ZERO ({n} bytes looked at)"),
                             z => format!("{head}: nonzero bytes {z}/{n}"),
+                        };
+                        if *full {
+                            text.push_str(&dump_words(b));
                         }
+                        text
                     }
                 }
                 Line::Image(head, s) => {
@@ -1197,6 +1228,20 @@ mod tests {
     use super::super::replay::tests::{rtv, texture};
     use super::super::tests::gpu_or_skip;
     use super::*;
+
+    #[test]
+    fn dump_words_lists_the_nonzero_words() {
+        let mut b = vec![0u8; 64];
+        b[8..12].copy_from_slice(&0xdead_beef_u32.to_le_bytes());
+        b[60..64].copy_from_slice(&7u32.to_le_bytes());
+        let t = dump_words(&b);
+        assert!(
+            t.contains("words 16 nonzero 2 first Some(2) last Some(15)"),
+            "{t}"
+        );
+        assert!(t.contains("0: 00000000 00000000 deadbeef"), "{t}");
+        assert!(dump_words(&[]).contains("words 0 nonzero 0"));
+    }
 
     #[test]
     fn full_passes_parsing() {
