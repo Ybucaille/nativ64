@@ -99,6 +99,10 @@ pub struct Gpu {
     pub(super) subgroups: Subgroups,
     /// `VK_EXT_memory_budget` is enabled on the device.
     memory_budget: bool,
+    /// `VK_KHR_external_memory_fd` and `VK_EXT_external_memory_dma_buf` are enabled: device
+    /// memory can be exported as a dma-buf (the xmem pool on drivers that refuse host imports
+    /// of shared memory, see `pool`).
+    pub(super) dma_buf: Option<khr::external_memory_fd::Device>,
     /// The persistent pipeline cache (`persist_pipelines`), if the run keeps one.
     cache: Option<PipelineCache>,
     /// Command pool, buffer and fence `submit_once` reuses (created on first use).
@@ -379,6 +383,8 @@ impl Gpu {
                 let memory_budget = have_exts
                     .iter()
                     .any(|e| e.extension_name_as_c_str() == Ok(memory_budget::NAME));
+                let dma_buf = super::pool::dma_buf_offered(&have_exts)
+                    .then(|| khr::external_memory_fd::Device::new(&instance, &device));
                 caps.conservative = have_exts
                     .iter()
                     .any(|e| e.extension_name_as_c_str() == Ok(conservative_rasterization::NAME));
@@ -392,6 +398,7 @@ impl Gpu {
                     caps,
                     subgroups,
                     memory_budget,
+                    dma_buf,
                     device,
                     ext_host,
                     queue: Mutex::new(queue),
@@ -556,6 +563,10 @@ impl Gpu {
             .any(|e| e.extension_name_as_c_str() == Ok(conservative_rasterization::NAME))
         {
             exts.push(conservative_rasterization::NAME.as_ptr());
+        }
+        if super::pool::dma_buf_offered(&have) {
+            exts.push(khr::external_memory_fd::NAME.as_ptr());
+            exts.push(ash::ext::external_memory_dma_buf::NAME.as_ptr());
         }
         let reconverge = Subgroups::query(instance, phys).max_reconvergence;
         if reconverge {

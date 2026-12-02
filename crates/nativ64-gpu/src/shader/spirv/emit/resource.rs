@@ -1435,6 +1435,11 @@ impl<'a> Tr<'a> {
         let thirty_two = self.g.k(32);
         let hi = self.g.op(Op::ShiftLeftLogical, t64, &[hi, thirty_two]);
         let base = self.g.op(Op::BitwiseOr, t64, &[lo, hi]);
+        // The V# keeps 48 bits of base: a device address with bit 47 set (RADV puts its
+        // memory in the upper half) is the sign extension of those.
+        let sixteen64 = self.k64(16);
+        let up = self.g.op(Op::ShiftLeftLogical, t64, &[base, sixteen64]);
+        let base = self.g.op(Op::ShiftRightArithmetic, t64, &[up, sixteen64]);
         let sh = self.g.op(Op::ShiftRightLogical, tu, &[w[1], sixteen]);
         let stride = self.g.op(Op::BitwiseAnd, tu, &[sh, mask14]);
         let (all, zero) = (self.g.k(u32::MAX), self.g.k(0));

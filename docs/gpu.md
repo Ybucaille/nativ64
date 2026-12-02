@@ -138,6 +138,20 @@ separate limits, not total process or device memory measurements.
   `NATIV64_GPU_BACKEND=vulkan` runs Vulkan headless with no dump directory, to measure memory
   without the dump readbacks.
 
+  **Pool in device memory (RADV).** A driver that pins anonymous memory only (RADV) refuses to
+  import the `MAP_SHARED` views of the memfd pool, so there the pool is made of 256 MiB chunks
+  of host-visible, cached device memory (`backend/vk/pool.rs`), each exported as a dma-buf: a
+  view of a slot is `mmap(MAP_SHARED | MAP_FIXED)` of that fd at the slot's offset, and the GPU
+  reaches it at `chunk address + slot offset` with no import (`GpuMemory::import_pool`, a "span"
+  of consecutive slots of one chunk; `xmem::pool_span`). Chosen at the first physical page
+  allocation: only when the run uses Vulkan and the device refuses shared imports
+  (`Gpu::imports_shared_memory`), or `NATIV64_XMEM_POOL=vulkan`; `memfd` forces the file. The
+  chunks are system memory (not VRAM) and count in the RAM budget; a freed slot is zeroed in
+  place and a chunk is never given back. Slots are handed out best fit in runs so that a buffer
+  over several pages is one device range; a range whose pages are not consecutive slots does
+  not translate (logged, the draw is skipped). Limits: the write watch cannot register a dma-buf
+  mapping (`EINVAL`), so pool surfaces are hashed; there are no holes to skip.
+
 ## What the title expects (facts from reading VIctory, to confirm on our run)
 
 The executable imports from `d3d12_xs` only `D3D12XboxCreateDevice` and
