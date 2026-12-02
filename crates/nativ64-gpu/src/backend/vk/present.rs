@@ -243,7 +243,7 @@ impl<'g> VkBackend<'g> {
         if self.inspecting_at_present() {
             self.dump_targets();
         }
-        // the swapchain blit reads images only: remaps need not wait for acquire or vsync
+        // the blit's own submission takes the gate again (`present_with`), not acquire or vsync
         drop(remaps);
         let Some(win) = window else { return };
         if !self.swapchains.contains_key(&win.hwnd) {

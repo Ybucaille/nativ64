@@ -461,8 +461,12 @@ impl Swapchain<'_> {
                 .wait_dst_stage_mask(&stages)
                 .command_buffers(&cbs)
                 .signal_semaphores(&signals)];
+            // the kernel checks every userptr import of the device at each submission: no remap
+            // of the title's pages across this one (taken before the queue lock, as `execute`)
+            let remaps = crate::xmem::gpu_submission();
             let q = g.queue.lock().unwrap();
             vk_try("vkQueueSubmit", d.queue_submit(*q, &sub, f.fence))?;
+            drop(remaps);
             let chains = [self.swapchain];
             let indices = [index];
             let present = vk::PresentInfoKHR::default()
