@@ -428,8 +428,8 @@ impl VkBackend<'_> {
                 let at = base + 32 * k;
                 let page = at & !4095;
                 let ok = *self.pm.pages.entry(page).or_insert_with(|| readable(page));
-                if !ok {
-                    let _ = write!(out, "\n  table {i} +{k}: not readable");
+                if !ok && !committed(at as usize, 32) {
+                    let _ = write!(out, "\n  table {i} at {base:#x}: not readable");
                     break;
                 }
                 // SAFETY: a readable page; a slot is 32 bytes at a 32 byte alignment.
@@ -531,7 +531,7 @@ impl VkBackend<'_> {
         let mut read = |at: u64| {
             let page = at & !4095;
             let ok = *pages.entry(page).or_insert_with(|| readable(page));
-            ok.then(|| view(at)).flatten()
+            (ok || committed(at as usize, 32)).then(|| view(at)).flatten()
         };
         match &pd.root {
             Some(rs) => {
