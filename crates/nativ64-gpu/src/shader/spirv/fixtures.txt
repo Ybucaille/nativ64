@@ -1399,3 +1399,6 @@ f7ff85bf	s_cbranch_scc1 -9
 050084bf	s_cbranch_scc0 5
 080084bf	s_cbranch_scc0 8
 070084bf	s_cbranch_scc0 7
+b6010cb0	s_movk_i32 s12, 0x1b6
+ff038fbe00000080	s_mov_b32 s15, 0x80000000
+ff038fbe000000c0	s_mov_b32 s15, 0xc0000000

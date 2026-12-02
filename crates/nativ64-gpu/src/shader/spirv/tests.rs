@@ -5489,6 +5489,28 @@ pub(crate) mod stage {
             let (_, op) = refused(&ps_tables(&ps_after(&clamped(word0), &[gather])));
             assert!(op.contains("does not clamp to the edge"), "{word0}: {op}");
         }
+        // a constant S# that clamps to the border (a depth pyramid's out-of-range texels) is
+        // accepted: the four fetches clamp to the level and each texel that was outside reads
+        // the border colour, which a gather of the edge does not
+        let edge = translate(&ps_tables(&ps_after(&clamped("0x492"), &[gather])), None);
+        for word0 in ["0x1b6", "0x1b6/white"] {
+            let w = translate(&ps_tables(&ps_after(&clamped(word0), &[gather])), None);
+            assert_eq!(count_op(&w, 95), 4, "{word0}"); // OpImageFetch
+            assert_eq!(count_op(&w, 169) - count_op(&edge, 169), 4, "{word0}"); // OpSelect
+        }
+        // opaque white reads 1.0 where black reads 0.0
+        let consts = |w: &[u32]| {
+            insts(w)
+                .into_iter()
+                .filter(|(op, o)| *op == 43 && o.len() == 3 && f32::from_bits(o[2]) == 1.0)
+                .count()
+        };
+        let white = translate(&ps_tables(&ps_after(&clamped("0x1b6/white"), &[gather])), None);
+        let black = translate(&ps_tables(&ps_after(&clamped("0x1b6"), &[gather])), None);
+        assert!(consts(&white) >= consts(&black));
+        // a border colour that is a table entry is not known here
+        let (_, op) = refused(&ps_tables(&ps_after(&clamped("0x1b6/table"), &[gather])));
+        assert!(op.contains("does not clamp to the edge"), "{op}");
         // a table S# is not known at translation: accepted, assumed to clamp
         let table = [
             "s_mov_b32 s9, 0",
@@ -5505,7 +5527,14 @@ pub(crate) mod stage {
         l[2] = match word0 {
             "0x400" => "s_movk_i32 s12, 0x400",
             "0x492" => "s_movk_i32 s12, 0x492",
+            // clamp to the border on U and V (6), Z too
+            "0x1b6" | "0x1b6/white" | "0x1b6/table" => "s_movk_i32 s12, 0x1b6",
             _ => "s_movk_i32 s12, 0x8492",
+        };
+        l[5] = match word0 {
+            "0x1b6/white" => "s_mov_b32 s15, 0x80000000",
+            "0x1b6/table" => "s_mov_b32 s15, 0xc0000000",
+            _ => l[5],
         };
         l
     }

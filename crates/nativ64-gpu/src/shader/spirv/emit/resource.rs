@@ -2837,6 +2837,8 @@ impl<'a> Tr<'a> {
         // the sampler: loaded from a table, or four constant words (a comparison sampler for a
         // depth compare)
         let samp = &c.inst.srcs[ns - 1];
+        // the address modes (2 edge, 6 border) and the border colour of a gather with a level
+        let mut edge = ([2u8; 2], 0u8);
         let ts = self.t_sampler();
         let sampler = if loaded(self, samp.first()) {
             let arr = self.sampler_array(cmp);
@@ -2845,13 +2847,21 @@ impl<'a> Tr<'a> {
             self.array_element(arr, ts, si)
         } else if let [Src::Const(a), Src::Const(b), Src::Const(c2), Src::Const(d)] = &samp[..4] {
             let mut desc = SamplerDesc::from_words([*a, *b, *c2, *d]);
-            // the texel fetches of a gather with a level clamp to the edge and scale
-            // normalized coordinates; a table S# is not known here and stays accepted
-            if fetch4 && (desc.address[..2] != [2, 2] || a >> 15 & 1 != 0) {
-                return refuse(&format!(
-                    "{name} with a constant sampler that does not clamp to the edge or reads \
-                     unnormalized coordinates"
-                ));
+            // the texel fetches of a gather with a level scale normalized coordinates and
+            // clamp to the edge or to the border (a depth pyramid's out-of-range texels); a
+            // table S# is not known here and stays accepted, assumed to clamp to the edge
+            if fetch4 {
+                let modes = [desc.address[0], desc.address[1]];
+                if modes.iter().any(|m| !matches!(m, 2 | 6))
+                    || a >> 15 & 1 != 0
+                    || (modes.contains(&6) && desc.border == 3)
+                {
+                    return refuse(&format!(
+                        "{name} with a constant sampler that does not clamp to the edge or the \
+                         border or reads unnormalized coordinates"
+                    ));
+                }
+                edge = (modes, desc.border);
             }
             desc.depth = cmp;
             let var = self.static_sampler(desc);
@@ -2897,7 +2907,7 @@ impl<'a> Tr<'a> {
         } else if fetch4 {
             let lod = self.address_f32(addr, m.a16, at_coord, ncoord);
             let word = offset.then(|| self.bits_of(addr[0]));
-            self.gather_at_level(image, &cs, lod, word, chans[0])
+            self.gather_at_level(image, &cs, lod, word, chans[0], edge)
         } else if gather {
             let comp = self.g.k(chans[0]);
             match texel_offset {
@@ -2984,6 +2994,7 @@ impl<'a> Tr<'a> {
         lod: u32,
         offset: Option<u32>,
         chan: u32,
+        (modes, border): ([u8; 2], u8),
     ) -> u32 {
         self.g.m.capability(Capability::ImageQuery);
         let tf = self.g.t_f32();
@@ -3036,6 +3047,7 @@ impl<'a> Tr<'a> {
         let texels: Vec<u32> = [[0, 1], [1, 1], [1, 0], [0, 0]]
             .iter()
             .map(|step| {
+                let mut inside: Option<u32> = None;
                 let at: Vec<u32> = (0..coords.len())
                     .map(|k| {
                         let x = if k < 2 && step[k] == 1 {
@@ -3044,13 +3056,36 @@ impl<'a> Tr<'a> {
                             base[k]
                         };
                         let max = self.g.op(Op::ISub, ti, &[size[k], one]);
+                        if k < 2 && modes[k] == 6 {
+                            // a texel outside the level reads the border colour
+                            let tb = self.g.t_bool();
+                            let low = self.g.op(Op::SGreaterThanEqual, tb, &[x, zero]);
+                            let high = self.g.op(Op::SLessThanEqual, tb, &[x, max]);
+                            let ok = self.g.op(Op::LogicalAnd, tb, &[low, high]);
+                            inside = Some(match inside {
+                                Some(i) => self.g.op(Op::LogicalAnd, tb, &[i, ok]),
+                                None => ok,
+                            });
+                        }
                         self.g.ext(ti, GL::SClamp, &[x, zero, max])
                     })
                     .collect();
                 let at = self.g.op(Op::CompositeConstruct, tiv, &at);
                 // ImageOperands Lod
                 let t = self.g.op(Op::ImageFetch, v4, &[image, at, 2, level]);
-                self.g.op(Op::CompositeExtract, tf, &[t, chan])
+                let v = self.g.op(Op::CompositeExtract, tf, &[t, chan]);
+                match inside {
+                    Some(ok) => {
+                        // transparent black, opaque black (alpha 1) or opaque white
+                        let b = match (border, chan) {
+                            (0, _) | (1, 0..=2) => 0.0,
+                            _ => 1.0,
+                        };
+                        let b = self.g.fconst(b);
+                        self.g.op(Op::Select, tf, &[ok, v, b])
+                    }
+                    None => v,
+                }
             })
             .collect();
         self.g.op(Op::CompositeConstruct, v4, &texels)
