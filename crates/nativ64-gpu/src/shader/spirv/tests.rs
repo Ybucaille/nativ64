@@ -5505,7 +5505,10 @@ pub(crate) mod stage {
                 .filter(|(op, o)| *op == 43 && o.len() == 3 && f32::from_bits(o[2]) == 1.0)
                 .count()
         };
-        let white = translate(&ps_tables(&ps_after(&clamped("0x1b6/white"), &[gather])), None);
+        let white = translate(
+            &ps_tables(&ps_after(&clamped("0x1b6/white"), &[gather])),
+            None,
+        );
         let black = translate(&ps_tables(&ps_after(&clamped("0x1b6"), &[gather])), None);
         assert!(consts(&white) >= consts(&black));
         // a border colour that is a table entry is not known here

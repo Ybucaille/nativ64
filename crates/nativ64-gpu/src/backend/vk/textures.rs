@@ -2489,6 +2489,47 @@ mod tests {
     }
 
     #[test]
+    fn a_placed_float_depth_image_with_mips_in_a_console_layout_is_uploaded() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let pipe = sampling_pipeline(stage::draw_ps_sampling_a_heap_sampler());
+        let target = texture(16, 8, 28, TARGET);
+        // the occluder depth the title fills by hand: R32_FLOAT, 7 mips, a console layout
+        let pd = desc(128, 72, 7, 41, 0x30_0000, 256);
+        let memory = tiled_memory(&pd, |_, _, _, _| 0.5f32.to_le_bytes().to_vec());
+        // SAFETY: `ResourceDesc` is 56 bytes of integers.
+        let rd: [u32; 14] = unsafe { std::mem::transmute(pd) };
+        let mut vd = [0u32; 16];
+        vd[0] = 41;
+        vd[1] = 4;
+        vd[2] = 0x1688;
+        vd[4] = 7;
+        vd[10] = memory as u32;
+        vd[11] = (memory >> 32) as u32;
+        let t = table();
+        // SAFETY: valid descriptions and a slot in title memory.
+        unsafe {
+            create_placed_shader_resource_view(
+                std::ptr::null_mut(),
+                rd.as_ptr().cast(),
+                vd.as_ptr().cast(),
+                t + 0x20,
+            )
+        };
+        sampler(1, t + 0x40);
+        b.execute(&[textured_draw(pipe, rtv(target), t)]);
+        let placed = b.placed.values().flatten().find(|t| t.address == memory);
+        assert_eq!(placed.map(|t| t.uploads), Some(1), "{:?}", b.stats);
+        let pixels = b.read_back(target).unwrap();
+        assert!(
+            pixels.bytes.chunks(4).all(|p| p[0] >= 126 && p[0] <= 129),
+            "{:?}",
+            &pixels.bytes[..16]
+        );
+    }
+
+    #[test]
     fn a_placed_image_over_changed_memory_is_freed() {
         let _changes = crate::backend::vk::tests::gpu_changes_lock();
         let Some(g) = gpu_or_skip() else { return };

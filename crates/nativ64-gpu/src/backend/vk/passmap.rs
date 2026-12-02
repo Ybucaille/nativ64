@@ -531,7 +531,9 @@ impl VkBackend<'_> {
         let mut read = |at: u64| {
             let page = at & !4095;
             let ok = *pages.entry(page).or_insert_with(|| readable(page));
-            (ok || committed(at as usize, 32)).then(|| view(at)).flatten()
+            (ok || committed(at as usize, 32))
+                .then(|| view(at))
+                .flatten()
         };
         match &pd.root {
             Some(rs) => {
@@ -985,9 +987,7 @@ impl VkBackend<'_> {
         operands: &[Operand],
     ) {
         for (k, o) in operands.iter().enumerate().filter(|(_, o)| !o.out) {
-            if self.skip_image(pass, o.place) {
-                self.sample(d, cb, pass, 100 + k, o);
-            } else if self.pm.seen.insert(o.place) {
+            if self.skip_image(pass, o.place) || self.pm.seen.insert(o.place) {
                 self.sample(d, cb, pass, 100 + k, o);
             } else {
                 let what = self.pm.place_name(o.place);
@@ -1067,9 +1067,7 @@ impl VkBackend<'_> {
             // An input is sampled before the first draw that reads it.
             let number = self.pm.group.as_ref().map_or(0, |g| g.number);
             for (k, o) in operands.iter().enumerate().filter(|(_, o)| !o.out) {
-                if self.skip_image(number, o.place) {
-                    self.sample(d, cb, number, 100 + k, o);
-                } else if self.pm.seen.insert(o.place) {
+                if self.skip_image(number, o.place) || self.pm.seen.insert(o.place) {
                     self.sample(d, cb, number, 100 + k, o);
                 }
                 if let Some(g) = self.pm.group.as_mut() {
@@ -1362,7 +1360,10 @@ mod tests {
     fn full_passes_parsing() {
         assert!(parse_full("").is_empty());
         assert_eq!(parse_full("12 a6724f20 376a323c").len(), 1);
-        assert_eq!(parse_hashes("12 A6724F20,376a323c"), ["a6724f20", "376a323c"]);
+        assert_eq!(
+            parse_hashes("12 A6724F20,376a323c"),
+            ["a6724f20", "376a323c"]
+        );
         assert!(parse_only("a6724f20 Only") && !parse_only("12 a6724f20"));
         let f = parse_full("12, 40\n7");
         assert_eq!(f, HashSet::from([7, 12, 40]));
