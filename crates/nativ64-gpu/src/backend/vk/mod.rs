@@ -198,6 +198,7 @@ mod tests {
 
     /// A `Gpu`, or None after printing the skip line (no loader or no suitable device).
     pub fn gpu_or_skip() -> Option<Gpu> {
+        super::rootblock::FULL_ROOT_ADDRESS.set(true);
         match Gpu::open() {
             Ok(g) => Some(g),
             Err(e) => {

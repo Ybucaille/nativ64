@@ -721,6 +721,37 @@ fn slot_runs(slots: &[usize]) -> usize {
     1 + slots.windows(2).filter(|w| w[1] != w[0] + 1).count()
 }
 
+/// Held for reading by a GPU submission (`gpu_submission`) and for writing by the calls that
+/// replace pages of the title's memory with views of the pool. A userptr import of pages that
+/// became a shared mapping makes the kernel reject every later submission (`EPERM`, the
+/// device is lost), and a change noted for the next submission does not help the one that
+/// imported the pages before the remap: the remaps wait for the submission instead.
+static REMAP_GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// A submission in progress: remaps of the title's pages wait until it is dropped.
+pub fn gpu_submission() -> std::sync::RwLockReadGuard<'static, ()> {
+    REMAP_GATE.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The write side of the gate for a remap, taken before the pool lock. A submission that
+/// outlasts the wait lets the remap go ahead (a stall must not become a deadlock).
+fn remap_gate() -> Option<std::sync::RwLockWriteGuard<'static, ()>> {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match REMAP_GATE.try_write() {
+            Ok(g) => return Some(g),
+            Err(std::sync::TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= end {
+                    eprintln!("nativ64-gpu: a remap of title pages did not wait out a submission");
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+        }
+    }
+}
+
 /// Maps `pages` (numbers) consecutively from `address` over what is there; no pages unmaps `n`
 /// pages. `address` must lie in one VirtualAlloc/XMem reservation.
 fn map_physical(address: *mut c_void, n: usize, pages: *const usize) -> bool {
@@ -731,6 +762,7 @@ fn map_physical(address: *mut c_void, n: usize, pages: *const usize) -> bool {
     if n == 0 || !base.is_multiple_of(PHYSICAL_PAGE) {
         return false;
     }
+    let _gate = remap_gate();
     let api = nativ64::api_ms_win_core_memory::free;
     if pages.is_null() {
         let mut p = pool().lock().unwrap_or_else(|e| e.into_inner());
@@ -756,6 +788,7 @@ fn map_physical(address: *mut c_void, n: usize, pages: *const usize) -> bool {
     if nativ64::api_ms_win_core_memory::mark_mapped(base, len, protect).is_err() {
         return false;
     }
+    let _noted = NoteChange(base, len);
     forget_views(&mut p, base, n, Unview::Remap);
     let runs = slot_runs(&slots) as u64;
     MAP_CALLS.fetch_add(1, Ordering::Relaxed);
@@ -800,6 +833,19 @@ fn map_physical(address: *mut c_void, n: usize, pages: *const usize) -> bool {
         i += run;
     }
     true
+}
+
+/// Records a change of a range on drop: `mark_mapped` records it before the pages are
+/// replaced, and the GPU thread may drop and import the range again in between (as
+/// anonymous memory), so the change is recorded once more when the replacing `mmap`s are
+/// done. A userptr import left over a range that became a shared mapping makes the kernel
+/// reject the next submission.
+struct NoteChange(usize, usize);
+
+impl Drop for NoteChange {
+    fn drop(&mut self) {
+        nativ64::api_ms_win_core_memory::note_change(self.0, self.1);
+    }
 }
 
 /// The file and offset a view of `slot` maps: the memfd, or the dma-buf of the slot's chunk.
@@ -915,6 +961,7 @@ pub fn alias_pages(dst: usize, src: &[usize]) -> bool {
     if n == 0 || !dst.is_multiple_of(PHYSICAL_PAGE) {
         return false;
     }
+    let _gate = remap_gate();
     let mut p = pool().lock().unwrap_or_else(|e| e.into_inner());
     if p.fd.is_none() && p.chunks.is_empty() {
         return false;
@@ -930,6 +977,7 @@ pub fn alias_pages(dst: usize, src: &[usize]) -> bool {
     if nativ64::api_ms_win_core_memory::mark_mapped(dst, len, protect).is_err() {
         return false;
     }
+    let _noted = NoteChange(dst, len);
     forget_views(&mut p, dst, n, Unview::Tile);
     for (i, &s) in slots.iter().enumerate() {
         let Some((fd, offset)) = slot_file(&p, s) else {
@@ -966,6 +1014,7 @@ pub fn unmap_pages(dst: usize, pages: usize) -> bool {
     if nativ64::api_ms_win_core_memory::mark_mapped(dst, len, protect).is_err() {
         return false;
     }
+    let _noted = NoteChange(dst, len);
     let mut p = pool().lock().unwrap_or_else(|e| e.into_inner());
     forget_views(&mut p, dst, pages, Unview::Tile);
     // SAFETY: replaces pages of a reservation the table owns with fresh anonymous memory.
@@ -2231,6 +2280,26 @@ mod tests {
             assert!(alias_pages(dst, &[pool2]));
             assert_eq!(XMemFreePhysicalPages(1, pages2.as_ptr()), 1);
             assert!(!alias_pages(dst, &[pool2]));
+        }
+    }
+
+    #[test]
+    fn a_map_records_its_change_after_the_pages_are_replaced() {
+        unsafe {
+            nativ64::api_ms_win_core_memory::watch_gpu_changes();
+            let (pool, pages) = region_with_pages(2, 2);
+            nativ64::api_ms_win_core_memory::take_gpu_changes();
+            assert_eq!(
+                XMemMapPhysicalPages(pool as *mut c_void, 1, pages.as_ptr().add(1)),
+                pool as *mut c_void
+            );
+            // once before the mmap (the table) and once after it: an import made in between
+            // is dropped again, or a driver rejects the submissions that name it
+            let mine = nativ64::api_ms_win_core_memory::take_gpu_changes()
+                .into_iter()
+                .filter(|&(a, n)| a == pool && n == PHYSICAL_PAGE)
+                .count();
+            assert!(mine >= 2, "{mine} change records");
         }
     }
 
