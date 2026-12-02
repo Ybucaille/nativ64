@@ -719,7 +719,7 @@ impl VkBackend<'_> {
         let (key, mip, layer) = match o.place {
             Place::Buffer { address, size } => {
                 let head = format!("  {way} {}: buffer {address:#x} +{size}", o.slot);
-                let full = self.pm.full.contains(&pass);
+                let full = self.pm.full.contains(&pass) || o.slot == "args";
                 self.pm.lines.push(Line::Buffer(head, address, size, full));
                 return;
             }
@@ -1024,6 +1024,14 @@ impl VkBackend<'_> {
                 let mut v = self.operands_of(pd);
                 if pd.is_some_and(|pd| pd.graphics.is_some()) {
                     v.extend(self.attachments());
+                }
+                // the records an indirect execution runs, as the submission left them
+                if let Some((address, size)) = super::indirect::argument_range(c) {
+                    v.push(Operand {
+                        out: false,
+                        slot: "args".into(),
+                        place: Place::Buffer { address, size },
+                    });
                 }
                 v
             }

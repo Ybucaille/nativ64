@@ -144,6 +144,26 @@ pub(super) fn span(kind: Kind, stride: u32, max: u32) -> u64 {
     u64::from(stride) * u64::from(max.saturating_sub(1)) + u64::from(kind.bytes())
 }
 
+/// The title address and size of the argument records of an `ExecuteIndirect` (for the pass map).
+pub(super) fn argument_range(c: &Command) -> Option<(u64, u64)> {
+    let Command::ExecuteIndirect {
+        signature,
+        max,
+        arguments,
+        offset,
+        ..
+    } = c
+    else {
+        return None;
+    };
+    let s = signature_data(*signature)?;
+    let kind = kind_of(&s.arguments, s.stride).ok()?;
+    let bytes = span(kind, s.stride, *max);
+    buffer_address(*arguments, *offset, bytes)
+        .ok()
+        .map(|at| (at, bytes))
+}
+
 /// The title address of `bytes` at `offset` in the buffer resource `resource`.
 fn buffer_address(resource: usize, offset: u64, bytes: u64) -> Result<u64, String> {
     // SAFETY: the pointer was recorded from a title resource (checked by `info_of`).
