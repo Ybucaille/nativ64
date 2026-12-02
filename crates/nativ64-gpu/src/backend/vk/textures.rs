@@ -247,7 +247,7 @@ fn holes_hash(len: usize) -> u64 {
 }
 
 /// A 64-bit hash of `b` (four multiplicative lanes, 32 bytes a round).
-fn hash64(b: &[u8]) -> u64 {
+pub(super) fn hash64(b: &[u8]) -> u64 {
     const K: [u64; 4] = [
         0x9e37_79b1_85eb_ca87,
         0xc2b2_ae3d_27d4_eb4f,
@@ -1710,6 +1710,7 @@ impl<'g> VkBackend<'g> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::compute::tests::{compute_pipeline, dispatch, unordered, words_at, WRITER};
     use super::super::draw::tests::{
         clear, draw, floats, pipeline, pixel, state, title_memory, TRIANGLE,
     };
@@ -2527,6 +2528,275 @@ mod tests {
             "{:?}",
             &pixels.bytes[..16]
         );
+    }
+
+    /// `glslc --target-env=vulkan1.3` of a compute fixture: 4x2 groups of threads read the
+    /// texel (x, y) of mip 0 of the sampled image the registry index in user dword 2 names,
+    /// and write its red bits at word `y * 8 + x` of the buffer user dwords 0 and 1 address.
+    const READER: &[u32] = &[
+        0x07230203, 0x00010600, 0x000d000b, 0x00000056, 0x00000000, 0x00020011, 0x00000001,
+        0x00020011, 0x000014b6, 0x00020011, 0x000014e3, 0x0006000b, 0x00000001, 0x4c534c47,
+        0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x000014e4, 0x00000001, 0x0008000f,
+        0x00000005, 0x00000004, 0x6e69616d, 0x00000000, 0x0000000b, 0x0000001f, 0x0000003c,
+        0x00060010, 0x00000004, 0x00000011, 0x00000004, 0x00000002, 0x00000001, 0x00030003,
+        0x00000002, 0x000001c2, 0x00070004, 0x455f4c47, 0x625f5458, 0x65666675, 0x65725f72,
+        0x65726566, 0x0065636e, 0x00090004, 0x455f4c47, 0x625f5458, 0x65666675, 0x65725f72,
+        0x65726566, 0x5f65636e, 0x63657675, 0x00000032, 0x00080004, 0x455f4c47, 0x6e5f5458,
+        0x6e756e6f, 0x726f6669, 0x75715f6d, 0x66696c61, 0x00726569, 0x000b0004, 0x455f4c47,
+        0x735f5458, 0x6c706d61, 0x656c7265, 0x745f7373, 0x75747865, 0x665f6572, 0x74636e75,
+        0x736e6f69, 0x00000000, 0x000a0004, 0x475f4c47, 0x4c474f4f, 0x70635f45, 0x74735f70,
+        0x5f656c79, 0x656e696c, 0x7269645f, 0x69746365, 0x00006576, 0x00080004, 0x475f4c47,
+        0x4c474f4f, 0x6e695f45, 0x64756c63, 0x69645f65, 0x74636572, 0x00657669, 0x00040005,
+        0x00000004, 0x6e69616d, 0x00000000, 0x00030005, 0x00000008, 0x00000078, 0x00080005,
+        0x0000000b, 0x475f6c67, 0x61626f6c, 0x766e496c, 0x7461636f, 0x496e6f69, 0x00000044,
+        0x00030005, 0x00000010, 0x00000079, 0x00040005, 0x00000016, 0x64726f57, 0x00000073,
+        0x00040006, 0x00000016, 0x00000000, 0x00000077, 0x00040005, 0x00000018, 0x5f74756f,
+        0x00000000, 0x00030005, 0x0000001a, 0x00000050, 0x00050006, 0x0000001a, 0x00000000,
+        0x746f6f72, 0x00000000, 0x00040005, 0x0000001d, 0x746f6f52, 0x00000000, 0x00050006,
+        0x0000001d, 0x00000000, 0x72657375, 0x00000000, 0x00030005, 0x0000001f, 0x00006370,
+        0x00030005, 0x00000030, 0x00786469, 0x00030005, 0x00000038, 0x00000076, 0x00040005,
+        0x0000003c, 0x67616d69, 0x00007365, 0x00040047, 0x0000000b, 0x0000000b, 0x0000001c,
+        0x00040047, 0x00000015, 0x00000006, 0x00000004, 0x00030047, 0x00000016, 0x00000002,
+        0x00050048, 0x00000016, 0x00000000, 0x00000023, 0x00000000, 0x00030047, 0x00000018,
+        0x000014ec, 0x00030047, 0x0000001a, 0x00000002, 0x00050048, 0x0000001a, 0x00000000,
+        0x00000023, 0x00000000, 0x00040047, 0x0000001c, 0x00000006, 0x00000004, 0x00030047,
+        0x0000001d, 0x00000002, 0x00040048, 0x0000001d, 0x00000000, 0x00000018, 0x00050048,
+        0x0000001d, 0x00000000, 0x00000023, 0x00000000, 0x00040047, 0x0000003c, 0x00000021,
+        0x00000000, 0x00040047, 0x0000003c, 0x00000022, 0x00000000, 0x00020013, 0x00000002,
+        0x00030021, 0x00000003, 0x00000002, 0x00040015, 0x00000006, 0x00000020, 0x00000000,
+        0x00040020, 0x00000007, 0x00000007, 0x00000006, 0x00040017, 0x00000009, 0x00000006,
+        0x00000003, 0x00040020, 0x0000000a, 0x00000001, 0x00000009, 0x0004003b, 0x0000000a,
+        0x0000000b, 0x00000001, 0x0004002b, 0x00000006, 0x0000000c, 0x00000000, 0x00040020,
+        0x0000000d, 0x00000001, 0x00000006, 0x0004002b, 0x00000006, 0x00000011, 0x00000001,
+        0x00030027, 0x00000014, 0x000014e5, 0x0003001d, 0x00000015, 0x00000006, 0x0003001e,
+        0x00000016, 0x00000015, 0x00040020, 0x00000014, 0x000014e5, 0x00000016, 0x00040020,
+        0x00000017, 0x00000007, 0x00000014, 0x00030027, 0x00000019, 0x000014e5, 0x0003001e,
+        0x0000001a, 0x00000019, 0x0004002b, 0x00000006, 0x0000001b, 0x00000020, 0x0004001c,
+        0x0000001c, 0x00000006, 0x0000001b, 0x0003001e, 0x0000001d, 0x0000001c, 0x00040020,
+        0x00000019, 0x000014e5, 0x0000001d, 0x00040020, 0x0000001e, 0x00000009, 0x0000001a,
+        0x0004003b, 0x0000001e, 0x0000001f, 0x00000009, 0x00040015, 0x00000020, 0x00000020,
+        0x00000001, 0x0004002b, 0x00000020, 0x00000021, 0x00000000, 0x00040020, 0x00000022,
+        0x00000009, 0x00000019, 0x00040020, 0x00000025, 0x000014e5, 0x00000006, 0x0004002b,
+        0x00000020, 0x0000002a, 0x00000001, 0x00040017, 0x0000002d, 0x00000006, 0x00000002,
+        0x0004002b, 0x00000020, 0x00000033, 0x00000002, 0x00030016, 0x00000036, 0x00000020,
+        0x00040020, 0x00000037, 0x00000007, 0x00000036, 0x00090019, 0x00000039, 0x00000036,
+        0x00000001, 0x00000000, 0x00000000, 0x00000000, 0x00000001, 0x00000000, 0x0003001d,
+        0x0000003a, 0x00000039, 0x00040020, 0x0000003b, 0x00000000, 0x0000003a, 0x0004003b,
+        0x0000003b, 0x0000003c, 0x00000000, 0x00040020, 0x0000003e, 0x00000000, 0x00000039,
+        0x00040017, 0x00000045, 0x00000020, 0x00000002, 0x00040017, 0x00000047, 0x00000036,
+        0x00000004, 0x0004002b, 0x00000006, 0x0000004c, 0x00000008, 0x0004002b, 0x00000006,
+        0x00000053, 0x00000004, 0x0004002b, 0x00000006, 0x00000054, 0x00000002, 0x0006002c,
+        0x00000009, 0x00000055, 0x00000053, 0x00000054, 0x00000011, 0x00050036, 0x00000002,
+        0x00000004, 0x00000000, 0x00000003, 0x000200f8, 0x00000005, 0x0004003b, 0x00000007,
+        0x00000008, 0x00000007, 0x0004003b, 0x00000007, 0x00000010, 0x00000007, 0x0004003b,
+        0x00000017, 0x00000018, 0x00000007, 0x0004003b, 0x00000007, 0x00000030, 0x00000007,
+        0x0004003b, 0x00000037, 0x00000038, 0x00000007, 0x00050041, 0x0000000d, 0x0000000e,
+        0x0000000b, 0x0000000c, 0x0004003d, 0x00000006, 0x0000000f, 0x0000000e, 0x0003003e,
+        0x00000008, 0x0000000f, 0x00050041, 0x0000000d, 0x00000012, 0x0000000b, 0x00000011,
+        0x0004003d, 0x00000006, 0x00000013, 0x00000012, 0x0003003e, 0x00000010, 0x00000013,
+        0x00050041, 0x00000022, 0x00000023, 0x0000001f, 0x00000021, 0x0004003d, 0x00000019,
+        0x00000024, 0x00000023, 0x00060041, 0x00000025, 0x00000026, 0x00000024, 0x00000021,
+        0x00000021, 0x0006003d, 0x00000006, 0x00000027, 0x00000026, 0x00000002, 0x00000004,
+        0x00050041, 0x00000022, 0x00000028, 0x0000001f, 0x00000021, 0x0004003d, 0x00000019,
+        0x00000029, 0x00000028, 0x00060041, 0x00000025, 0x0000002b, 0x00000029, 0x00000021,
+        0x0000002a, 0x0006003d, 0x00000006, 0x0000002c, 0x0000002b, 0x00000002, 0x00000004,
+        0x00050050, 0x0000002d, 0x0000002e, 0x00000027, 0x0000002c, 0x0004007c, 0x00000014,
+        0x0000002f, 0x0000002e, 0x0003003e, 0x00000018, 0x0000002f, 0x00050041, 0x00000022,
+        0x00000031, 0x0000001f, 0x00000021, 0x0004003d, 0x00000019, 0x00000032, 0x00000031,
+        0x00060041, 0x00000025, 0x00000034, 0x00000032, 0x00000021, 0x00000033, 0x0006003d,
+        0x00000006, 0x00000035, 0x00000034, 0x00000002, 0x00000004, 0x0003003e, 0x00000030,
+        0x00000035, 0x0004003d, 0x00000006, 0x0000003d, 0x00000030, 0x00050041, 0x0000003e,
+        0x0000003f, 0x0000003c, 0x0000003d, 0x0004003d, 0x00000039, 0x00000040, 0x0000003f,
+        0x0004003d, 0x00000006, 0x00000041, 0x00000008, 0x0004007c, 0x00000020, 0x00000042,
+        0x00000041, 0x0004003d, 0x00000006, 0x00000043, 0x00000010, 0x0004007c, 0x00000020,
+        0x00000044, 0x00000043, 0x00050050, 0x00000045, 0x00000046, 0x00000042, 0x00000044,
+        0x0007005f, 0x00000047, 0x00000048, 0x00000040, 0x00000046, 0x00000002, 0x00000021,
+        0x00050051, 0x00000036, 0x00000049, 0x00000048, 0x00000000, 0x0003003e, 0x00000038,
+        0x00000049, 0x0004003d, 0x00000014, 0x0000004a, 0x00000018, 0x0004003d, 0x00000006,
+        0x0000004b, 0x00000010, 0x00050084, 0x00000006, 0x0000004d, 0x0000004b, 0x0000004c,
+        0x0004003d, 0x00000006, 0x0000004e, 0x00000008, 0x00050080, 0x00000006, 0x0000004f,
+        0x0000004d, 0x0000004e, 0x0004003d, 0x00000036, 0x00000050, 0x00000038, 0x0004007c,
+        0x00000006, 0x00000051, 0x00000050, 0x00060041, 0x00000025, 0x00000052, 0x0000004a,
+        0x00000021, 0x0000004f, 0x0005003e, 0x00000052, 0x00000051, 0x00000002, 0x00000004,
+        0x000100fd, 0x00010038,
+    ];
+
+    /// A dispatch reads the occluder depth a title fills by hand (R32_FLOAT, 7 mips, a console
+    /// layout) through a placed view, in the memory `memory_of` makes, then again after the title
+    /// filled it with other values.
+    fn a_dispatch_reads_a_placed_float_image_with_mips(memory_of: fn(&ResourceDesc) -> u64) {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let pd = desc(128, 72, 7, 41, 0x30_0000, 256);
+        let memory = memory_of(&pd);
+        // SAFETY: `ResourceDesc` is 56 bytes of integers.
+        let rd: [u32; 14] = unsafe { std::mem::transmute(pd) };
+        let mut vd = [0u32; 16];
+        vd[0] = 41;
+        vd[1] = 4;
+        vd[2] = 0x1688;
+        vd[4] = 7;
+        vd[10] = memory as u32;
+        vd[11] = (memory >> 32) as u32;
+        let t = table();
+        // SAFETY: valid descriptions and a slot in title memory.
+        let index = unsafe {
+            create_placed_shader_resource_view(
+                std::ptr::null_mut(),
+                rd.as_ptr().cast(),
+                vd.as_ptr().cast(),
+                t,
+            );
+            crate::d3d12::descriptor::registry_index_at(t)
+        };
+        let out = title_memory(&[0u8; 64]);
+        let pipe = compute_pipeline(Some(READER));
+        b.execute(&[dispatch(pipe, out, index.expect("a registered view"), t)]);
+        assert_eq!(b.stats.dispatched, 1, "{:?}", b.stats);
+        let placed = b.placed.values().flatten().find(|t| t.address == memory);
+        assert_eq!(placed.map(|t| t.uploads), Some(1), "{:?}", b.stats);
+        let got: Vec<f32> = words_at(out, 16).into_iter().map(f32::from_bits).collect();
+        let want: Vec<f32> = (0..16)
+            .map(|i| 1.0 + (i % 8) as f32 * 0.25 + (i / 8) as f32 * 16.0)
+            .collect();
+        assert_eq!(got, want);
+        // the title fills the memory again (a later frame): the next dispatch reads the new bytes
+        // SAFETY: committed, writable title memory of the layout's size.
+        let mem = unsafe {
+            std::slice::from_raw_parts_mut(
+                memory as *mut u8,
+                Layout::new(&pd).unwrap().size as usize,
+            )
+        };
+        let layout = Layout::new(&pd).unwrap();
+        let m = &layout.planes[0].mips[0];
+        let linear: Vec<u8> = (0..m.width * m.height)
+            .flat_map(|i| (100.0 + (i % m.width) as f32).to_le_bytes())
+            .collect();
+        let row = m.width as usize * 4;
+        tile(
+            &layout,
+            0,
+            0,
+            memory,
+            mem,
+            &linear,
+            (row, row * m.height as usize),
+        )
+        .unwrap();
+        b.execute(&[dispatch(pipe, out, index.expect("a registered view"), t)]);
+        let placed = b.placed.values().flatten().find(|t| t.address == memory);
+        assert_eq!(placed.map(|t| t.uploads), Some(2), "{:?}", b.stats);
+        let got: Vec<f32> = words_at(out, 16).into_iter().map(f32::from_bits).collect();
+        let want: Vec<f32> = (0..16).map(|i| 100.0 + (i % 8) as f32).collect();
+        assert_eq!(got, want);
+    }
+
+    /// The memory of `d` filled as `a_dispatch_reads_a_placed_float_image_with_mips` expects.
+    fn occluder_memory(d: &ResourceDesc) -> u64 {
+        tiled_memory(d, |mip, _, x, y| {
+            (1.0 + mip as f32 + x as f32 * 0.25 + y as f32 * 16.0)
+                .to_le_bytes()
+                .to_vec()
+        })
+    }
+
+    #[test]
+    fn a_dispatch_reads_an_uploaded_placed_float_image_with_mips() {
+        a_dispatch_reads_a_placed_float_image_with_mips(occluder_memory);
+    }
+
+    /// The pool pages of the title's physical memory, mapped at an address of its own.
+    fn pool_occluder_memory(d: &ResourceDesc) -> u64 {
+        use crate::xmem::{XMemAllocatePhysicalPages, XMemMapPhysicalPages, XMemVirtualAlloc};
+        let page = 64 << 10;
+        // SAFETY: a reservation of one page, one physical page mapped into it.
+        let at = unsafe {
+            let base = XMemVirtualAlloc(std::ptr::null_mut(), page, 0x2000, 3, 0x04);
+            assert!(!base.is_null());
+            let (mut count, mut pages) = (1usize, [0usize; 1]);
+            assert_eq!(
+                XMemAllocatePhysicalPages(0, &mut count, pages.as_mut_ptr()),
+                1
+            );
+            assert_eq!(XMemMapPhysicalPages(base, 1, pages.as_ptr()), base);
+            base as u64
+        };
+        let layout = Layout::new(d).unwrap();
+        assert!(layout.size as usize <= page);
+        // SAFETY: the mapped page, `layout.size` bytes of it.
+        let mem = unsafe { std::slice::from_raw_parts_mut(at as *mut u8, layout.size as usize) };
+        let m = &layout.planes[0].mips;
+        for (mip, m) in m.iter().enumerate() {
+            let linear: Vec<u8> = (0..m.width * m.height)
+                .flat_map(|i| {
+                    let (x, y) = (i % m.width, i / m.width);
+                    (1.0 + mip as f32 + x as f32 * 0.25 + y as f32 * 16.0).to_le_bytes()
+                })
+                .collect();
+            let row = m.width as usize * 4;
+            tile(
+                &layout,
+                0,
+                mip as u32,
+                at,
+                mem,
+                &linear,
+                (row, row * m.height as usize),
+            )
+            .unwrap();
+        }
+        at
+    }
+
+    #[test]
+    fn a_dispatch_reads_a_placed_float_image_over_pool_pages() {
+        a_dispatch_reads_a_placed_float_image_with_mips(pool_occluder_memory);
+    }
+
+    #[test]
+    fn a_placed_image_over_memory_a_dispatch_wrote_is_uploaded_again() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let pd = desc(8, 2, 1, 41, 0x30_0000, 256);
+        // the memory of the image is the output buffer of a dispatch
+        let memory = title_memory(&[0u8; 4096]);
+        // SAFETY: `ResourceDesc` is 56 bytes of integers.
+        let rd: [u32; 14] = unsafe { std::mem::transmute(pd) };
+        let mut vd = [0u32; 16];
+        vd[0] = 41;
+        vd[1] = 4;
+        vd[2] = 0x1688;
+        vd[4] = 1;
+        vd[10] = memory as u32;
+        vd[11] = (memory >> 32) as u32;
+        let t = table();
+        // SAFETY: valid descriptions and a slot in title memory.
+        let index = unsafe {
+            create_placed_shader_resource_view(
+                std::ptr::null_mut(),
+                rd.as_ptr().cast(),
+                vd.as_ptr().cast(),
+                t,
+            );
+            crate::d3d12::descriptor::registry_index_at(t)
+        }
+        .expect("a registered view");
+        let read = compute_pipeline(Some(READER));
+        let write = compute_pipeline(Some(WRITER));
+        let out = title_memory(&[0u8; 64]);
+        let (_, utable, uindex) = unordered(4);
+        b.execute(&[dispatch(read, out, index, t)]);
+        assert!(words_at(out, 16).iter().all(|&w| w == 0));
+        // the GPU fills the memory, which no write watch can see
+        b.execute(&[dispatch(write, memory, uindex, utable)]);
+        assert_eq!(words_at(memory, 2), [0xCAFE_0000, 0xCAFE_0001]);
+        b.execute(&[dispatch(read, out, index, t)]);
+        let placed = b.placed.values().flatten().find(|t| t.address == memory);
+        assert_eq!(placed.map(|t| t.uploads), Some(2), "{:?}", b.stats);
+        assert!(words_at(out, 16).iter().any(|&w| w != 0), "{:?}", b.stats);
     }
 
     #[test]

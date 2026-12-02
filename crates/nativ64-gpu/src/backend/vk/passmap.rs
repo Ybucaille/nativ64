@@ -809,10 +809,20 @@ impl VkBackend<'_> {
                     // SAFETY: committed title memory.
                     let b = unsafe { std::slice::from_raw_parts(address as *const u8, n as usize) };
                     let z = b.iter().filter(|&&x| x != 0).count();
+                    // the hash of the memory now, to tell memory changed since the upload from
+                    // an upload that lost the data
+                    let size = t.layout.as_ref().map_or(0, |l| l.size as usize);
+                    let now = committed(address as usize, size).then(|| {
+                        // SAFETY: committed title memory.
+                        super::textures::hash64(unsafe {
+                            std::slice::from_raw_parts(address as *const u8, size)
+                        })
+                    });
                     let up = format!(
-                        "uploads {} hash {:?} seen {} submission {} layout {}",
+                        "uploads {} hash {:?} now {:?} seen {} submission {} layout {}",
                         t.uploads,
                         t.uploaded,
+                        now,
                         t.seen,
                         self.tex.submission,
                         t.layout.as_ref().map_or(0, |l| l.size)

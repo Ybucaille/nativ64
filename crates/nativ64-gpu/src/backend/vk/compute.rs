@@ -213,7 +213,7 @@ impl VkBackend<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::draw::tests::title_memory;
     use super::super::indirect::tests::{arguments, signature};
     use super::super::pipeline::COMPUTE_MODULES;
@@ -244,7 +244,7 @@ mod tests {
     ///                vec4(1.0, 0.5, 0.0, 1.0));
     /// }
     /// ```
-    const WRITER: &[u32] = &[
+    pub(in crate::backend::vk) const WRITER: &[u32] = &[
         0x07230203, 0x00010600, 0x000d000b, 0x0000005a, 0x00000000, 0x00020011, 0x00000001,
         0x00020011, 0x00000038, 0x00020011, 0x000014b5, 0x00020011, 0x000014b6, 0x00020011,
         0x000014bd, 0x00020011, 0x000014e3, 0x0006000b, 0x00000001, 0x4c534c47, 0x6474732e,
@@ -349,7 +349,7 @@ mod tests {
 
     /// A compute pipeline object whose translation is `module` (None: the blob is garbage and
     /// the real translator decides).
-    fn compute_pipeline(module: Option<&[u32]>) -> usize {
+    pub(in crate::backend::vk) fn compute_pipeline(module: Option<&[u32]>) -> usize {
         let blob: &'static [u8] = Vec::leak(vec![0u8; 16]);
         let mut desc = [0u8; 24];
         desc[8..16].copy_from_slice(&(blob.as_ptr() as u64).to_le_bytes());
@@ -377,7 +377,12 @@ mod tests {
 
     /// The commands of a dispatch of two groups: the output buffer `out` (root parameter 0),
     /// the registry index of the storage image (parameter 1), the table that holds its view.
-    fn dispatch(pipe: usize, out: u64, index: u32, table: u64) -> Vec<Command> {
+    pub(in crate::backend::vk) fn dispatch(
+        pipe: usize,
+        out: u64,
+        index: u32,
+        table: u64,
+    ) -> Vec<Command> {
         vec![
             Command::SetPipeline { pipeline: pipe },
             Command::RootView {
@@ -407,7 +412,7 @@ mod tests {
     }
 
     /// An 8x2 RGBA8 texture (with `flags`), a UAV of it in a table, and the index of the view.
-    fn unordered(flags: u32) -> (usize, u64, u32) {
+    pub(in crate::backend::vk) fn unordered(flags: u32) -> (usize, u64, u32) {
         let tex = texture(8, 2, 28, flags);
         let table = title_memory(&[0u8; 256]);
         // SAFETY: a live resource, no description, a slot in title memory.
@@ -424,7 +429,7 @@ mod tests {
         (tex, table, index.expect("a registered view"))
     }
 
-    fn words_at(address: u64, n: usize) -> Vec<u32> {
+    pub(in crate::backend::vk) fn words_at(address: u64, n: usize) -> Vec<u32> {
         // SAFETY: title memory of at least `n` words that the test made.
         unsafe { std::slice::from_raw_parts(address as *const u32, n) }.to_vec()
     }
