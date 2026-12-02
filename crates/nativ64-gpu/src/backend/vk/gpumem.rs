@@ -257,6 +257,13 @@ fn import_cap() -> usize {
     })
 }
 
+/// Ranges `GpuMemory::drop_changed` handled, for the next `sync` to report.
+#[derive(Default)]
+struct Carried {
+    dropped: Vec<(usize, usize)>,
+    changed: Vec<(usize, usize)>,
+}
+
 pub struct GpuMemory<'g> {
     gpu: &'g Gpu,
     imports: BTreeMap<usize, Import<'g>>,
@@ -268,6 +275,8 @@ pub struct GpuMemory<'g> {
     changed: Vec<(usize, usize)>,
     /// The `(start, end)` title ranges of the imports the last `sync` dropped.
     dropped: Vec<(usize, usize)>,
+    /// What `drop_changed` dropped and saw changed since the last `sync`, which reports it.
+    carried: Carried,
     /// The `epoch` the frame in progress began at (`end_frame`).
     frame_start: u64,
     /// The `epoch` the previous frame began at: imports used since are protected from the cap
@@ -286,6 +295,7 @@ impl<'g> GpuMemory<'g> {
             epoch: 0,
             changed: Vec::new(),
             dropped: Vec::new(),
+            carried: Carried::default(),
             frame_start: 0,
             last_frame_start: None,
         }
@@ -405,6 +415,11 @@ impl<'g> GpuMemory<'g> {
         // a replaced import goes now: what was translated into it (view records) has another
         // device address, like a dropped one's, or it would keep naming freed memory
         self.dropped.clear();
+        let Carried {
+            dropped: carried_drops,
+            changed: carried_changes,
+        } = std::mem::take(&mut self.carried);
+        self.dropped.extend(carried_drops);
         let replaced = std::mem::take(&mut self.retired);
         self.dropped
             .extend(replaced.iter().map(|(s, i)| (*s, i.end)));
@@ -412,13 +427,14 @@ impl<'g> GpuMemory<'g> {
         let replaced = !self.dropped.is_empty();
         self.epoch += 1;
         self.changed = table::take_gpu_changes();
-        let changed = !self.changed.is_empty();
+        let changed = !self.changed.is_empty() || !carried_changes.is_empty();
         let mut any = changed || replaced;
         if changed {
             let changes = std::mem::take(&mut self.changed);
             self.forget(&changes);
             self.changed = changes;
         }
+        self.changed.extend(carried_changes);
         self.keep_held(IDLE_SUBMISSIONS, held);
         any |= self.retire(IDLE_SUBMISSIONS, import_cap());
         // the imports over every range changed before this sync are gone: pool slots left
@@ -446,6 +462,22 @@ impl<'g> GpuMemory<'g> {
                 i.used = epoch;
             }
         }
+    }
+
+    /// Drops now the imports over ranges the title changed since the last `sync`, for a
+    /// submission that is not a replay (a present): the driver takes every import into each
+    /// submission, and one over pages that became a shared mapping makes it reject them
+    /// all. The next `sync` reports what went (`dropped`, `changed`) as if it had done it.
+    pub fn drop_changed(&mut self) {
+        let changes = table::take_gpu_changes();
+        if changes.is_empty() {
+            return;
+        }
+        let before = self.dropped.len();
+        self.forget(&changes);
+        let gone: Vec<_> = self.dropped.drain(before..).collect();
+        self.carried.dropped.extend(gone);
+        self.carried.changed.extend(changes);
     }
 
     pub fn forget(&mut self, changes: &[(usize, usize)]) {

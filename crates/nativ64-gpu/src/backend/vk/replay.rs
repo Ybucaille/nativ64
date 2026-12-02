@@ -552,6 +552,8 @@ impl<'g> VkBackend<'g> {
     /// Replay `lists` in order and wait for the GPU to be idle.
     pub fn execute(&mut self, lists: &[Vec<Command>]) {
         let gpu = self.gpu;
+        // no remap of the title's pages between the imports and the submissions that use them
+        let _remaps = crate::xmem::gpu_submission();
         let t0 = std::time::Instant::now();
         super::profile::exec_take();
         let _call = super::profile::call(false, super::profile::Step::Begin);

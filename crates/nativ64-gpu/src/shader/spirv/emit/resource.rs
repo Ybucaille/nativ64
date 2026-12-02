@@ -1078,6 +1078,17 @@ impl<'a> Tr<'a> {
         self.g.op(Op::UConvert, t, &[x])
     }
 
+    /// A 64-bit address as the 48 bits the console's address words hold, sign-extended from
+    /// bit 47: the title is handed addresses with bits 63:48 cleared (RADV puts its memory in
+    /// the upper half, `0xffff8...`; the title ORs flags into the high word), so a device
+    /// address is rebuilt from the words it holds with this.
+    fn sign_extend_48(&mut self, a: u32) -> u32 {
+        let t64 = self.t64();
+        let sixteen = self.k64(16);
+        let up = self.g.op(Op::ShiftLeftLogical, t64, &[a, sixteen]);
+        self.g.op(Op::ShiftRightArithmetic, t64, &[up, sixteen])
+    }
+
     fn add64(&mut self, a: u32, b: u32) -> u32 {
         let t = self.t64();
         self.g.op(Op::IAdd, t, &[a, b])
@@ -1342,11 +1353,7 @@ impl<'a> Tr<'a> {
         let thirty_two = self.g.k(32);
         let hi = self.g.op(Op::ShiftLeftLogical, t64, &[hi, thirty_two]);
         let base = self.g.op(Op::BitwiseOr, t64, &[lo, hi]);
-        // The V# keeps 48 bits of base: a device address with bit 47 set (RADV puts its
-        // memory in the upper half) is the sign extension of those.
-        let sixteen64 = self.k64(16);
-        let up = self.g.op(Op::ShiftLeftLogical, t64, &[base, sixteen64]);
-        let base = self.g.op(Op::ShiftRightArithmetic, t64, &[up, sixteen64]);
+        let base = self.sign_extend_48(base);
         let sh = self.g.op(Op::ShiftRightLogical, tu, &[w[1], sixteen]);
         let stride = self.g.op(Op::BitwiseAnd, tu, &[sh, mask14]);
         let (all, zero) = (self.g.k(u32::MAX), self.g.k(0));
@@ -2003,6 +2010,7 @@ impl<'a> Tr<'a> {
         let thirty_two = self.g.k(32);
         let hi = self.g.op(Op::ShiftLeftLogical, t64, &[hi, thirty_two]);
         let base = self.g.op(Op::BitwiseOr, t64, &[lo, hi]);
+        let base = self.sign_extend_48(base);
         let base = self.add64(base, off);
         for j in 0..n {
             let a = self.add_k64(base, 4 * j as u64);
