@@ -75,6 +75,12 @@ fn parse_hashes(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Whether the arm file holds the word `only`.
+fn parse_only(text: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| w.eq_ignore_ascii_case("only"))
+}
+
 /// The words of a buffer a full pass keeps: the first [`DUMP_WORDS`], and where the nonzero ones lie.
 fn dump_words(b: &[u8]) -> String {
     let words: Vec<u32> = b
@@ -307,6 +313,8 @@ pub(super) struct PassMap {
     full: HashSet<u32>,
     /// Hex digits of shader hashes: a dispatch whose pipeline has one of them is kept whole.
     full_hashes: Vec<String>,
+    /// The arm file says `only`: images are sampled in the whole passes alone (a light map).
+    only: bool,
     next: u32,
     lines: Vec<Line>,
     group: Option<Group>,
@@ -763,6 +771,10 @@ impl VkBackend<'_> {
             4
         };
         let full = self.pm.full.contains(&pass);
+        if self.pm.only && !full {
+            self.pm.text(format!("{head}: not sampled (only)"));
+            return;
+        }
         let rows = sample_rows(h, full);
         let stride = (u64::from(w) * u64::from(bytes)).next_multiple_of(u64::from(bytes) * 4);
         let size = stride * rows.len() as u64;
@@ -1206,6 +1218,7 @@ impl VkBackend<'_> {
                 self.pm.active = true;
                 self.pm.full = parse_full(&text);
                 self.pm.full_hashes = parse_hashes(&text);
+                self.pm.only = parse_only(&text);
             }
         }
     }
@@ -1264,6 +1277,7 @@ mod tests {
         assert!(parse_full("").is_empty());
         assert_eq!(parse_full("12 a6724f20 376a323c").len(), 1);
         assert_eq!(parse_hashes("12 A6724F20,376a323c"), ["a6724f20", "376a323c"]);
+        assert!(parse_only("a6724f20 Only") && !parse_only("12 a6724f20"));
         let f = parse_full("12, 40\n7");
         assert_eq!(f, HashSet::from([7, 12, 40]));
     }
