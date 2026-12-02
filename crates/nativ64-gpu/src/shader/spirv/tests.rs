@@ -5002,8 +5002,8 @@ pub(crate) mod stage {
         // table_base[8] once for the descriptor, view_table once per buffer load
         assert_eq!(aligned_loads(&w, 8), 3);
         // the root block: user_data[32], table_base[32], view_table, table_reach[32],
-        // user_high[30]
-        assert!(insts(&w).iter().any(|(op, o)| *op == 30 && o.len() == 6));
+        // user_high[30], ranges[32]
+        assert!(insts(&w).iter().any(|(op, o)| *op == 30 && o.len() == 7));
     }
 
     #[test]
@@ -8747,6 +8747,25 @@ pub(crate) mod stage {
                 Some(Gpu::new().unwrap_or_else(|e| panic!("NATIV64_SPIRV_RUN is set: {e}")))
             })
             .as_ref()
+    }
+
+    #[test]
+    fn stores_past_the_imported_extent_of_a_root_pointer_are_dropped() {
+        let Some(g) = device() else { return };
+        let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let t = translate_full(&cs_ids(), None);
+        // the V# is unbounded (num_records -1): only the root block's extent bounds it
+        let reach = 40;
+        let out = g
+            .run_stage_reach(&t.words, [2, 2, 1], 16 * 8, reach)
+            .unwrap();
+        for y in 0..8u32 {
+            for x in 0..16u32 {
+                let i = (y * 16 + x) as usize;
+                let want = if i < reach { x | y << 8 } else { 0 };
+                assert_eq!(out[i], want, "({x}, {y})");
+            }
+        }
     }
 
     #[test]

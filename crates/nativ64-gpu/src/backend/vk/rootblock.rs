@@ -11,6 +11,9 @@
 //! u32 user_high[30]   at 520   user dwords 32..62: a compute program reads its parameters
 //!                              past the 16 user SGPRs from memory, up to user dword 46 in
 //!                              the first title (`spill_loads`, `shader/spirv/emit/resource.rs`)
+//! u64 ranges[8][2]   at 640   the imported extent of each root descriptor's pointer, as
+//!                              `[lo, hi)` device addresses (unused entries 0): the shader
+//!                              bounds a buffer built from a bare address to what is imported
 //! ```
 //!
 //! A row of the layout (`first dword` = SGPR n, `user sgprs` = count, `slot` = root parameter)
@@ -36,12 +39,16 @@ const TABLE_REACH: usize = VIEW_TABLE + 8;
 /// The user dwords from `USER_DWORDS` on, after the reaches and up to the stride.
 const USER_HIGH: usize = TABLE_REACH + 4 * USER_DWORDS;
 /// Every user dword a layout row may name (tables only the first `USER_DWORDS`).
-pub const ALL_USER_DWORDS: usize = USER_DWORDS + (STRIDE - USER_HIGH) / 4;
+pub const ALL_USER_DWORDS: usize = USER_DWORDS + 30;
+/// Where the imported extents of the root descriptors start.
+const RANGES: usize = USER_HIGH + 4 * (ALL_USER_DWORDS - USER_DWORDS);
+/// How many extents the block holds (more distinct root descriptors go unbounded).
+pub const RANGE_COUNT: usize = 8;
 /// Size of the block.
-pub const BLOCK: usize = USER_HIGH + 4 * (ALL_USER_DWORDS - USER_DWORDS);
+pub const BLOCK: usize = RANGES + 16 * RANGE_COUNT;
 /// Distance between two blocks in the arena (the push constant is any address; this keeps
 /// each block on its own cache lines).
-pub const STRIDE: usize = 640;
+pub const STRIDE: usize = 768;
 
 /// The byte offset of user dword `n` in the block.
 pub const fn user_offset(n: usize) -> usize {
@@ -175,6 +182,7 @@ pub fn fill(
     let mut b = [0u8; BLOCK];
     // what each user dword was given: (root type, slot)
     let mut owner = [None; ALL_USER_DWORDS];
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
     let user = |b: &mut [u8; BLOCK], n: usize, v: u32| {
         let at = user_offset(n);
         b[at..at + 4].copy_from_slice(&v.to_le_bytes())
@@ -224,10 +232,14 @@ pub fn fill(
                 }
             }
             1 => {
-                let (a, _) = tr(
+                let (a, reach) = tr(
                     args.views.get(&slot).copied().unwrap_or(0),
                     "a root descriptor",
                 )?;
+                let end = a.saturating_add(reach);
+                if reach > 0 && !ranges.contains(&(a, end)) && ranges.len() < RANGE_COUNT {
+                    ranges.push((a, end));
+                }
                 user(&mut b, n, a as u32);
                 if count > 1 {
                     user(&mut b, n + 1, root_high_word(a));
@@ -255,6 +267,10 @@ pub fn fill(
             }
             _ => {}
         }
+    }
+    for (i, (lo, hi)) in ranges.iter().enumerate() {
+        b[RANGES + 16 * i..RANGES + 16 * i + 8].copy_from_slice(&lo.to_le_bytes());
+        b[RANGES + 16 * i + 8..RANGES + 16 * i + 16].copy_from_slice(&hi.to_le_bytes());
     }
     b[VIEW_TABLE..VIEW_TABLE + 8].copy_from_slice(&view_table.to_le_bytes());
     Ok(b)
@@ -362,7 +378,13 @@ mod tests {
         assert_eq!(u64_at(&b, 384), 0xabc0);
         assert_eq!(u32_at(&b, 392 + 4 * 14), 0x40);
         assert_eq!(u32_at(&b, 392 + 4 * 8), 0, "a root descriptor has no reach");
-        assert_eq!((BLOCK, ALL_USER_DWORDS), (640, 62));
+        assert_eq!((BLOCK, ALL_USER_DWORDS), (768, 62));
+        // the root descriptor's imported extent, once (the two table rows add none)
+        assert_eq!(
+            (u64_at(&b, RANGES), u64_at(&b, RANGES + 8)),
+            (0x1_0000_1100, 0x1_0000_1140)
+        );
+        assert_eq!(u64_at(&b, RANGES + 16), 0);
         const { assert!(STRIDE >= BLOCK && STRIDE.is_multiple_of(64)) };
         // a new root signature forgets the arguments
         args.apply(&Command::RootSignature {

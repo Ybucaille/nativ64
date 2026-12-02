@@ -1045,6 +1045,9 @@ struct Buf {
 }
 
 /// `(set, binding)` of the bindless arrays (`docs/shaders.md`, Resources).
+/// Root descriptor extents in the root block (`backend/vk/rootblock.rs`).
+const RANGES: u32 = 8;
+
 const SET_BINDLESS: u32 = 0;
 const BIND_SAMPLED: u32 = 0;
 const BIND_STORAGE: u32 = 1;
@@ -1150,6 +1153,49 @@ impl<'a> Tr<'a> {
         let two = self.g.k(2);
         let a = self.g.op(Op::AccessChain, p, &[root, two]);
         self.g.op(Op::Load, t, &[a, 2, 8])
+    }
+
+    /// How many bytes from the device address `addr` are imported, when it lies in the extent
+    /// of a root descriptor's pointer (`ranges` of the root block: the largest such reach);
+    /// all ones when it does not (an address the program computed from memory: unknown).
+    fn root_reach(&mut self, addr: u32) -> u32 {
+        let (tb, t64) = (self.g.t_bool(), self.t64());
+        let root = self.root();
+        let p64 = self.g.t_ptr(StorageClass::PhysicalStorageBuffer, t64);
+        let five = self.g.k(5);
+        let (mut best, mut found) = (self.k64(0), None);
+        // unrolled: a loop here is unrolled again by the driver, once per access, and the
+        // compile of a large program then runs out of memory
+        for k in 0..RANGES {
+            let (lo_ix, hi_ix) = (self.g.k(2 * k), self.g.k(2 * k + 1));
+            let lo_p = self.g.op(Op::AccessChain, p64, &[root, five, lo_ix]);
+            let lo = self.g.op(Op::Load, t64, &[lo_p, 2, 16]);
+            let hi_p = self.g.op(Op::AccessChain, p64, &[root, five, hi_ix]);
+            let hi = self.g.op(Op::Load, t64, &[hi_p, 2, 16]);
+            let ge = self.g.op(Op::ULessThanEqual, tb, &[lo, addr]);
+            let lt = self.g.op(Op::ULessThan, tb, &[addr, hi]);
+            let inside = self.g.op(Op::LogicalAnd, tb, &[ge, lt]);
+            let rem = self.g.op(Op::ISub, t64, &[hi, addr]);
+            let zero = self.k64(0);
+            let rem = self.g.op(Op::Select, t64, &[inside, rem, zero]);
+            let bigger = self.g.op(Op::UGreaterThan, tb, &[rem, best]);
+            best = self.g.op(Op::Select, t64, &[bigger, rem, best]);
+            found = Some(match found {
+                Some(f) => self.g.op(Op::LogicalOr, tb, &[f, inside]),
+                None => inside,
+            });
+        }
+        let none = self.k64(u64::MAX);
+        let found = found.expect("at least one extent");
+        self.g.op(Op::Select, t64, &[found, best, none])
+    }
+
+    /// `size` bounded to what is imported from `base` on when `base` is a root pointer.
+    fn bounded(&mut self, base: u32, size: u32) -> u32 {
+        let (tb, t64) = (self.g.t_bool(), self.t64());
+        let reach = self.root_reach(base);
+        let less = self.g.op(Op::ULessThan, tb, &[reach, size]);
+        self.g.op(Op::Select, t64, &[less, reach, size])
     }
 
     /// The `Function` variable a guarded access writes its result to.
@@ -1364,6 +1410,7 @@ impl<'a> Tr<'a> {
         let bytes = self.g.op(Op::Select, t64, &[raw, n64, scaled]);
         let max = self.k64(u64::MAX);
         let size = self.g.op(Op::Select, t64, &[unbounded, max, bytes]);
+        let size = self.bounded(base, size);
         Buf { base, size, stride }
     }
 
@@ -2012,9 +2059,14 @@ impl<'a> Tr<'a> {
         let base = self.g.op(Op::BitwiseOr, t64, &[lo, hi]);
         let base = self.sign_extend_48(base);
         let base = self.add64(base, off);
+        // inside the extent of a root pointer, a dword past what is imported reads as 0
+        let reach = self.root_reach(base);
+        let tb = self.g.t_bool();
         for j in 0..n {
             let a = self.add_k64(base, 4 * j as u64);
-            out.push(Opd::V(self.bda_u32(a)));
+            let need = self.k64(4 * j as u64 + 4);
+            let valid = self.g.op(Op::ULessThanEqual, tb, &[need, reach]);
+            out.push(Opd::V(self.guarded_load(a, valid)?));
         }
         Ok(Some(out))
     }

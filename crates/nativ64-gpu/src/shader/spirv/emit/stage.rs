@@ -562,15 +562,18 @@ impl<'a> Tr<'a> {
         self.g.m.decorate(arr, Decoration::ArrayStride, &[4]);
         let arr64 = self.g.m.global(Op::TypeArray, None, &[t64, n]);
         self.g.m.decorate(arr64, Decoration::ArrayStride, &[8]);
-        // user_data[32], table_base[32], view_table, table_reach[32], user_high[30]
+        // user_data[32], table_base[32], view_table, table_reach[32], user_high[30], ranges[32]
         // (`backend/vk/rootblock.rs`)
         let n_high = self.g.k(USER_HIGH_DWORDS);
         let arr_high = self.g.m.global(Op::TypeArray, None, &[tu, n_high]);
         self.g.m.decorate(arr_high, Decoration::ArrayStride, &[4]);
-        let root = self
-            .g
-            .m
-            .global(Op::TypeStruct, None, &[arr, arr64, t64, arr, arr_high]);
+        // ranges[8][2]: the imported extent of each root descriptor's pointer
+        let arr_ranges = arr64;
+        let root = self.g.m.global(
+            Op::TypeStruct,
+            None,
+            &[arr, arr64, t64, arr, arr_high, arr_ranges],
+        );
         self.g.m.decorate(root, Decoration::Block, &[]);
         self.g.m.member_decorate(root, 0, Decoration::Offset, &[0]);
         self.g
@@ -585,6 +588,9 @@ impl<'a> Tr<'a> {
         self.g
             .m
             .member_decorate(root, 4, Decoration::Offset, &[520]);
+        self.g
+            .m
+            .member_decorate(root, 5, Decoration::Offset, &[640]);
         self.g.m.name(root, "RootBlock");
         let pp = self.g.t_ptr(StorageClass::PushConstant, t64);
         let zero = self.g.k(0);
