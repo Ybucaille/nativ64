@@ -946,6 +946,12 @@ impl VkBackend<'_> {
         }
     }
 
+    /// Whether the `only` mode leaves the image at `place` unsampled for `pass`, so that a later
+    /// whole pass that reads it still samples it.
+    fn skip_image(&self, pass: u32, place: Place) -> bool {
+        self.pm.only && !self.pm.full.contains(&pass) && matches!(place, Place::Image { .. })
+    }
+
     /// Samples the inputs among `operands` that nothing sampled in this frame yet.
     fn sample_inputs(
         &mut self,
@@ -955,7 +961,9 @@ impl VkBackend<'_> {
         operands: &[Operand],
     ) {
         for (k, o) in operands.iter().enumerate().filter(|(_, o)| !o.out) {
-            if self.pm.seen.insert(o.place) {
+            if self.skip_image(pass, o.place) {
+                self.sample(d, cb, pass, 100 + k, o);
+            } else if self.pm.seen.insert(o.place) {
                 self.sample(d, cb, pass, 100 + k, o);
             } else {
                 let what = self.pm.place_name(o.place);
@@ -1035,7 +1043,9 @@ impl VkBackend<'_> {
             // An input is sampled before the first draw that reads it.
             let number = self.pm.group.as_ref().map_or(0, |g| g.number);
             for (k, o) in operands.iter().enumerate().filter(|(_, o)| !o.out) {
-                if self.pm.seen.insert(o.place) {
+                if self.skip_image(number, o.place) {
+                    self.sample(d, cb, number, 100 + k, o);
+                } else if self.pm.seen.insert(o.place) {
                     self.sample(d, cb, number, 100 + k, o);
                 }
                 if let Some(g) = self.pm.group.as_mut() {
