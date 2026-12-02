@@ -8,7 +8,7 @@
 //! slots are reused. At most `MAX_PHYSICAL_PAGES` pages are outstanding. The attributes are
 //! recorded by no one: all pages are the same ordinary host memory.
 
-use crate::backend::vk::pool::PoolChunk;
+use crate::backend::vk::pool::{PoolChunk, PoolPiece};
 use nativ64::api_ms_win_core_memory::Placement;
 // Keep memory queries consistent with the console profile the title is told about.
 use nativ64::output::console;
@@ -118,9 +118,15 @@ struct PhysicalPool {
     fd: Option<libc::c_int>,
     /// Device memory the slots live in instead of the memfd (`backend::vk::pool`): chunk `c`
     /// holds slots `c * CHUNK_SLOTS ..`. Empty with a memfd pool.
-    chunks: Vec<PoolChunk>,
+    /// A chunk given back to the system leaves `None` (its index is reused by the next).
+    chunks: Vec<Option<PoolChunk>>,
     /// Free slots of the chunks, as runs (a run never crosses a chunk).
     free_runs: FreeRuns,
+    /// Slots the title freed, `(slot, GPU_SYNCS then)`: they go to `free_runs`, zeroed, once two
+    /// syncs passed, since commands recorded before the free may still read or write them.
+    quarantine: Vec<(usize, u64)>,
+    /// Chunks wholly free, and the `GPU_SYNCS` count they first were seen so.
+    idle_chunks: crate::fx::HashMap<usize, u64>,
 
     /// Pages the file spans (slots ever handed out).
     spanned: usize,
@@ -281,13 +287,18 @@ impl FreeRuns {
 }
 
 /// The device range of consecutive pool pages (see `pool_span`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PoolSpan {
     /// The address is not in a page of a device-memory pool.
     NotPool,
-    /// Pool pages, but the range is unmapped in part or its pages are not consecutive slots of
-    /// one chunk: no single device range.
-    Broken,
+    /// Pool pages that are not consecutive slots of one chunk (or are unmapped in part): the
+    /// pieces to bind, in a sparse buffer of `end - start` bytes over host addresses
+    /// `start..end` (page aligned), make it one device range. Pages with no piece are holes.
+    Scattered {
+        start: usize,
+        end: usize,
+        pieces: Vec<PoolPiece>,
+    },
     /// The longest run of pages around the range that view consecutive slots of one chunk (at
     /// most one `SPAN_BAND` each side of the range's own band): its host addresses, the buffer,
     /// and the device address of `start`.
@@ -324,7 +335,7 @@ fn span_in(p: &PhysicalPool, at: usize, end: usize) -> PoolSpan {
     while a + PHYSICAL_PAGE < end {
         let s = base + (a - first) / PHYSICAL_PAGE + 1;
         if !next(a + PHYSICAL_PAGE, s) || s / CHUNK_SLOTS != chunk {
-            return PoolSpan::Broken;
+            return scattered(p, first, end);
         }
         a += PHYSICAL_PAGE;
         last = a;
@@ -348,7 +359,9 @@ fn span_in(p: &PhysicalPool, at: usize, end: usize) -> PoolSpan {
         hi += PHYSICAL_PAGE;
         hi_slot += 1;
     }
-    let c = &p.chunks[chunk];
+    let Some(Some(c)) = p.chunks.get(chunk) else {
+        return PoolSpan::NotPool;
+    };
     PoolSpan::Span {
         start: lo,
         end: hi + PHYSICAL_PAGE,
@@ -357,47 +370,139 @@ fn span_in(p: &PhysicalPool, at: usize, end: usize) -> PoolSpan {
     }
 }
 
-/// Picks where the pool lives: device memory when the run has a Vulkan device whose driver
-/// refuses to import shared memory but exports device memory as dma-bufs; else the memfd.
-/// `NATIV64_XMEM_POOL` = `memfd` or `vulkan` forces one.
-fn choose_vulkan_pool() -> Option<&'static crate::backend::vk::Gpu> {
-    let mode = std::env::var("NATIV64_XMEM_POOL").unwrap_or_default();
-    if mode == "memfd" {
-        return None;
+/// The pieces of `first..end` (page aligned down and up): runs of pages that view consecutive
+/// slots of one chunk, each a bind of that chunk's memory; unmapped and non-pool pages are
+/// holes.
+fn scattered(p: &PhysicalPool, first: usize, end: usize) -> PoolSpan {
+    let end = end.next_multiple_of(PHYSICAL_PAGE);
+    let mut pieces: Vec<PoolPiece> = Vec::new();
+    let mut a = first;
+    while a < end {
+        if let Some(&slot) = p.views.get(&a) {
+            if let Some(Some(c)) = p.chunks.get(slot / CHUNK_SLOTS) {
+                let offset = ((slot % CHUNK_SLOTS) * PHYSICAL_PAGE) as u64;
+                let at = (a - first) as u64;
+                match pieces.last_mut() {
+                    Some(l)
+                        if l.memory == c.memory
+                            && l.offset + l.len == at
+                            && l.memory_offset + l.len == offset =>
+                    {
+                        l.len += PHYSICAL_PAGE as u64;
+                    }
+                    _ => pieces.push(PoolPiece {
+                        offset: at,
+                        len: PHYSICAL_PAGE as u64,
+                        memory: c.memory,
+                        memory_offset: offset,
+                    }),
+                }
+            }
+        }
+        a += PHYSICAL_PAGE;
     }
-    let forced = mode == "vulkan";
-    if !forced && !crate::backend::vulkan_wanted() {
-        return None;
+    PoolSpan::Scattered {
+        start: first,
+        end,
+        pieces,
     }
-    let gpu = crate::backend::shared_gpu()?;
-    if !forced && gpu.imports_shared_memory() {
-        return None;
-    }
-    if !gpu.can_export_pool() {
-        eprintln!("nativ64-gpu: xmem pool stays in a memfd (no dma-buf export of host memory)");
-        return None;
-    }
-    eprintln!(
-        "nativ64-gpu: xmem pool in Vulkan device memory ({} MiB chunks): the driver does not          import shared memory",
-        (CHUNK_SLOTS * PHYSICAL_PAGE) >> 20
-    );
-    Some(gpu)
 }
 
-/// Takes `n` slots from the device-memory pool: consecutive when a free run (or a new chunk)
-/// holds them, else the longest runs available.
+/// Picks where the pool lives: device memory when the run can use a Vulkan device whose driver
+/// refuses to import shared memory but exports device memory as dma-bufs; else the memfd.
+/// `NATIV64_XMEM_POOL` = `memfd` or `vulkan` forces one. Decided once, at the first page
+/// allocation, which may come before the window exists: the device is opened for it unless the
+/// null backend is forced (the backend then reuses it). The choice is logged.
+fn choose_vulkan_pool() -> Option<&'static crate::backend::vk::Gpu> {
+    let mode = std::env::var("NATIV64_XMEM_POOL").unwrap_or_default();
+    let forced = mode == "vulkan";
+    let choice: Result<&'static crate::backend::vk::Gpu, &str> = (|| {
+        if mode == "memfd" {
+            return Err("forced by NATIV64_XMEM_POOL");
+        }
+        // unit tests keep the memfd unless a test forces the device pool
+        if !forced && cfg!(test) {
+            return Err("test process");
+        }
+        if !forced && !crate::backend::vulkan_possible() {
+            return Err("the null GPU backend is forced");
+        }
+        let gpu = crate::backend::shared_gpu().ok_or("no Vulkan device")?;
+        if !forced && gpu.imports_shared_memory() {
+            return Err("the driver imports shared memory");
+        }
+        if !gpu.can_export_pool() {
+            return Err("no dma-buf export of host memory");
+        }
+        Ok(gpu)
+    })();
+    match choice {
+        Ok(gpu) => {
+            eprintln!(
+                "nativ64-gpu: xmem pool in Vulkan device memory ({} MiB chunks, sparse binding {}){}",
+                (CHUNK_SLOTS * PHYSICAL_PAGE) >> 20,
+                if gpu.can_bind_sparse() { "on" } else { "off" },
+                if forced { ": forced" } else { "" }
+            );
+            Some(gpu)
+        }
+        Err(why) => {
+            eprintln!("nativ64-gpu: xmem pool in a memfd ({why})");
+            None
+        }
+    }
+}
+
+/// The most chunks the pool holds (8 GiB of the run's 10 GB of memory).
+const MAX_CHUNKS: usize = 32;
+/// Free slots the pool lets pile up (slots of chunks beyond what is held, a request included)
+/// before it stops adding chunks to find a consecutive run: the slots of a request are then
+/// taken from what runs there are, and the GPU reaches the pieces through a sparse buffer.
+const GROW_SLACK_SLOTS: usize = CHUNK_SLOTS;
+/// GPU syncs a chunk stays wholly free before it goes back to the system.
+const CHUNK_IDLE_SYNCS: u64 = 32;
+
+fn live_chunks(p: &PhysicalPool) -> usize {
+    p.chunks.iter().flatten().count()
+}
+
+/// Takes `n` slots from the device-memory pool: consecutive when a free run holds them (or a
+/// new chunk may be added), else the longest runs available. A chunk is added only when the
+/// free slots cannot hold the request, or the slots chunks hold beyond those in use (a title's
+/// buffers want consecutive slots, but slots cannot move: their numbers are the title's
+/// handles) stay under `GROW_SLACK_SLOTS`; so the pool stays within the peak of slots held
+/// plus the slack and fragmentation never grows it without bound.
 fn take_chunk_slots(p: &mut PhysicalPool, n: usize) -> Option<Vec<usize>> {
     let gpu = choose_vulkan_pool_gpu()?;
     let mut out = Vec::with_capacity(n);
     while out.len() < n {
-        let want = (n - out.len()).min(CHUNK_SLOTS);
+        let remaining = n - out.len();
+        let want = remaining.min(CHUNK_SLOTS);
+        let grow_ok = live_chunks(p) < MAX_CHUNKS
+            && (p.free_runs.total() < remaining
+                || live_chunks(p) * CHUNK_SLOTS
+                    <= p.in_use + p.quarantine.len() + out.len() + remaining + GROW_SLACK_SLOTS);
         let start = match p.free_runs.take(want) {
             Some(s) => Some((s, want)),
-            None => match gpu.pool_chunk(CHUNK_SLOTS * PHYSICAL_PAGE) {
+            None if grow_ok => match gpu.pool_chunk(CHUNK_SLOTS * PHYSICAL_PAGE) {
                 Ok(c) => {
-                    p.chunks.push(c);
+                    let i = match p.chunks.iter().position(Option::is_none) {
+                        Some(i) => {
+                            p.chunks[i] = Some(c);
+                            i
+                        }
+                        None => {
+                            p.chunks.push(Some(c));
+                            p.chunks.len() - 1
+                        }
+                    };
                     p.spanned = p.chunks.len() * CHUNK_SLOTS;
-                    p.free_runs.add_chunk(p.chunks.len() - 1);
+                    eprintln!(
+                        "nativ64-gpu: xmem pool: chunk {i} added ({} held, {} in use)",
+                        live_chunks(p),
+                        p.in_use
+                    );
+                    p.free_runs.add_chunk(i);
                     p.free_runs.take(want).map(|s| (s, want))
                 }
                 Err(e) => {
@@ -405,6 +510,7 @@ fn take_chunk_slots(p: &mut PhysicalPool, n: usize) -> Option<Vec<usize>> {
                     p.free_runs.take_longest(want)
                 }
             },
+            None => p.free_runs.take_longest(want),
         };
         let Some((s, k)) = start else {
             for &s in &out {
@@ -415,6 +521,60 @@ fn take_chunk_slots(p: &mut PhysicalPool, n: usize) -> Option<Vec<usize>> {
         out.extend(s..s + k);
     }
     Some(out)
+}
+
+/// Frees the quarantined slots two syncs old (zeroed: reused slots start zeroed, and a chunk is
+/// never punched), then gives wholly free chunks back to the system after `CHUNK_IDLE_SYNCS`
+/// syncs, keeping one spare.
+fn flush_quarantine(p: &mut PhysicalPool, now: u64) {
+    if p.chunks.is_empty() {
+        return;
+    }
+    let due = p
+        .quarantine
+        .iter()
+        .take_while(|&&(_, t)| now >= t + 2)
+        .count();
+    let freed: Vec<usize> = p.quarantine.drain(..due).map(|(s, _)| s).collect();
+    for slot in freed {
+        if let Some(Some(c)) = p.chunks.get(slot / CHUNK_SLOTS) {
+            // SAFETY: the slot is inside the chunk's host mapping and no view maps it.
+            unsafe {
+                std::ptr::write_bytes(
+                    c.ptr.add((slot % CHUNK_SLOTS) * PHYSICAL_PAGE),
+                    0,
+                    PHYSICAL_PAGE,
+                );
+            }
+            p.free_runs.free(slot);
+        }
+    }
+    let idle: Vec<usize> = (0..p.chunks.len())
+        .filter(|&c| {
+            p.chunks[c].is_some() && p.free_runs.runs.get(&(c * CHUNK_SLOTS)) == Some(&CHUNK_SLOTS)
+        })
+        .collect();
+    p.idle_chunks.retain(|c, _| idle.contains(c));
+    for &c in &idle {
+        p.idle_chunks.entry(c).or_insert(now);
+    }
+    if idle.len() > 1 {
+        let spare = idle.len() - 1;
+        let gone: Vec<usize> = idle
+            .into_iter()
+            .filter(|c| now >= p.idle_chunks[c] + CHUNK_IDLE_SYNCS)
+            .take(spare)
+            .collect();
+        for c in gone {
+            if let (Some(gpu), Some(chunk)) = (choose_vulkan_pool_gpu(), p.chunks[c].take()) {
+                p.free_runs.runs.remove(&(c * CHUNK_SLOTS));
+                p.idle_chunks.remove(&c);
+                eprintln!("nativ64-gpu: xmem pool: chunk {c} given back at sync {now}");
+                gpu.free_pool_chunk(chunk);
+            }
+        }
+        p.spanned = p.chunks.len() * CHUNK_SLOTS;
+    }
 }
 
 fn choose_vulkan_pool_gpu() -> Option<&'static crate::backend::vk::Gpu> {
@@ -649,6 +809,7 @@ fn slot_file(p: &PhysicalPool, slot: usize) -> Option<(libc::c_int, usize)> {
         None => p
             .chunks
             .get(slot / CHUNK_SLOTS)
+            .and_then(Option::as_ref)
             .map(|c| (c.fd, (slot % CHUNK_SLOTS) * PHYSICAL_PAGE)),
     }
 }
@@ -938,7 +1099,7 @@ pub fn pool_usage() -> (u64, u64) {
     let p = pool().lock().unwrap_or_else(|e| e.into_inner());
     let held = (p.in_use * PHYSICAL_PAGE) as u64;
     if !p.chunks.is_empty() {
-        return (held, (p.chunks.len() * CHUNK_SLOTS * PHYSICAL_PAGE) as u64);
+        return (held, (live_chunks(&p) * CHUNK_SLOTS * PHYSICAL_PAGE) as u64);
     }
     let Some(fd) = p.fd else { return (held, 0) };
     // SAFETY: fstat on the pool's own descriptor into a zeroed struct.
@@ -950,7 +1111,9 @@ pub fn pool_usage() -> (u64, u64) {
 /// The GPU backend synced a submission with the queue idle: the imports over the ranges
 /// changed before that sync are gone.
 pub fn note_gpu_sync() {
-    GPU_SYNCS.fetch_add(1, Ordering::AcqRel);
+    let now = GPU_SYNCS.fetch_add(1, Ordering::AcqRel) + 1;
+    let mut p = pool().lock().unwrap_or_else(|e| e.into_inner());
+    flush_quarantine(&mut p, now);
 }
 
 /// Most slots `release_unviewed` reads in one call (4 MiB).
@@ -1091,7 +1254,7 @@ pub fn pool_breakdown() -> String {
         if !p.chunks.is_empty() {
             return format!(
                 "pool in device memory: {} chunks of {} MiB, {} slots held, {} free",
-                p.chunks.len(),
+                live_chunks(&p),
                 (CHUNK_SLOTS * PHYSICAL_PAGE) >> 20,
                 p.live.len(),
                 p.free_runs.total()
@@ -1158,6 +1321,23 @@ pub fn pool_breakdown() -> String {
         mib(bytes[6]),
     )
 }
+
+/// Chunks held, slots held and slots free in the device-memory pool (tests).
+#[cfg(test)]
+pub(crate) fn chunk_stats() -> (usize, usize, usize) {
+    let p = pool().lock().unwrap_or_else(|e| e.into_inner());
+    (live_chunks(&p), p.in_use, p.free_runs.total())
+}
+
+/// The slot of a page number (tests).
+#[cfg(test)]
+pub(crate) fn slot_of(number: usize) -> usize {
+    number / (PHYSICAL_PAGE >> 12) - 1
+}
+
+/// Chunk size in slots (tests).
+#[cfg(test)]
+pub(crate) const TEST_CHUNK_SLOTS: usize = CHUNK_SLOTS;
 
 /// Takes `n` page frame numbers from the pool (all or none); `None` when there is no room or the
 /// file cannot grow.
@@ -1401,14 +1581,11 @@ nativ64::win32! {
                 );
                 nativ64::api_ms_win_core_memory::note_change(a, PHYSICAL_PAGE);
             }
-            if let Some(c) = p.chunks.get(slot / CHUNK_SLOTS) {
-                // Reused slots start zeroed (a chunk is never punched: it is device memory).
-                std::ptr::write_bytes(
-                    c.ptr.add((slot % CHUNK_SLOTS) * PHYSICAL_PAGE),
-                    0,
-                    PHYSICAL_PAGE,
-                );
-                p.free_runs.free(slot);
+            if !p.chunks.is_empty() {
+                // the GPU may still read or write the slot (commands recorded before this
+                // free): it waits two syncs, then comes back zeroed (`flush_quarantine`)
+                let since = GPU_SYNCS.load(Ordering::Acquire);
+                p.quarantine.push((slot, since));
             } else if let Some(fd) = p.fd {
                 // Reused slots start zeroed.
                 libc::fallocate(
@@ -1554,7 +1731,7 @@ mod tests {
         // pages 0..4 view slots 100..104, page 4 slot 200, pages 5 and 6 the slots around a
         // chunk end
         let mut p = PhysicalPool {
-            chunks: vec![PoolChunk::fake(0), PoolChunk::fake(1)],
+            chunks: vec![Some(PoolChunk::fake(0)), Some(PoolChunk::fake(1))],
             ..Default::default()
         };
         for i in 0..4 {
@@ -1580,16 +1757,42 @@ mod tests {
             span(base + 2 * P + 8, base + 2 * P + 16),
             Some((base, base + 4 * P, addr(100)))
         );
-        // another slot's page is not consecutive: no single device range
+        let mem = |c: usize| PoolChunk::fake(c).memory;
+        let piece = |offset, len, c, slot: usize| PoolPiece {
+            offset,
+            len,
+            memory: mem(c),
+            memory_offset: ((slot % CHUNK_SLOTS) * P) as u64,
+        };
+        // another slot's page is not consecutive: the pieces to bind make one range
         assert_eq!(
             span_in(&p, base + 3 * P, base + 4 * P + 1),
-            PoolSpan::Broken
+            PoolSpan::Scattered {
+                start: base + 3 * P,
+                end: base + 5 * P,
+                pieces: vec![
+                    piece(0, P as u64, 0, 103),
+                    piece(P as u64, P as u64, 0, 200)
+                ],
+            }
         );
-        // nor are consecutive slot numbers across a chunk end
+        // so are consecutive slot numbers across a chunk end, and a hole in the middle is no piece
         assert_eq!(
             span_in(&p, base + 5 * P, base + 6 * P + 1),
-            PoolSpan::Broken
+            PoolSpan::Scattered {
+                start: base + 5 * P,
+                end: base + 7 * P,
+                pieces: vec![
+                    piece(0, P as u64, 0, CHUNK_SLOTS - 1),
+                    piece(P as u64, P as u64, 1, CHUNK_SLOTS)
+                ],
+            }
         );
+        let PoolSpan::Scattered { pieces, .. } = span_in(&p, base + 2 * P, base + 8 * P) else {
+            panic!("scattered");
+        };
+        assert_eq!(pieces.len(), 4, "a run of slots is one piece: {pieces:?}");
+        assert_eq!(pieces[0], piece(0, 2 * P as u64, 0, 102));
         // a lone page is its own span, and an unmapped page is not pool
         assert_eq!(
             span(base + 4 * P, base + 4 * P + 4),

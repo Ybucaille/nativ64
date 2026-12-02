@@ -143,14 +143,30 @@ separate limits, not total process or device memory measurements.
   of host-visible, cached device memory (`backend/vk/pool.rs`), each exported as a dma-buf: a
   view of a slot is `mmap(MAP_SHARED | MAP_FIXED)` of that fd at the slot's offset, and the GPU
   reaches it at `chunk address + slot offset` with no import (`GpuMemory::import_pool`, a "span"
-  of consecutive slots of one chunk; `xmem::pool_span`). Chosen at the first physical page
-  allocation: only when the run uses Vulkan and the device refuses shared imports
+  of consecutive slots of one chunk; `xmem::pool_span`). Chosen once, at the first physical page
+  allocation, which may come before the window exists (so the device is opened then, unless
+  `NATIV64_GPU_BACKEND=null`): when the device refuses shared imports
   (`Gpu::imports_shared_memory`), or `NATIV64_XMEM_POOL=vulkan`; `memfd` forces the file. The
-  chunks are system memory (not VRAM) and count in the RAM budget; a freed slot is zeroed in
-  place and a chunk is never given back. Slots are handed out best fit in runs so that a buffer
-  over several pages is one device range; a range whose pages are not consecutive slots does
-  not translate (logged, the draw is skipped). Limits: the write watch cannot register a dma-buf
-  mapping (`EINVAL`), so pool surfaces are hashed; there are no holes to skip.
+  choice and its reason are logged once. The chunks are system memory (not VRAM) and count in
+  the RAM budget. Slots are handed out best fit in runs so that a buffer over several pages is
+  one device range. A freed slot is quarantined for two GPU syncs (commands recorded before the
+  free may still touch it), then zeroed and reusable. Slot numbers are the title's page handles,
+  so slots cannot be moved to defragment: the pool adds a chunk only when no free run holds a
+  request and the chunks hold less than the slots in use plus one chunk of slack (at most 32
+  chunks), else it takes the longest free runs; chunks wholly free for 32 syncs go back to the
+  system (one spare stays).
+
+  A range whose pages are not consecutive slots of one chunk (buffers over several allocations,
+  past 256 MiB, or with an unmapped page inside) is reached through a **sparse buffer** of its
+  own (`Gpu::sparse_pool_buffer`, `SparseBuffer`), its 64 KiB pages bound to the chunk memory
+  (`vkQueueBindSparse` on a sparse-capable queue, a separate family on RADV, waited on): one
+  device range, no copy and no extra memory, and a write by the GPU lands in the guest views.
+  Unmapped pages inside read as zeros. Sparse buffers share the driver's 4 GiB of sparse address
+  space: `SPARSE_CAP` (1 GiB) of them are kept, the oldest give way. Without sparse support the
+  range does not translate (logged, the draw is skipped; `NATIV64_XMEM_SPARSE=0` forces that). Limits: the write watch cannot
+  register a dma-buf mapping (`EINVAL`), so pool surfaces are hashed; there are no holes to skip.
+  `gpumem` test `chunked_pool_end_to_end` covers it in a process of its own with
+  `NATIV64_XMEM_POOL=vulkan` (skips where the dma-buf cannot be mapped at an offset: NVIDIA).
 
 ## What the title expects (facts from reading VIctory, to confirm on our run)
 

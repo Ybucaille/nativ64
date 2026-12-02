@@ -120,13 +120,10 @@ fn save_at_exit(gpu: &'static vk::Gpu) {
     }
 }
 
-/// Whether this run uses the Vulkan backend (a window, a dump directory or `vulkan` forced).
-pub(crate) fn vulkan_wanted() -> bool {
-    let backend = std::env::var("NATIV64_GPU_BACKEND");
-    backend.as_deref() != Ok("null")
-        && (backend.as_deref() == Ok("vulkan")
-            || dump_dir().is_some()
-            || main_window().and_then(window_surface).is_some())
+/// Whether this run may use the Vulkan backend: only the null backend, forced, rules it out
+/// (a window may not exist yet, and the backend is chosen again when it does).
+pub(crate) fn vulkan_possible() -> bool {
+    std::env::var("NATIV64_GPU_BACKEND").as_deref() != Ok("null")
 }
 
 /// The run's Vulkan device, opened on first use (by the backend or by the xmem pool, which

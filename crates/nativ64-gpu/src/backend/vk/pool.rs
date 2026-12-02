@@ -12,6 +12,8 @@
 use super::{vk_try, Gpu, Result, VkError};
 use ash::vk;
 #[cfg(test)]
+use ash::vk::Handle;
+#[cfg(test)]
 use std::ffi::c_void;
 
 /// Whether the device extensions of a dma-buf export are in `have`.
@@ -30,9 +32,37 @@ pub struct PoolChunk {
     /// Host mapping of the whole chunk (for zeroing and reads by the pool itself).
     pub ptr: *mut u8,
     pub size: usize,
-    /// Held so a test can free it.
-    #[cfg_attr(not(test), allow(dead_code))]
-    memory: vk::DeviceMemory,
+    /// Sparse buffers bind ranges of it.
+    pub memory: vk::DeviceMemory,
+}
+
+/// A range of a sparse buffer backed by consecutive bytes of a chunk's memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolPiece {
+    /// Offset in the sparse buffer.
+    pub offset: u64,
+    pub len: u64,
+    pub memory: vk::DeviceMemory,
+    /// Offset in the chunk's memory.
+    pub memory_offset: u64,
+}
+
+/// A buffer with a device address of its own whose pages are bound to pool slots wherever they
+/// are (`Gpu::sparse_pool_buffer`): the pool pages of a range that are not consecutive slots of
+/// one chunk still read as one device range. Pages with no piece are not resident (they read as
+/// zeros and drop writes).
+pub struct SparseBuffer<'g> {
+    gpu: &'g Gpu,
+    pub buffer: vk::Buffer,
+    pub address: vk::DeviceAddress,
+    pub len: usize,
+}
+
+impl Drop for SparseBuffer<'_> {
+    fn drop(&mut self) {
+        // SAFETY: the owner drops it with the queue idle (imports are dropped at `sync`).
+        unsafe { self.gpu.device.destroy_buffer(self.buffer, None) };
+    }
 }
 
 // SAFETY: plain handles and a mapping that is never unmapped; access is by the pool's lock.
@@ -49,7 +79,7 @@ impl PoolChunk {
             fd: -1,
             ptr: std::ptr::null_mut(),
             size: 256 << 20,
-            memory: vk::DeviceMemory::null(),
+            memory: vk::DeviceMemory::from_raw(index as u64 + 1),
         }
     }
 }
@@ -158,6 +188,116 @@ impl Gpu {
         })
     }
 
+    /// Whether `sparse_pool_buffer` can work (sparse binding on the queue, 64 KiB bind blocks
+    /// and a chunk memory type the buffers bind to).
+    pub fn can_bind_sparse(&self) -> bool {
+        // `NATIV64_XMEM_SPARSE=0` turns it off (scattered ranges then do not translate)
+        std::env::var("NATIV64_XMEM_SPARSE").as_deref() != Ok("0")
+            && self.sparse
+            && self.sparse_type().is_some()
+    }
+
+    /// The chunk memory type if sparse buffers bind to it with 64 KiB blocks.
+    fn sparse_type(&self) -> Option<u32> {
+        *self.sparse_ty.get_or_init(|| {
+            let ty = self.chunk_type(1 << 16)?;
+            // SAFETY: a throwaway buffer, destroyed below.
+            unsafe {
+                let b = self
+                    .device
+                    .create_buffer(
+                        &vk::BufferCreateInfo::default()
+                            .size(1 << 20)
+                            .usage(Self::chunk_usage())
+                            .flags(
+                                vk::BufferCreateFlags::SPARSE_BINDING
+                                    | vk::BufferCreateFlags::SPARSE_RESIDENCY,
+                            ),
+                        None,
+                    )
+                    .ok()?;
+                let r = self.device.get_buffer_memory_requirements(b);
+                self.device.destroy_buffer(b, None);
+                ((r.memory_type_bits & (1 << ty)) != 0 && (1u64 << 16).is_multiple_of(r.alignment))
+                    .then_some(ty)
+            }
+        })
+    }
+
+    /// A sparse buffer of `len` bytes (a multiple of 64 KiB) with `pieces` bound, ready for the
+    /// GPU when it returns (the bind is waited for).
+    pub fn sparse_pool_buffer(&self, len: usize, pieces: &[PoolPiece]) -> Result<SparseBuffer<'_>> {
+        if !self.can_bind_sparse() {
+            return Err(VkError::Invalid("no sparse binding"));
+        }
+        let d = &self.device;
+        // SAFETY: the buffer is destroyed on every error path; the bound memory is the pool's,
+        // which lives for the process (or until its chunk is released, after the spans over
+        // it are gone).
+        unsafe {
+            let buffer = vk_try(
+                "vkCreateBuffer",
+                d.create_buffer(
+                    &vk::BufferCreateInfo::default()
+                        .size(len as u64)
+                        .usage(Self::chunk_usage())
+                        .flags(
+                            vk::BufferCreateFlags::SPARSE_BINDING
+                                | vk::BufferCreateFlags::SPARSE_RESIDENCY,
+                        ),
+                    None,
+                ),
+            )?;
+            let binds: Vec<vk::SparseMemoryBind> = pieces
+                .iter()
+                .map(|p| {
+                    vk::SparseMemoryBind::default()
+                        .resource_offset(p.offset)
+                        .size(p.len)
+                        .memory(p.memory)
+                        .memory_offset(p.memory_offset)
+                })
+                .collect();
+            let buffer_binds = [vk::SparseBufferMemoryBindInfo::default()
+                .buffer(buffer)
+                .binds(&binds)];
+            let info = [vk::BindSparseInfo::default().buffer_binds(&buffer_binds)];
+            let done = (|| {
+                let fence = vk_try(
+                    "vkCreateFence",
+                    d.create_fence(&vk::FenceCreateInfo::default(), None),
+                )?;
+                let r = {
+                    let q = match &self.sparse_queue {
+                        Some(q) => q.lock().unwrap(),
+                        None => self.queue.lock().unwrap(),
+                    };
+                    vk_try("vkQueueBindSparse", d.queue_bind_sparse(*q, &info, fence))
+                };
+                let r = r.and_then(|_| {
+                    vk_try(
+                        "vkWaitForFences",
+                        super::device::wait_fence(d, fence, "a sparse bind"),
+                    )
+                });
+                d.destroy_fence(fence, None);
+                r
+            })();
+            if let Err(e) = done {
+                d.destroy_buffer(buffer, None);
+                return Err(e);
+            }
+            let address =
+                d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer));
+            Ok(SparseBuffer {
+                gpu: self,
+                buffer,
+                address,
+                len,
+            })
+        }
+    }
+
     /// Allocates a chunk of `size` bytes (a multiple of 64 KiB).
     pub fn pool_chunk(&self, size: usize) -> Result<PoolChunk> {
         let Some(fd_ext) = &self.dma_buf else {
@@ -230,11 +370,12 @@ impl Gpu {
         }
     }
 
-    /// Frees a chunk (tests; the pool keeps its chunks for the life of the process).
-    #[cfg(test)]
+    /// Gives a chunk back to the system. The caller guarantees no slot of it is held or viewed
+    /// and no import still points into it (the device is waited for here).
     pub fn free_pool_chunk(&self, c: PoolChunk) {
-        // SAFETY: the caller no longer uses the chunk, and the GPU is idle.
+        // SAFETY: the caller no longer uses the chunk.
         unsafe {
+            let _q = self.queue.lock().unwrap();
             let _ = self.device.device_wait_idle();
             libc::close(c.fd);
             self.device.destroy_buffer(c.buffer, None);
