@@ -329,6 +329,52 @@ impl Stamps {
     }
 }
 
+/// The last captured bytes of every granule written so far: what the next copy of the same
+/// granule is compared with, so that only what the game changed in between is written (the bytes
+/// the replayed GPU wrote in the meantime are not the capture's to take back).
+#[derive(Default)]
+struct Seen {
+    last: std::collections::HashMap<u64, Vec<u8>>,
+}
+
+impl Seen {
+    /// Writes `g` into memory: all of it the first time, afterwards the bytes that differ from
+    /// the previous capture of the granule. Returns the number of bytes written.
+    fn write(&mut self, g: &Granule) -> usize {
+        let Some(prev) = self.last.get_mut(&g.addr) else {
+            write_granule(g);
+            self.last.insert(g.addr, g.data.clone());
+            return GRANULE;
+        };
+        let base = g.addr as usize;
+        let mut n = 0;
+        let mut i = 0;
+        while i < GRANULE {
+            if g.data[i] == prev[i] {
+                i += 1;
+                continue;
+            }
+            let first = i;
+            while i < GRANULE && g.data[i] != prev[i] {
+                i += 1;
+            }
+            // SAFETY: `reserve` committed the pages of every captured granule, read-write; a
+            // page that differs from the previous copy was captured, so it is in the bitmap
+            // of one of the copies.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    g.data[first..].as_ptr(),
+                    (base + first) as *mut u8,
+                    i - first,
+                );
+            }
+            n += i - first;
+        }
+        prev.copy_from_slice(&g.data);
+        n
+    }
+}
+
 /// Writes the committed pages of `g` into memory.
 fn write_granule(g: &Granule) {
     let base = g.addr as usize;
@@ -525,6 +571,7 @@ pub fn replay(
         .unwrap_or_default();
     let mut report = Report::default();
     for rep in 0..opts.repeat {
+        let mut seen = Seen::default();
         if let Some(passes) = &selection {
             b.select_replay_passes(passes);
         }
@@ -552,7 +599,7 @@ pub fn replay(
                 Event::Execute { lists, granules } => {
                     for id in granules {
                         let g = reader.granule(id)?;
-                        write_granule(&g);
+                        seen.write(&g);
                         stamps.restamp(g.addr as usize, g.addr as usize + GRANULE);
                     }
                     b.execute(&lists);
@@ -935,6 +982,38 @@ mod tests {
         assert_eq!(now[16], 1);
         // a granule elsewhere leaves it alone
         assert_eq!(stamps.restamp(a + g, a + 2 * g), 0);
+    }
+
+    #[test]
+    fn a_later_copy_of_a_granule_leaves_what_the_gpu_wrote() {
+        let _t = TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let g = GRANULE;
+        // past the ranges the other tests keep reserved
+        let a = free_range(16 * g) + 8 * g;
+        reserve(&plan_ranges([(a as u64, 0xffff)], &[], &[])).unwrap();
+        let mut first = vec![0u8; g];
+        first[10] = 7;
+        let mut seen = Seen::default();
+        let gr = |data: Vec<u8>| Granule {
+            addr: a as u64,
+            committed: 0xffff,
+            data,
+        };
+        assert_eq!(seen.write(&gr(first.clone())), g);
+        // the replayed GPU writes a byte the live run never had
+        // SAFETY: committed read-write by `reserve`.
+        unsafe { *((a + 100) as *mut u8) = 9 };
+        // the game changed byte 20 only
+        let mut second = first.clone();
+        second[20] = 5;
+        assert_eq!(seen.write(&gr(second)), 1);
+        // SAFETY: as above.
+        let now = unsafe { std::slice::from_raw_parts(a as *const u8, 128) };
+        assert_eq!((now[10], now[20], now[100]), (7, 5, 9));
+        // a copy equal to the previous one writes nothing
+        let mut third = first.clone();
+        third[20] = 5;
+        assert_eq!(seen.write(&gr(third)), 0);
     }
 
     #[test]
