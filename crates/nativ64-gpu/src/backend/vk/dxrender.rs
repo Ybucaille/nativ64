@@ -4171,6 +4171,57 @@ mod tests {
         assert_eq!(got, &host[12..20]);
     }
 
+    /// A constant buffer filled by a GPU copy from a ring is bound in place: a draw
+    /// recorded after the copy (same submission, or a later one on the same queue) reads
+    /// the copied bytes, not a snapshot taken when the command list was recorded.
+    #[test]
+    fn gpu_copied_constant_buffer_binds_in_place() {
+        let Some(gpu) = gpu_or_skip() else { return };
+        let gpu: &'static Gpu = Box::leak(Box::new(gpu));
+        let mut r = DxRender::new(gpu).unwrap();
+        let ring: Vec<u8> = (0..208u8).collect();
+        let zeros = vec![0u8; 208];
+        let ring_src = BufSrc {
+            id: 1,
+            ver: 1,
+            data: ring.as_ptr(),
+            len: 208,
+            fmt: 0,
+            view: (0, 0),
+            stable: false,
+        };
+        let cb_src = BufSrc {
+            id: 2,
+            ver: 1,
+            data: zeros.as_ptr(),
+            len: 208,
+            fmt: 0,
+            view: (0, 0),
+            stable: false,
+        };
+        // The ring's last writer was the GPU: the ring->CB copy goes on the GPU.
+        r.make_resident(&ring_src).ok().unwrap();
+        r.gbufs.get_mut(&1).unwrap().dirty = true;
+        // (a) copy and the draw that reads the CB, recorded into the same submission.
+        assert!(r.copy_buffer(&ring_src, &cb_src, 0, 0, 208));
+        let (bh, off) = r.place(&cb_src, 256).ok().unwrap();
+        assert_eq!((bh, off), (r.gbufs.get(&2).unwrap().buffer, 0));
+        let mut back = vec![0u8; 208];
+        r.buffer_to_host(2, 2, &mut back, "test");
+        assert_eq!(back, ring);
+        // (b) the copy in an earlier submission on the same queue.
+        r.flush();
+        assert!(r.copy_buffer(&ring_src, &cb_src, 0, 0, 208));
+        let (bh, off) = r.place(&cb_src, 256).ok().unwrap();
+        assert_eq!((bh, off), (r.gbufs.get(&2).unwrap().buffer, 0));
+        let mut back = vec![0u8; 208];
+        r.buffer_to_host(2, 3, &mut back, "test");
+        assert_eq!(back, ring);
+        r.forget_buffer(1);
+        r.forget_buffer(2);
+        r.flush();
+    }
+
     #[test]
     fn unbound_views_read_zeros_apart_from_unbound_writes() {
         let Some(gpu) = gpu_or_skip() else { return };
