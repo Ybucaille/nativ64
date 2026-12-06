@@ -145,7 +145,10 @@ pub fn object_blocks(o: &Objects) -> Vec<(usize, usize)> {
 /// `D3D12_RESOURCE_DIMENSION_BUFFER`.
 const BUFFER: u32 = 1;
 /// The widest buffer a replay takes whole (a wider one is a description we misread).
-const BUFFER_SPAN_CAP: u64 = 1 << 32;
+const BUFFER_SPAN_CAP: u64 = 1 << 28;
+/// What all the buffers a replay takes whole may add up to: a captured granule of a huge buffer
+/// must not commit gigabytes of zeros. A buffer past it is refused (and named on stderr).
+const BUFFER_TOTAL_CAP: u64 = 1 << 30;
 
 /// The ranges `(start, length)` of the buffers of a capture that hold a captured granule: its
 /// buffer resources and the buffer views of memory without a resource object.
@@ -182,6 +185,17 @@ pub fn buffer_spans(
         .collect();
     v.sort_unstable();
     v.dedup();
+    let mut total = 0u64;
+    v.retain(|&(a, n)| {
+        if total + n as u64 > BUFFER_TOTAL_CAP {
+            eprintln!(
+                "replay: buffer {a:#x} ({n} bytes) refused: the buffers taken whole would pass {BUFFER_TOTAL_CAP} bytes"
+            );
+            return false;
+        }
+        total += n as u64;
+        true
+    });
     v
 }
 
@@ -886,6 +900,39 @@ mod tests {
         let plan = plan_ranges([(base, 0xffff), (base + 3 * g, 0xffff)], &[], &spans[..1]);
         assert_eq!(plan.commit, vec![(base as usize, 4 * GRANULE + PAGE)]);
         assert_eq!(plan.reserve, vec![(base as usize, 5 * GRANULE)]);
+    }
+
+    #[test]
+    fn buffers_taken_whole_are_capped_in_total() {
+        let g = GRANULE as u64;
+        let base = 0x4000_0000_0000u64;
+        let one = BUFFER_SPAN_CAP;
+        let resource = |address: u64, width: u64| ResourceCapture {
+            obj: 0,
+            address,
+            desc: ResourceDesc {
+                dimension: 1,
+                width,
+                ..Default::default()
+            },
+            layout: 0,
+        };
+        let n = (BUFFER_TOTAL_CAP / one) as u64 + 2;
+        let objects = Objects {
+            resources: (0..n).map(|i| resource(base + i * one, one)).collect(),
+            ..Default::default()
+        };
+        let held: Vec<u64> = (0..n).map(|i| base + i * one).collect();
+        let spans = buffer_spans(&objects, held);
+        assert_eq!(spans.len() as u64, BUFFER_TOTAL_CAP / one);
+        assert!(buffer_spans(
+            &Objects {
+                resources: vec![resource(base, one + g)],
+                ..Default::default()
+            },
+            [base]
+        )
+        .is_empty());
     }
 
     /// Finds an address range nothing holds now, `len` bytes at a 64 KiB boundary.
