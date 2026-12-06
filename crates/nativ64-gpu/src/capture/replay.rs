@@ -142,8 +142,51 @@ pub fn object_blocks(o: &Objects) -> Vec<(usize, usize)> {
     v
 }
 
+/// `D3D12_RESOURCE_DIMENSION_BUFFER`.
+const BUFFER: u32 = 1;
+/// The widest buffer a replay takes whole (a wider one is a description we misread).
+const BUFFER_SPAN_CAP: u64 = 1 << 32;
+
+/// The ranges `(start, length)` of the buffers of a capture that hold a captured granule: its
+/// buffer resources and the buffer views of memory without a resource object.
+///
+/// A capture copies committed pages only, and a title's buffer may have none behind parts of it
+/// (pages it never mapped). The live backend binds such a buffer sparsely; a replay imports a
+/// view from one committed run, so it takes these buffers whole, the missing pages zero.
+/// Without that the whole view is refused and every load through it reads 0.
+pub fn buffer_spans(
+    objects: &Objects,
+    granules: impl IntoIterator<Item = u64>,
+) -> Vec<(usize, usize)> {
+    let held: std::collections::BTreeSet<u64> = granules.into_iter().collect();
+    let resources = objects
+        .resources
+        .iter()
+        .filter(|r| r.desc.dimension == BUFFER)
+        .map(|r| (r.address, r.desc.width));
+    let placed = objects.views.iter().filter_map(|(_, v)| match v {
+        descriptor::View::Placed(_, rd, vd) if rd[0] == BUFFER => Some((
+            u64::from(vd[10]) | u64::from(vd[11]) << 32,
+            u64::from(rd[4]) | u64::from(rd[5]) << 32,
+        )),
+        _ => None,
+    });
+    let mut v: Vec<(usize, usize)> = resources
+        .chain(placed)
+        .filter(|&(a, n)| a != 0 && n != 0 && n <= BUFFER_SPAN_CAP && a.checked_add(n).is_some())
+        .filter(|&(a, n)| {
+            let first = a & !(GRANULE as u64 - 1);
+            held.range(first..a + n).next().is_some()
+        })
+        .map(|(a, n)| (a as usize, n as usize))
+        .collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
 /// What to take for granules `(address, committed-page bitmap)`, heap ranges `(address,
-/// length)` and object `blocks`.
+/// length)` and `blocks` (the objects', and the buffers of [`buffer_spans`]).
 pub fn plan_ranges(
     granules: impl IntoIterator<Item = (u64, u16)>,
     heaps: &[(u64, u64)],
@@ -432,7 +475,10 @@ pub fn prepare(dir: &Path) -> Result<(CaptureReader, Objects, Plan), ReplayError
     let objects = reader.objects()?;
     let granules = (0..reader.granule_count()).filter_map(|id| reader.granule_at(id));
     let heaps: Vec<(u64, u64)> = objects.heaps.iter().map(|h| h.memory).collect();
-    let plan = plan_ranges(granules, &heaps, &object_blocks(&objects));
+    let granules: Vec<(u64, u16)> = granules.collect();
+    let mut blocks = object_blocks(&objects);
+    blocks.extend(buffer_spans(&objects, granules.iter().map(|g| g.0)));
+    let plan = plan_ranges(granules, &heaps, &blocks);
     reserve(&plan).map_err(ReplayError::Collision)?;
     Ok((reader, objects, plan))
 }
@@ -681,6 +727,8 @@ pub fn main(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capture::objects::ResourceCapture;
+    use crate::d3d12::resource::ResourceDesc;
 
     fn args(s: &str) -> Vec<String> {
         s.split_whitespace().map(String::from).collect()
@@ -743,6 +791,54 @@ mod tests {
                 (base + 8 * g, PAGE)
             ]
         );
+    }
+
+    #[test]
+    fn a_buffer_with_pages_the_capture_lacks_is_taken_whole() {
+        let g = GRANULE as u64;
+        let base = 0x10_0000_0000u64;
+        let resource = |address, dimension, width| ResourceCapture {
+            obj: 0,
+            address,
+            desc: ResourceDesc {
+                dimension,
+                width,
+                ..Default::default()
+            },
+            layout: 0,
+        };
+        let placed = |address: u64, width: u32| {
+            let (mut rd, mut vd) = ([0u32; 14], [0u32; 16]);
+            (rd[0], rd[4]) = (1, width);
+            (vd[10], vd[11]) = (address as u32, (address >> 32) as u32);
+            (1, descriptor::View::Placed(false, rd, vd))
+        };
+        let objects = Objects {
+            resources: vec![
+                // holds the granules at 0 and 3: taken
+                resource(base + 0x100, 1, 4 * g),
+                // no captured granule, and a texture: left alone
+                resource(base + 16 * g, 1, g),
+                resource(base, 3, 64 * g),
+            ],
+            views: vec![
+                placed(base + 8 * g, 2 * g as u32),
+                placed(base + 32 * g, 16),
+            ],
+            ..Default::default()
+        };
+        let held = [base, base + 3 * g, base + 9 * g];
+        let spans = buffer_spans(&objects, held);
+        assert_eq!(
+            spans,
+            vec![
+                (base as usize + 0x100, 4 * GRANULE),
+                ((base + 8 * g) as usize, 2 * GRANULE)
+            ]
+        );
+        let plan = plan_ranges([(base, 0xffff), (base + 3 * g, 0xffff)], &[], &spans[..1]);
+        assert_eq!(plan.commit, vec![(base as usize, 4 * GRANULE + PAGE)]);
+        assert_eq!(plan.reserve, vec![(base as usize, 5 * GRANULE)]);
     }
 
     /// Finds an address range nothing holds now, `len` bytes at a 64 KiB boundary.

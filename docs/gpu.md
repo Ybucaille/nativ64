@@ -1085,6 +1085,10 @@ Runs the captured frame again without the title (`bin/nativ64-replay.rs`, logic 
    committed pages made read-write. A range that is already mapped is a collision: the process
    runs itself again (`/proc/self/exe`, the same arguments, `NATIV64_REPLAY_TRY` counting) for a
    new address-space layout, at most 8 runs in all, then fails naming the range.
+   A buffer (resource, or buffer view of memory without one) that holds a captured granule is
+   taken whole, the pages the capture lacks committed and zero: the title may have none behind
+   parts of it, which the live backend binds sparsely, while a replay imports a view from one
+   committed run and would otherwise refuse it, so every load through it would read 0.
 2. It restores the view registry (the registry sweep off) and every object in place with the
    `restore_*` functions, then opens Vulkan headless (the pipeline cache as a title run has it),
    and puts the GPU-owned images of `images.bin` back.
