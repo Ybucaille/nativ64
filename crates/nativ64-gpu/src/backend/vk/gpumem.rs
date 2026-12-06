@@ -58,6 +58,47 @@ fn address_fits(address: u64, len: u64) -> bool {
     }
 }
 
+/// `NATIV64_VA_LOG=1`: every import or pool span made is noted (sequence, kind, device range,
+/// host range); `dump_va_log` prints them when a fence wait runs long, so that an address
+/// the kernel reports in a GPU fault can be matched to what we gave the shaders.
+static VA_LOG: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn va_log_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NATIV64_VA_LOG").as_deref() == Ok("1"))
+}
+
+fn note_va(kind: &str, dev: u64, host: (usize, usize)) {
+    if !va_log_on() {
+        return;
+    }
+    let mut l = VA_LOG.lock().unwrap();
+    let n = l.len();
+    l.push(format!(
+        "va-log #{n} {kind} device {dev:#x}..{:#x} host {:#x}..{:#x}",
+        dev + (host.1 - host.0) as u64,
+        host.0,
+        host.1
+    ));
+}
+
+/// Prints the notes of `note_va` and the pool's chunks, once.
+pub(super) fn dump_va_log() {
+    if !va_log_on() {
+        return;
+    }
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    for l in VA_LOG.lock().unwrap().iter() {
+        eprintln!("nativ64-gpu: {l}");
+    }
+    for (a, b) in crate::xmem::chunk_ranges() {
+        eprintln!("nativ64-gpu: va-log chunk device {a:#x}..{b:#x}");
+    }
+}
+
 /// The most sparse address space the scattered pool ranges hold at once (the driver's whole
 /// sparse space is 4 GiB).
 const SPARSE_CAP: usize = 1 << 30;
@@ -790,6 +831,11 @@ impl<'g> GpuMemory<'g> {
                 }
             }
         }
+        note_va(
+            if source.is_pool() { "pool" } else { "sparse" },
+            source.address(),
+            (start, span_end),
+        );
         self.imports.insert(
             start,
             Import {
@@ -1007,6 +1053,7 @@ impl<'g> GpuMemory<'g> {
                 self.retired.push((s, i));
             }
         }
+        note_va("host", buffer.address, (start, end));
         self.imports.insert(
             start,
             Import {

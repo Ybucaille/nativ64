@@ -1090,6 +1090,9 @@ pub(super) unsafe fn wait_fence(
         match d.wait_for_fences(&[fence], true, FENCE_PATIENCE_NS) {
             Err(vk::Result::TIMEOUT) => {
                 PATIENCE_RAN_OUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if t0.elapsed().as_secs() >= 4 {
+                    super::gpumem::dump_va_log();
+                }
                 eprintln!(
                     "nativ64-gpu: still waiting for the fence of {what} after {:.1} s",
                     t0.elapsed().as_secs_f64()
