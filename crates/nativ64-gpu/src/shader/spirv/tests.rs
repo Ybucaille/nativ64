@@ -42,6 +42,22 @@ fn encoding(text: &str) -> Vec<u8> {
         let imm = 0u16.wrapping_sub(n).to_le_bytes();
         return vec![imm[0], imm[1], 0x84, 0xbf];
     }
+    // a backward `s_cbranch_scc1` further than the fixtures go (SOPP 0x85, a 16-bit offset)
+    if let Some(n) = text
+        .strip_prefix("[w64] s_cbranch_scc1 -")
+        .and_then(|n| n.parse::<u16>().ok())
+    {
+        let imm = 0u16.wrapping_sub(n).to_le_bytes();
+        return vec![imm[0], imm[1], 0x85, 0xbf];
+    }
+    // and a forward `s_cbranch_execz` (SOPP 0x88)
+    if let Some(n) = text
+        .strip_prefix("[w64] s_cbranch_execz ")
+        .and_then(|n| n.parse::<u16>().ok())
+    {
+        let imm = n.to_le_bytes();
+        return vec![imm[0], imm[1], 0x88, 0xbf];
+    }
     panic!("no fixture for `{text}`");
 }
 
@@ -15588,7 +15604,61 @@ fn a_loop_with_a_runaway_count_leaves_at_the_trip_limit() {
         run.go(&words).unwrap_or_else(|e| panic!("{e}"))
     };
     let k = p.outputs.iter().position(|k| *k == (V4, false)).unwrap();
-    assert_eq!(got[k], super::emit::LOOP_LIMIT);
+    // a trip costs a unit per `LOOP_COST_WORDS` of the body: a small body goes round at most
+    // `LOOP_LIMIT` times, and well over the limit's 64th
+    assert!(got[k] <= super::emit::LOOP_LIMIT);
+    assert!(got[k] > super::emit::LOOP_LIMIT / 64, "{}", got[k]);
+}
+
+/// The runaway loop of `PER_LANE_COUNT_LOOP` with `pad` extra instructions in its body (the
+/// loop's `s_cbranch_scc1` goes back over them too).
+fn padded_count_loop(pad: usize) -> Vec<String> {
+    let mut v: Vec<String> = PER_LANE_COUNT_LOOP.iter().map(|s| s.to_string()).collect();
+    let at = v
+        .iter()
+        .position(|l| l.contains("v_add_nc_u32 v4, 1, v4"))
+        .unwrap();
+    for _ in 0..pad {
+        v.insert(at + 1, "[w64] v_add_nc_u32 v4, 1, v4".into());
+    }
+    let back = v.iter().position(|l| l.contains("s_cbranch_scc1")).unwrap();
+    v[back] = format!("[w64] s_cbranch_scc1 -{}", 7 + pad);
+    let skip = v
+        .iter()
+        .position(|l| l.contains("s_cbranch_execz"))
+        .unwrap();
+    v[skip] = format!("[w64] s_cbranch_execz {}", 10 + pad);
+    v
+}
+
+#[test]
+fn a_runaway_loop_with_a_big_body_leaves_after_far_fewer_trips() {
+    let trips = |pad: usize| -> Option<u32> {
+        let lines = padded_count_loop(pad);
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let (fun, s) = wave_ok(&refs);
+        let p = translate(&fun, &s).unwrap();
+        validate(&p.words);
+        let run = runner(&p)?;
+        let words: Vec<u32> = p
+            .inputs
+            .iter()
+            .map(|r| if *r == V3 { u32::MAX } else { 0 })
+            .collect();
+        let got = {
+            let _l = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            run.go(&words).unwrap_or_else(|e| panic!("{e}"))
+        };
+        let k = p.outputs.iter().position(|k| *k == (V4, false)).unwrap();
+        // v4 counts the body's adds: `1 + pad` a trip
+        Some(got[k] / (1 + pad as u32))
+    };
+    let (Some(small), Some(big)) = (trips(0), trips(3000)) else {
+        return;
+    };
+    // the same runaway count: a body of 3000 more instructions gets a tenth of the trips or less
+    assert!(big < small / 10, "small {small}, big {big}");
+    assert!(big > 0);
 }
 
 /// Two scalar loops, one in the other, each running until its counter equals a count (s5 for
@@ -15641,7 +15711,12 @@ fn nested_runaway_loops_share_one_trip_limit() {
         run.go(&words).unwrap_or_else(|e| panic!("{e}"))
     };
     let at = |r| p.outputs.iter().position(|k| *k == (r, false)).unwrap();
-    assert_eq!(got[at(Reg::S(2))], super::emit::LOOP_LIMIT);
+    // (these loop bodies are a few words each: a trip counts one unit or two)
+    let inner = got[at(Reg::S(2))];
+    assert!(
+        inner <= super::emit::LOOP_LIMIT && inner > super::emit::LOOP_LIMIT / 64,
+        "{inner}"
+    );
     assert_eq!(got[at(Reg::S(4))], 0);
 }
 

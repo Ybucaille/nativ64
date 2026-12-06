@@ -1830,7 +1830,10 @@ it says otherwise.
      read it); the lane is console lane 0, so a scalar read as a mask is its bit 0.
    * Flow: `Block` and `Loop` are `OpLoopMerge` with a continue block that only goes back;
      a `Loop`'s continue block also counts the invocation's trips and leaves through the
-     merge after `LOOP_LIMIT` (2^20, `emit.rs`), as if the loop had ended. A trip count read
+     merge after `LOOP_LIMIT` (2^20, `emit.rs`) units, as if the loop had ended; a trip costs one
+     unit per `LOOP_COST_WORDS` (32) words of its body (at least one), so a big body gets few
+     trips (a 20000-word loop body, run to 2^20 trips, kept an RDNA2 card past the kernel's
+     10 s ring timeout: GPU reset, VRAM lost). A trip count read
      from memory the host never wrote, or wrote late, can be billions: one such dispatch
      (`[1, 1, 1]`, a loop until a scalar counter equals a per-lane count) kept the GPU busy
      until the device was lost at the title's first autosave. Two independent implementations (limits 2^20 and 2^16)

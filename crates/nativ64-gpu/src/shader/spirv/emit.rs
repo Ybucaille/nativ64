@@ -77,10 +77,19 @@ type R<T> = Result<T, SpirvError>;
 /// the invocation's, not each loop's: two nested runaway loops counted apart make 2^40 trips,
 /// which an NVIDIA card ends as a context switch timeout (Xid 109). A loop that ends by itself
 /// never comes near.
+///
+/// A trip is counted by the size of the loop's body, not as one: a trip costs one unit per
+/// `LOOP_COST_WORDS` words the body took in the module (at least one), so the limit bounds
+/// the work, not the trips. One trip of a loop with a 20000-word body is a few thousand
+/// instructions: 2^20 of them kept an RDNA2 card in one dispatch for longer than the kernel's
+/// 10 s ring timeout, which reset the GPU and lost its memory.
 pub(crate) const LOOP_LIMIT: u32 = 1 << 20;
 
 /// The `OpLoopMerge` loop control that asks the host's compiler not to unroll.
 const LOOP_CONTROL_DONT_UNROLL: u32 = 2;
+
+/// The module words of a loop body that one trip counts as one unit of `LOOP_LIMIT` for.
+pub(crate) const LOOP_COST_WORDS: usize = 32;
 
 fn bad<T>(s: &str) -> R<T> {
     Err(SpirvError::Malformed(s.to_string()))
@@ -2659,6 +2668,7 @@ impl Tr<'_> {
         self.g.op0(Op::LoopMerge, &[merge, cont, control]);
         self.g.term(Op::Branch, &[body_l]);
         self.g.label(body_l);
+        let body_start = self.g.body.len();
         self.frames.push(Frame {
             target,
             merge,
@@ -2676,7 +2686,8 @@ impl Tr<'_> {
             Some(v) => {
                 let (tu, tb) = (self.g.t_u32(), self.g.t_bool());
                 let n = self.g.load(tu, v);
-                let one = self.g.k(1);
+                let cost = ((self.g.body.len() - body_start) / LOOP_COST_WORDS).max(1);
+                let one = self.g.k(u32::try_from(cost).unwrap_or(LOOP_LIMIT));
                 let n = self.g.op(Op::IAdd, tu, &[n, one]);
                 self.g.store(v, n);
                 let limit = self.g.k(LOOP_LIMIT);
