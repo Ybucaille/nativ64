@@ -339,6 +339,9 @@ pub struct GpuMemory<'g> {
     /// Boundaries of host mappings learnt from refused imports, until memory there changes: no
     /// import crosses one.
     cuts: BTreeSet<usize>,
+    /// The text of `/proc/self/maps` read for a refusal, kept until the next `sync` so that a
+    /// frame of refusals reads it once (it is a long file on a title with many mappings).
+    maps: Option<String>,
     /// Imports replaced by a bigger one during the submission in progress, by start.
     retired: Vec<(usize, Import<'g>)>,
     /// Per pool page a span was asked from, the end of what it may reach (the remap gate keeps the
@@ -368,6 +371,7 @@ impl<'g> GpuMemory<'g> {
             imports: BTreeMap::new(),
             refused: BTreeSet::new(),
             cuts: BTreeSet::new(),
+            maps: None,
             retired: Vec::new(),
             pool_runs: HashMap::default(),
             epoch: 0,
@@ -508,6 +512,7 @@ impl<'g> GpuMemory<'g> {
         // device address, like a dropped one's, or it would keep naming freed memory
         self.dropped.clear();
         self.pool_runs.clear();
+        self.maps = None;
         let Carried {
             dropped: carried_drops,
             changed: carried_changes,
@@ -967,9 +972,11 @@ impl<'g> GpuMemory<'g> {
                             .to_string(),
                     );
                 } else {
-                    let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+                    let maps = self.maps.get_or_insert_with(|| {
+                        std::fs::read_to_string("/proc/self/maps").unwrap_or_default()
+                    });
                     let known = self.cuts.len();
-                    self.cuts.extend(mapping_bounds(&maps, start, end));
+                    self.cuts.extend(mapping_bounds(maps, start, end));
                     if self.cuts.len() > known {
                         // not remembered as refused: its parts are importable
                         return None;
@@ -1091,7 +1098,14 @@ mod tests {
         }
         // across the two: a driver that imports it may, one that refuses must not panic or loop
         let across = m.translate((at + HALF - 8) as u64, 16);
-        eprintln!("across two mappings: {}", across.is_some());
+        // a hit is backed by an import; a refusal leaves a cut at the seam and the
+        // next translate of the halves still works
+        if across.is_some() {
+            assert!(m.imports() >= 1);
+        } else {
+            assert!(m.translate((at + HALF - 16) as u64, 16).is_some());
+            assert!(m.translate((at + HALF) as u64, 16).is_some());
+        }
         drop(m);
         table::release(at).unwrap();
     }
