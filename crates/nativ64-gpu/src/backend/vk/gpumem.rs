@@ -18,6 +18,12 @@
 //! `sync`, since commands already recorded in the submission in progress name its buffer; that
 //! `sync` reports its range as dropped, so the view records pointing into it are written again.
 //!
+//! One import lies in one host mapping: amdgpu refuses a host pointer range that spans two
+//! (anonymous ones included, which a pool view replaced by ordinary memory leaves behind, or the
+//! pool's own dma-buf views next to ordinary memory). After a refusal the boundaries of the
+//! kernel's mappings inside the range are kept (`cuts`), no window crosses them, and the access
+//! is planned again; an access that itself spans one is not translated.
+//!
 //! shortcuts: a run is imported in windows of `WINDOW` (an access longer than the window gets
 //! its own import, so a driver limit on the allocation size surfaces as an import error,
 //! logged, and the draw is skipped); the run is shrunk inwards to the import alignment, so a
@@ -25,7 +31,7 @@
 //! a pointer stored in memory is not translated (the stage is skipped instead, see
 //! `Translated::memory_addresses`).
 
-use super::{log_once, profile, Gpu, HostBuffer};
+use super::{log_once, log_once_pattern, profile, Gpu, HostBuffer};
 use crate::fx::HashMap;
 use ash::vk;
 use nativ64::api_ms_win_core_memory as table;
@@ -299,6 +305,24 @@ fn import_cap() -> usize {
     })
 }
 
+/// Where one host mapping ends or begins strictly inside `start..end`, from the text of
+/// `/proc/self/maps`.
+fn mapping_bounds(maps: &str, start: usize, end: usize) -> Vec<usize> {
+    maps.lines()
+        .filter_map(|l| l.split(' ').next()?.split_once('-'))
+        .flat_map(|(a, b)| [a, b])
+        .filter_map(|a| usize::from_str_radix(a, 16).ok())
+        .filter(|&a| start < a && a < end)
+        .collect()
+}
+
+/// `lo..hi`, around `at` (inside it), cut at the nearest of `cuts`.
+fn cut_around(cuts: &BTreeSet<usize>, at: usize, (lo, hi): (usize, usize)) -> (usize, usize) {
+    let below = cuts.range(..=at).next_back().map_or(lo, |&c| lo.max(c));
+    let above = cuts.range(at + 1..).next().map_or(hi, |&c| hi.min(c));
+    (below, above)
+}
+
 /// Ranges `GpuMemory::drop_changed` handled, for the next `sync` to report.
 #[derive(Default)]
 struct Carried {
@@ -312,6 +336,9 @@ pub struct GpuMemory<'g> {
     /// The `(start, end)` ranges the driver refused to import: not asked again (a frame would
     /// repeat the failing `vkAllocateMemory` for every draw) until memory there changes.
     refused: BTreeSet<(usize, usize)>,
+    /// Boundaries of host mappings learnt from refused imports, until memory there changes: no
+    /// import crosses one.
+    cuts: BTreeSet<usize>,
     /// Imports replaced by a bigger one during the submission in progress, by start.
     retired: Vec<(usize, Import<'g>)>,
     /// Per pool page a span was asked from, the end of what it may reach (the remap gate keeps the
@@ -340,6 +367,7 @@ impl<'g> GpuMemory<'g> {
             gpu,
             imports: BTreeMap::new(),
             refused: BTreeSet::new(),
+            cuts: BTreeSet::new(),
             retired: Vec::new(),
             pool_runs: HashMap::default(),
             epoch: 0,
@@ -497,8 +525,6 @@ impl<'g> GpuMemory<'g> {
         if changed {
             let changes = std::mem::take(&mut self.changed);
             self.forget(&changes);
-            self.refused
-                .retain(|&(s, e)| !changes.iter().any(|&(a, b)| a < e && s < b));
             self.changed = changes;
         }
         self.changed.extend(carried_changes);
@@ -548,6 +574,14 @@ impl<'g> GpuMemory<'g> {
     }
 
     pub fn forget(&mut self, changes: &[(usize, usize)]) {
+        // what was learnt about the mappings there no longer holds
+        let touched = |s: usize, e: usize| {
+            changes
+                .iter()
+                .any(|&(a, n)| a <= e && s <= a.saturating_add(n))
+        };
+        self.refused.retain(|&(s, e)| !touched(s, e));
+        self.cuts.retain(|&c| !touched(c, c));
         let dropped = &mut self.dropped;
         self.imports.retain(|&start, i| {
             let hit = changes
@@ -583,7 +617,15 @@ impl<'g> GpuMemory<'g> {
             }
         }
         let need = self.plan(at, end)?;
-        self.import(need.start, need.end)?;
+        let known = self.cuts.len();
+        if self.import(need.start, need.end).is_none() {
+            if self.cuts.len() == known {
+                return None;
+            }
+            // the refusal showed where the host mappings end: once more, within them
+            let need = self.plan(at, end)?;
+            self.import(need.start, need.end)?;
+        }
         self.hit(at, end)
     }
 
@@ -621,6 +663,7 @@ impl<'g> GpuMemory<'g> {
         let room = self.run_around(at).map_or(1, |(_, run_end)| {
             (run_end / align * align).saturating_sub(at)
         });
+        let room = cut_around(&self.cuts, at, (at, at.saturating_add(room))).1 - at;
         let len = span.min(room as u64).max(1);
         if len > 1 {
             if let Some(m) = self.translate(va, len) {
@@ -843,6 +886,14 @@ impl<'g> GpuMemory<'g> {
                 run,
             });
         }
+        let (lo, hi) = cut_around(&self.cuts, at, (lo, hi));
+        if end > hi {
+            log_once_pattern(format!(
+                "GPU memory: {at:#x} (+{:#x}) spans two host mappings at {hi:#x}: not imported",
+                end - at
+            ));
+            return None;
+        }
         let (start, end) = resident_extent((lo, hi), (at, end), align);
         Some(Need { start, end, run })
     }
@@ -869,6 +920,7 @@ impl<'g> GpuMemory<'g> {
         };
         let align = self.gpu.import_alignment().max(1);
         let run = (a.next_multiple_of(align), b / align * align);
+        let run = cut_around(&self.cuts, start, run);
         union((start, end), &olds, run, UNION_CAP)
     }
 
@@ -915,8 +967,18 @@ impl<'g> GpuMemory<'g> {
                             .to_string(),
                     );
                 } else {
+                    let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+                    let known = self.cuts.len();
+                    self.cuts.extend(mapping_bounds(&maps, start, end));
+                    if self.cuts.len() > known {
+                        // not remembered as refused: its parts are importable
+                        return None;
+                    }
                     log_once(format!(
-                        "GPU memory: cannot import {start:#x}..{end:#x}: {e}"
+                        "GPU memory: cannot import {start:#x}..{end:#x} ({:#x} bytes, {} imports \
+                         held): {e}",
+                        end - start,
+                        self.imports.len()
                     ));
                 }
                 if self.refused.len() >= 4096 {
@@ -978,6 +1040,61 @@ mod tests {
     const RW: u32 = 0x04;
     const COMMIT: u32 = table::MEM_COMMIT;
     const RESERVE: u32 = table::MEM_RESERVE;
+
+    #[test]
+    fn mapping_bounds_are_cut_around_an_address() {
+        let maps = "1000-3000 rw-p 00000000 00:00 0\n3000-4000 rw-s 00001000 00:0b 7 /dmabuf:\n\
+                    4000-8000 rw-p 00000000 00:00 0\n";
+        assert_eq!(
+            mapping_bounds(maps, 0x2000, 0x6000),
+            [0x3000, 0x3000, 0x4000, 0x4000]
+        );
+        assert!(mapping_bounds(maps, 0x4000, 0x8000).is_empty());
+        let cuts: BTreeSet<usize> = mapping_bounds(maps, 0, 0x9000).into_iter().collect();
+        assert_eq!(
+            cut_around(&cuts, 0x2000, (0x1000, 0x8000)),
+            (0x1000, 0x3000)
+        );
+        assert_eq!(
+            cut_around(&cuts, 0x3000, (0x1000, 0x8000)),
+            (0x3000, 0x4000)
+        );
+        assert_eq!(
+            cut_around(&cuts, 0x6000, (0x5000, 0x7000)),
+            (0x5000, 0x7000)
+        );
+    }
+
+    #[test]
+    fn memory_over_two_host_mappings_is_imported_by_mapping() {
+        let Some(g) = gpu_or_skip() else { return };
+        const HALF: usize = 0x10000;
+        let at = table::alloc(0, 2 * HALF, COMMIT | RESERVE, RW, None).unwrap();
+        // SAFETY: the allocation above; the advice splits the kernel's mapping in two.
+        unsafe {
+            std::ptr::write_bytes(at as *mut u8, 1, 2 * HALF);
+            let upper = (at + HALF) as *mut libc::c_void;
+            assert_eq!(libc::madvise(upper, HALF, libc::MADV_DONTDUMP), 0);
+        }
+        let mut m = GpuMemory::new(&g);
+        for (n, a) in [at + 0x40, at + HALF + 0x40].into_iter().enumerate() {
+            let t = m.translate(a as u64, 16).expect("one mapping");
+            g.submit_once(|d, cb| unsafe {
+                d.cmd_fill_buffer(cb, t.buffer, t.offset, 16, 0xD000 + n as u32)
+            })
+            .unwrap();
+            // SAFETY: inside the allocation.
+            assert_eq!(
+                unsafe { (a as *const u32).read_volatile() },
+                0xD000 + n as u32
+            );
+        }
+        // across the two: a driver that imports it may, one that refuses must not panic or loop
+        let across = m.translate((at + HALF - 8) as u64, 16);
+        eprintln!("across two mappings: {}", across.is_some());
+        drop(m);
+        table::release(at).unwrap();
+    }
 
     #[test]
     fn imports_on_demand_reuses_and_forgets_changed_ranges() {

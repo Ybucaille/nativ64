@@ -119,7 +119,11 @@ separate limits, not total process or device memory measurements.
   remembered per range until memory there changes, and a draw reading pool memory is skipped. NVIDIA
   imports it. The two pool import tests (`gpumem.rs`) print `SKIPPED` there; a fallback is not
   designed here. Device addresses on RADV are canonical upper-half (`0xffff_8000_0000_0000` and up):
-  `address_fits` accepts them, shaders sign-extend 48-bit bases (`docs/shaders.md`). The memory line (every 600 frames) ends
+  `address_fits` accepts them, shaders sign-extend 48-bit bases (`docs/shaders.md`). A host-pointer
+  import must also lie in one kernel mapping: a range over two (ordinary memory next to the
+  pool's dma-buf views, or two anonymous mappings) is refused with `ERROR_UNKNOWN`; the
+  boundaries in a refused range are learnt from `/proc/self/maps` and windows stop at them
+  (`gpumem.rs`, `cuts`). An access that itself spans two mappings is still not translated. The memory line (every 600 frames) ends
   with `host: anon .. (trim freed ..), shmem .., xmem pages .., xmem file ..`: `xmem file` above
   `xmem pages` means freed pages stayed in the file.
 - Lifetime of images (`d3d12/resource.rs`, `backend/vk/textures.rs`, `draw.rs`): releasing a
