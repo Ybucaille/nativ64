@@ -17,6 +17,8 @@ pub struct Gpu {
     queue: vk::Queue,
     pool: vk::CommandPool,
     mem_type: u32,
+    /// A host-visible, cached type (what the xmem pool chunks use), `mem_type` when absent.
+    mem_type_cached: u32,
     /// The smallest and largest subgroup the device may run a shader with.
     pub subgroup_sizes: (u32, u32),
     pub subgroups: Subgroups,
@@ -143,6 +145,15 @@ impl Gpu {
                     .contains(want_flags)
             })
             .ok_or("no host-visible memory")?;
+        let mem_type_cached = (0..mp.memory_type_count)
+            .find(|&i| {
+                mp.memory_types[i as usize].property_flags.contains(
+                    vk::MemoryPropertyFlags::HOST_VISIBLE
+                        | vk::MemoryPropertyFlags::HOST_COHERENT
+                        | vk::MemoryPropertyFlags::HOST_CACHED,
+                )
+            })
+            .unwrap_or(mem_type);
         Ok(Self {
             _entry: entry,
             instance,
@@ -150,6 +161,7 @@ impl Gpu {
             queue,
             pool,
             mem_type,
+            mem_type_cached,
             subgroup_sizes,
             subgroups: sg,
             image_int64,
@@ -450,6 +462,15 @@ type HostBuffer = (vk::Buffer, vk::DeviceMemory, *mut u8);
 
 impl Gpu {
     fn host_buffer(&self, size: u64, usage: vk::BufferUsageFlags) -> Result<HostBuffer, String> {
+        self.host_buffer_ty(size, usage, self.mem_type)
+    }
+
+    fn host_buffer_ty(
+        &self,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+        ty: u32,
+    ) -> Result<HostBuffer, String> {
         let e = |x: vk::Result| format!("{x:?}");
         let d = &self.device;
         unsafe {
@@ -466,7 +487,7 @@ impl Gpu {
                 .allocate_memory(
                     &vk::MemoryAllocateInfo::default()
                         .allocation_size(req.size)
-                        .memory_type_index(self.mem_type)
+                        .memory_type_index(ty)
                         .push_next(&mut flags),
                     None,
                 )
@@ -509,15 +530,39 @@ impl Gpu {
         images: &[StageImage],
         out_words: usize,
     ) -> Result<(Vec<u32>, Vec<Vec<f32>>), String> {
+        self.run_stage_typed(words, groups, out_at, user, tables, images, out_words, None, u64::MAX)
+    }
+
+    /// `run_stage_out_at` with the output buffer on a pool-style cached host-visible type
+    /// (`Some(true)`) and a bounded wait: `Err("hang")` when the fence is not signaled in
+    /// `wait_ns`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_stage_typed(
+        &self,
+        words: &[u32],
+        groups: [u32; 3],
+        out_at: u64,
+        user: &[(usize, u32)],
+        tables: &[(usize, Vec<u32>)],
+        images: &[StageImage],
+        out_words: usize,
+        cached_host: Option<bool>,
+        wait_ns: u64,
+    ) -> Result<(Vec<u32>, Vec<Vec<f32>>), String> {
         let e = |x: vk::Result| format!("{x:?}");
         let d = &self.device;
         const OUT_AT: u64 = 4096;
         let texel_bytes = |im: &StageImage| 4 * im.texels.len() as u64;
         unsafe {
             let size = OUT_AT + 4 * out_words.max(1) as u64;
-            let (buf, _mem, p) = self.host_buffer(
+            let ty = match cached_host {
+                Some(true) => self.mem_type_cached,
+                _ => self.mem_type,
+            };
+            let (buf, _mem, p) = self.host_buffer_ty(
                 size,
                 vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+                ty,
             )?;
             let base =
                 d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf));
@@ -910,7 +955,13 @@ impl Gpu {
                 fence,
             )
             .map_err(e)?;
-            d.wait_for_fences(&[fence], true, u64::MAX).map_err(e)?;
+            d.wait_for_fences(&[fence], true, wait_ns).map_err(|x| {
+                if x == vk::Result::TIMEOUT {
+                    "hang: the dispatch did not finish in time".to_string()
+                } else {
+                    format!("{x:?}")
+                }
+            })?;
             let out: Vec<u32> = (0..out_words)
                 .map(|k| *(p.add(OUT_AT as usize + 4 * k) as *const u32))
                 .collect();

@@ -12885,6 +12885,38 @@ pub(crate) mod stage {
             .as_ref()
     }
 
+    /// A sub-dword format store lowered to the OpAtomicCompareExchange loop, dispatched 64x1x1
+    /// into an output buffer on a pool-style cached host-visible type (the xmem chunk type).
+    /// Refutes the hang hypothesis: RADV runs the loop over PCIe on host memory, so both the
+    /// coherent and the cached host-visible buffer finish well within the bounded wait.
+    #[test]
+    fn subdword_store_into_cached_host_memory() {
+        let Some(g) = device() else { return };
+        let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let field = 60 | (10 << 3) | 4;
+        let t = translate_full(
+            &cs_format_access(field << 12 | 0xfac, [17, 34, 256, u32::MAX], &FORMAT_STORE),
+            None,
+        );
+        assert_eq!(count_op(&t.words, 230), 4);
+        for cached in [false, true] {
+            let (out, _) = g
+                .run_stage_typed(
+                    &t.words,
+                    [64, 1, 1],
+                    0,
+                    &[],
+                    &[],
+                    &[],
+                    68,
+                    Some(cached),
+                    10_000_000_000,
+                )
+                .unwrap_or_else(|e| panic!("cached={cached} host buffer: {e}"));
+            assert_eq!(&out[..2], &[0x11, 0x22], "cached={cached}");
+        }
+    }
+
     /// Times the driver's compile of a module on the device, with no pipeline cache:
     /// `NATIV64_SPIRV_RUN=1 NATIV64_COMPILE_SPV=<module.spv> [NATIV64_COMPILE_SUBGROUP=<32|64>]
     /// cargo test --release -p nativ64-gpu compile_time_of_a_module -- --ignored --nocapture`.
