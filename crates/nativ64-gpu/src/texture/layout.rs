@@ -944,6 +944,20 @@ mod tests {
     }
 
     #[test]
+    fn a_1d_texture_with_layout_0_is_linear() {
+        // console memory holds a 1D texture with layout field 0 linearly: texel x at x
+        let l = Layout::new(&tex(2, 256, 1, 1, 1, 28)).unwrap();
+        assert!(l.mode.is_linear());
+        let p = &l.planes[0];
+        assert_eq!(p.mips[0].width, 256);
+        assert_eq!(p.mips[0].height, 1);
+        assert_eq!(p.size, 256 * 4);
+        // layout field 1 asks for linear explicitly, whatever the dimension
+        let l = Layout::new(&with(tex(3, 64, 64, 1, 1, 28), 1, 0)).unwrap();
+        assert!(l.mode.is_linear());
+    }
+
+    #[test]
     fn msaa_colour_sizes() {
         let rt = |w, h, samples| {
             let d = with(tex(3, w, h, 1, 1, 28), 0, FLAG_RENDER_TARGET);
