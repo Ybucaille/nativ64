@@ -647,6 +647,10 @@ pub fn wave_by_halves(f: &Func, s: &Structured) -> bool {
         d.what == "a wave-wide branch"
             || matches!(
                 s.masks.lanes.get(&d.at),
+                Some(LaneUse::WaveOut { op, scan: Scan::Reduce, .. }) if op.idempotent()
+            )
+            || matches!(
+                s.masks.lanes.get(&d.at),
                 Some(
                     LaneUse::FirstLane
                         | LaneUse::MaskFirst

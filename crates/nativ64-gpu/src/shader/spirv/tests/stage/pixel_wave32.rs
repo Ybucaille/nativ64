@@ -69,3 +69,34 @@ fn a_wave32_pixel_first_lane_read_uses_its_own_half() {
         }
     }
 }
+
+#[test]
+fn a_wave32_pixel_reduction_runs_on_its_own_half_of_a_wider_subgroup() {
+    // a wave-wide branch plus a whole-wave Or reduction of a per-lane value
+    let mut body = VOTED.to_vec();
+    body.extend([
+        "s_or_saveexec_b32 s20, -1",
+        "v_mov_b32 v7, 0x22",
+        "v_or_b32_dpp v7, v7, v7 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf fi:1",
+        "v_or_b32_dpp v7, v7, v7 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf fi:1",
+        "v_or_b32_dpp v7, v7, v7 row_half_mirror row_mask:0xf bank_mask:0xf fi:1",
+        "v_or_b32_dpp v7, v7, v7 row_mirror row_mask:0xf bank_mask:0xf fi:1",
+        "v_permlanex16_b32 v8, v7, 0, 0",
+        "v_or_b32_e32 v7, v8, v7",
+        "v_readlane_b32 s21, v7, 0",
+        "s_mov_b32 exec_lo, s20",
+        "v_mov_b32_e32 v3, s21",
+    ]);
+    let p = pixel(&body);
+    let on32 = io::translate_stage(&p, &[], None, 32).unwrap().words;
+    validate(&on32);
+    for host in [64u32, 128] {
+        let w = io::translate_stage(&p, &[], None, host)
+            .unwrap_or_else(|e| panic!("{host}: {e}"))
+            .words;
+        validate(&w);
+        // the reduction is five shuffle steps inside the own 32-lane half
+        assert!(count_op(&w, 345) >= 5, "Shuffle");
+        assert_eq!(count_op(&w, 337), 0, "no subgroup-wide Or reduce");
+    }
+}

@@ -1536,6 +1536,8 @@ impl Tr<'_> {
                         self.exchange_ordered(op, &tree, x)?
                     } else if self.s.cooperative || self.s.exchange.contains(&i.instr.at) {
                         self.exchange_group(op, scan, x)?
+                    } else if self.s.vote_width != 0 && scan == Scan::Reduce && op.idempotent() {
+                        self.half_reduce(op, x)
                     } else {
                         self.g.group_op(op, scan, x)
                     };
@@ -2355,6 +2357,44 @@ impl Tr<'_> {
         let word = self.g.ibin(IBin::Shr, id, five);
         let tu = self.g.t_u32();
         self.g.op(Op::VectorExtractDynamic, tu, &[ballot, word])
+    }
+
+    /// The reduction of `x` over this invocation's own 32-lane console wave, for an
+    /// idempotent `op` (`scan` Reduce): five shuffle steps whose xor offset stays inside
+    /// the half, so the other half of the host subgroup never contributes.
+    fn half_reduce(&mut self, op: WaveOp, x: u32) -> u32 {
+        let id = self.subgroup_id();
+        let mut x = x;
+        for k in [1u32, 2, 4, 8, 16] {
+            let kk = self.g.k(k);
+            let lane = self.g.ibin(IBin::Xor, id, kk);
+            let other = self.g.shuffle(x, lane);
+            let g = &mut self.g;
+            x = match op {
+                WaveOp::UMin => g.ibin(IBin::UMin, x, other),
+                WaveOp::UMax => g.ibin(IBin::UMax, x, other),
+                WaveOp::SMin => g.ibin(IBin::SMin, x, other),
+                WaveOp::SMax => g.ibin(IBin::SMax, x, other),
+                WaveOp::And => g.ibin(IBin::And, x, other),
+                WaveOp::Or => g.ibin(IBin::Or, x, other),
+                WaveOp::FMin => {
+                    let t = g.t_f32();
+                    let a = g.as_f32(x);
+                    let b = g.as_f32(other);
+                    let r = g.ext(t, GL::FMin, &[a, b]);
+                    g.as_bits(r)
+                }
+                WaveOp::FMax => {
+                    let t = g.t_f32();
+                    let a = g.as_f32(x);
+                    let b = g.as_f32(other);
+                    let r = g.ext(t, GL::FMax, &[a, b]);
+                    g.as_bits(r)
+                }
+                _ => unreachable!("a non-idempotent half reduce"),
+            };
+        }
+        x
     }
 
     fn wave_any(&mut self, pred: u32) -> u32 {
