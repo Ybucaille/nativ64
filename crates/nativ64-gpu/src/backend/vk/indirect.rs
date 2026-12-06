@@ -284,6 +284,9 @@ impl VkBackend<'_> {
                     self.dispatch_with(d, cb, Groups::Indirect(i));
                 }
                 Kind::Mesh => {
+                    if std::env::var_os("NATIV64_INDIRECT_LOG").is_some() {
+                        self.log_indirect_mesh(&i);
+                    }
                     self.stats.dispatches += 1;
                     self.stats.mesh_dispatches += 1;
                     self.mesh_with(d, cb, c, Some(i));
@@ -398,6 +401,29 @@ impl VkBackend<'_> {
             self.describe_bound_pipeline()
         ));
         sanitized
+    }
+
+    /// `NATIV64_INDIRECT_LOG=1` (diagnostic): one line per indirect mesh dispatch with the
+    /// pipeline and the group counts of its records as the CPU sees them (first 4 records).
+    fn log_indirect_mesh(&self, i: &Indirect) {
+        let n = i.max.min(4);
+        let groups: Vec<[u32; 3]> = (0..n)
+            .map(|r| {
+                std::array::from_fn(|k| {
+                    let at = i.address + u64::from(r) * u64::from(i.stride) + 4 * k as u64;
+                    // SAFETY: diagnostic read of title memory the GPU reads too (translated).
+                    unsafe { std::ptr::read_volatile(at as *const u32) }
+                })
+            })
+            .collect();
+        eprintln!(
+            "nativ64-gpu: indirect mesh {} max {} stride {} args {:#x} counted {} groups {groups:?}",
+            self.describe_bound_pipeline(),
+            i.max,
+            i.stride,
+            i.address,
+            i.count.is_some()
+        );
     }
 
     /// `NATIV64_INDIRECT_PIPES=<hashes>` (diagnostic): logs each indirect dispatch pipeline
