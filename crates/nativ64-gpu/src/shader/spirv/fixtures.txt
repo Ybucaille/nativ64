@@ -2716,3 +2716,4 @@ bf000a36	v_and_b32 v5, 63, v0
 06810681	[w64] s_add_i32 s6, s6, 1
 06020e7e	[w64] v_mov_b32 v7, s6
 056a0fd707010002	[w64] v_add_co_u32 v5, vcc, v7, s0
+040128f4100000fa	[w64] s_buffer_load_dwordx4 s[4:7], s[8:11], 0x10

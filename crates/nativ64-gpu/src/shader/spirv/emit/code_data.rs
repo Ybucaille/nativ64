@@ -1215,10 +1215,15 @@ fn def_of(f: &Func, s: Src) -> Option<(&Inst, usize)> {
 /// scaling or offset (and a product of two such values) on top: the index a table read
 /// takes from the draw's data. Nothing in the instructions bounds it.
 fn cbuffer_value(f: &Func, s: Src, depth: u32) -> bool {
-    let Some((i, 0)) = def_of(f, s) else {
+    let Some((i, dst)) = def_of(f, s) else {
         return false;
     };
-    if depth > 8
+    // any dword a constant-buffer load returns
+    if i.instr.name().starts_with("s_buffer_load_dword") {
+        return i.instr.mods == Mods::default();
+    }
+    if dst != 0
+        || depth > 8
         || i.instr.dpp.is_some()
         || i.instr.sdwa.is_some()
         || i.instr.mods != Mods::default()
@@ -1226,7 +1231,7 @@ fn cbuffer_value(f: &Func, s: Src, depth: u32) -> bool {
         return false;
     }
     let name = i.instr.name();
-    if name.starts_with("s_buffer_load_dword") || name == "v_readfirstlane_b32" {
+    if name == "v_readfirstlane_b32" {
         return true;
     }
     let (Some(&a), Some(&b)) = (
@@ -2470,6 +2475,30 @@ mod tests {
             };
             assert!(e.to_string().contains("PC-relative"), "{narrow}: {e}");
         }
+    }
+
+    #[test]
+    fn pc_relative_scalar_loads_assume_a_cbuffer_index_from_any_returned_dword() {
+        // the index is the third dword of a constant-buffer load, scaled to a dword offset
+        let lines = [
+            "[w64] s_buffer_load_dwordx4 s[4:7], s[8:11], 0x10",
+            "[w64] s_ashr_i32 s7, s6, 31",
+            "[w64] s_lshl_b64 s[6:7], s[6:7], 2",
+            "[w64] s_add_u32 s2, s6, s0",
+            "[w64] s_addc_u32 s3, s7, s1",
+        ];
+        let f = pc_func(&lines, &["[w64] s_load_dword s4, s[2:3], 0"], 8);
+        let values = CodeValues::new(&f).unwrap();
+        let load = f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .find(|i| i.instr.name() == "s_load_dword")
+            .unwrap();
+        assert!(
+            values.assumed(load.srcs[0][0]),
+            "the address is an assumption, not a proof"
+        );
     }
 
     /// A table index scaled from a UNORM texel's last channel: `255 * w + 0.5` truncated is 0..=255.
