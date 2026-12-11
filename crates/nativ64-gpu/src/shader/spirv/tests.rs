@@ -6358,13 +6358,19 @@ pub(crate) mod stage {
             // OpShiftLeftLogical (196) only for the high half
             assert_eq!(insts(&w).iter().any(|(op, _)| *op == 196), shl);
             // Both unpacked and paired fp16 exports need conversion in the linked VS.
+            // Standalone, a half input now derives its transport from its own flags; a plain
+            // f32 input read by the f16 path is still refused.
             for flags in [0, 8, 0x18] {
                 let p = ps_blob_attr0(0x2, &lines, flags, |_| {});
                 match io::translate_stage(&p, &[], None, 64) {
                     Err(io::StageError::Spirv(SpirvError::Unsupported(u))) => {
+                        assert_eq!(flags, 0);
                         assert_eq!(u.chunk, 8)
                     }
-                    r => panic!("{:?}", r.map(|t| t.words.len())),
+                    r => {
+                        assert!(flags & 8 != 0);
+                        validate(&r.unwrap().words);
+                    }
                 }
             }
         }
@@ -7072,6 +7078,43 @@ pub(crate) mod stage {
         assert!(matches!(io::translate_pair(&vs, &reading, &[], 64),
             Err(io::StageError::Spirv(SpirvError::Unsupported(u)))
             if u.op.contains("missing or mismatched export link")));
+    }
+
+    #[test]
+    fn standalone_half_inputs_derive_the_transport_from_their_own_flags() {
+        for (flat, paired) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (_, ps) = half_pair(flat, paired, paired && !flat, false);
+            let t = translate_full(&ps, None);
+            // One input variable at the attribute's own location, plus a second one for the
+            // packed upper halves when paired and not flat (the first free location); the
+            // output also carries location 0.
+            let mut locs: Vec<u32> = decorations(&t.words)
+                .iter()
+                .filter(|d| d.1 == LOCATION)
+                .flat_map(|d| d.2.iter().copied())
+                .collect();
+            locs.sort_unstable();
+            let expect: Vec<u32> = if paired && !flat {
+                vec![0, 0, 3]
+            } else {
+                vec![0, 0]
+            };
+            assert_eq!(locs, expect, "{flat} {paired}");
+            let (fed, expected_low) = if flat {
+                (0x3c00_4000u32, 0x4000u32)
+            } else {
+                (
+                    0.5f32.to_bits(),
+                    super::super::alu::f32_to_f16_rte(0.5f32.to_bits()),
+                )
+            };
+            let mut inputs: BTreeMap<u32, Vec<u32>> = [(0, vec![fed; 4])].into_iter().collect();
+            if paired && !flat {
+                inputs.insert(3, vec![fed; 4]);
+            }
+            let output = execute_half_stage(&t.words, &inputs);
+            assert_eq!(output[&0][0] & 0xffff, expected_low, "{flat} {paired}");
+        }
     }
 
     #[test]

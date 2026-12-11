@@ -1524,7 +1524,8 @@ mod linked_stats_tests {
                     .count(),
                 usize::from(high)
             );
-            assert!(shader::io::translate_stage(&ps, &[], None, 64).is_err());
+            // Standalone, the half transport comes from the input's own flags now.
+            assert!(shader::io::translate_stage(&ps, &[], None, 64).is_ok());
             let vs = synthetic_exporter(&ps).unwrap();
             assert!(corpus_pair_matches(&vs, &ps));
             let mut incomplete = synthetic_exporter(&ps).unwrap();

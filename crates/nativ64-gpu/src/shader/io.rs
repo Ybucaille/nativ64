@@ -717,7 +717,7 @@ fn ps_io(rec: &Record, targets: &[u32], link: Option<&Link>) -> Option<PsIo> {
         }
         next += n;
     }
-    let attrs = d
+    let mut attrs: BTreeMap<u8, PsAttr> = d
         .inputs
         .iter()
         .map(|i| {
@@ -741,6 +741,36 @@ fn ps_io(rec: &Record, targets: &[u32], link: Option<&Link>) -> Option<PsIo> {
             )
         })
         .collect();
+    if link.is_none() {
+        // Standalone translation has no producer to agree with, so the half transport comes
+        // from the input's own flags, exactly as an agreeing export link would declare it:
+        // flat reads the raw bits, otherwise the halves are unpacked before interpolation,
+        // with a second location for the packed upper halves.
+        let mut next = attrs
+            .values()
+            .filter_map(|a| a.location)
+            .max()
+            .map(|m| m + 1)
+            .unwrap_or(0);
+        for i in &d.inputs {
+            if i.flags & 8 == 0 {
+                continue;
+            }
+            let Some(a) = attrs.get_mut(&i.attr) else {
+                continue;
+            };
+            a.half = Some(if i.flags & 1 != 0 {
+                HalfInput::Flat
+            } else {
+                let high = (i.flags & 0x10 != 0).then(|| {
+                    let loc = next;
+                    next += 1;
+                    loc
+                });
+                HalfInput::Interpolated { high }
+            });
+        }
+    }
     Some(PsIo {
         user: ir::user_range(rec),
         tables: table_sgprs(rec),
