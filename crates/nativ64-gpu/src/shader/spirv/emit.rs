@@ -2697,8 +2697,49 @@ impl Tr<'_> {
             None => self.g.branch(hdr),
         }
         self.g.label(merge);
-        for &t in forwards {
-            self.forward(t)?;
+        self.forward(forwards)
+    }
+
+    /// After a construct's merge: the multi-level `Br`s that left through it go on. The
+    /// `target` variable is 0 or the code of one of `forwards` here (structure gives each
+    /// crossed construct every `Br` that crosses it), so one test per destination is
+    /// enough: the parent's own target is consumed, any other goes on to the parent's
+    /// merge. A test per target, repeated at every level, made huge modules.
+    fn forward(&mut self, forwards: &[Target]) -> R<()> {
+        if forwards.is_empty() {
+            return Ok(());
+        }
+        let Some(parent) = self.frames.last() else {
+            return bad("a forwarded branch has no enclosing construct");
+        };
+        let (pmerge, pcont, ptarget) = (parent.merge, parent.cont, parent.target);
+        let (tu, tb) = (self.g.t_u32(), self.g.t_bool());
+        let cur = self.g.load(tu, self.target_var);
+        if forwards.contains(&ptarget) {
+            let code = self.g.k(target_code(ptarget));
+            let c = self.g.op(Op::IEqual, tb, &[cur, code]);
+            let (then, next) = (self.g.m.id(), self.g.m.id());
+            self.g.op0(Op::SelectionMerge, &[next, 0]);
+            self.g.term(Op::BranchConditional, &[c, then, next]);
+            self.g.label(then);
+            let z = self.g.k(0);
+            self.g.store(self.target_var, z);
+            self.g.branch(if ptarget.kind == BrKind::Continue {
+                pcont
+            } else {
+                pmerge
+            });
+            self.g.label(next);
+        }
+        if forwards.iter().any(|&t| t != ptarget) {
+            let z = self.g.k(0);
+            let c = self.g.op(Op::INotEqual, tb, &[cur, z]);
+            let (then, next) = (self.g.m.id(), self.g.m.id());
+            self.g.op0(Op::SelectionMerge, &[next, 0]);
+            self.g.term(Op::BranchConditional, &[c, then, next]);
+            self.g.label(then);
+            self.g.branch(pmerge);
+            self.g.label(next);
         }
         Ok(())
     }
@@ -2719,35 +2760,6 @@ impl Tr<'_> {
         ));
         self.trips = Some(v);
         v
-    }
-
-    /// After a construct's merge: a multi-level `Br` that left through it goes on.
-    fn forward(&mut self, t: Target) -> R<()> {
-        let Some(parent) = self.frames.last() else {
-            return bad("a forwarded branch has no enclosing construct");
-        };
-        let (pmerge, pcont, ptarget) = (parent.merge, parent.cont, parent.target);
-        let (tu, tb) = (self.g.t_u32(), self.g.t_bool());
-        let cur = self.g.load(tu, self.target_var);
-        let code = self.g.k(target_code(t));
-        let c = self.g.op(Op::IEqual, tb, &[cur, code]);
-        let (then, next) = (self.g.m.id(), self.g.m.id());
-        self.g.op0(Op::SelectionMerge, &[next, 0]);
-        self.g.term(Op::BranchConditional, &[c, then, next]);
-        self.g.label(then);
-        if t == ptarget {
-            let z = self.g.k(0);
-            self.g.store(self.target_var, z);
-            self.g.branch(if t.kind == BrKind::Continue {
-                pcont
-            } else {
-                pmerge
-            });
-        } else {
-            self.g.branch(pmerge);
-        }
-        self.g.label(next);
-        Ok(())
     }
 
     fn node(&mut self, n: &Node) -> R<()> {

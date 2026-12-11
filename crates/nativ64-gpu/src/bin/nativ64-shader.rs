@@ -1041,6 +1041,8 @@ fn spirv_stats(files: &[String], alu_only: bool, subgroup: u32) -> ExitCode {
     let mut other: BTreeMap<String, u32> = BTreeMap::new();
     let mut invalid: Vec<(u64, String)> = Vec::new();
     let mut no_val = false;
+    // validated module sizes in words, with their file
+    let mut sizes: Vec<(usize, &str)> = Vec::new();
     // fp16/packed PS: candidates, standalone valid, pair translated, pair valid, newly valid.
     let mut linked = [0u32; 5];
     let mut linked_errors: BTreeMap<String, u32> = BTreeMap::new();
@@ -1190,6 +1192,7 @@ fn spirv_stats(files: &[String], alu_only: bool, subgroup: u32) -> ExitCode {
                         Some(Ok(())) => {
                             e[3] += 1;
                             standalone_valid |= own;
+                            sizes.push((words.len(), f.as_str()));
                         }
                         Some(Err(msg)) => invalid.push((
                             shader::fnv1a64(&bytes),
@@ -1338,6 +1341,15 @@ fn spirv_stats(files: &[String], alu_only: bool, subgroup: u32) -> ExitCode {
         sum[3],
         if no_val { " (spirv-val not found)" } else { "" }
     );
+    sizes.sort_unstable_by(|a, b| b.cmp(a));
+    println!(
+        "validated words: total {}, max {}",
+        sizes.iter().map(|s| s.0).sum::<usize>(),
+        sizes.first().map_or(0, |s| s.0)
+    );
+    for (w, f) in sizes.iter().take(8) {
+        println!("largest module: {w} words {f}");
+    }
     for (s, v) in &stage {
         println!(
             "  {s}: {} IR, {} structured, {} translated, {} validated",
