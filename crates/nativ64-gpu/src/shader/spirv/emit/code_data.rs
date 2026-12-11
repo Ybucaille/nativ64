@@ -82,6 +82,11 @@ pub(super) fn bounds(f: &Func, s: Src, depth: u32) -> Option<(u32, u32)> {
                     _ => None,
                 };
             }
+            // a product commutes: the constant may come first
+            let (a, b) = match (a, b, i.instr.name()) {
+                (Src::Const(_), Src::Val(_), "s_mul_i32") => (b, a),
+                _ => (a, b),
+            };
             let (lo, hi) = bounds(f, a, depth + 1)?;
             let Src::Const(k) = b else { return None };
             match i.instr.name() {
@@ -93,6 +98,8 @@ pub(super) fn bounds(f: &Func, s: Src, depth: u32) -> Option<(u32, u32)> {
                 // a non-negative value shifts like an unsigned one
                 "s_ashr_i32" if hi < 1 << 31 => Some((lo >> (k & 31), hi >> (k & 31))),
                 "s_add_u32" | "s_add_i32" => Some((lo.checked_add(k)?, hi.checked_add(k)?)),
+                // the low 32 bits of a product that does not wrap are the product
+                "s_mul_i32" => Some((lo.checked_mul(k)?, hi.checked_mul(k)?)),
                 _ => None,
             }
         }
@@ -1151,6 +1158,11 @@ fn vector_bounds(f: &Func, i: &Inst, v: Val, ex: &Lineage, depth: u32) -> Option
             let (a, b) = ((a - 1e-3).max(0.0), (b + 1e-3).max(0.0));
             return (b < 4_294_967_000.0).then_some((a.floor() as u32, b.floor() as u32));
         }
+        // `x - d * (x / d)` with the quotient taken by a multiply-high: the remainder
+        "v_sub_nc_u32" if dst == 0 => {
+            let d = remainder_of(f, i, ex)?;
+            return Some((0, d - 1));
+        }
         "v_cndmask_b32" if dst == 0 => {
             let (a, b) = sub(src(0, 0)?)?;
             let (c, d) = sub(src(1, 0)?)?;
@@ -1199,6 +1211,121 @@ fn vector_bounds(f: &Func, i: &Inst, v: Val, ex: &Lineage, depth: u32) -> Option
         }
         _ => None,
     }
+}
+
+/// The divisor `d` when `i` is `v_sub_nc_u32 x, d * q` and `q = floor(x / d)` for every `x`:
+/// `q` is `v_mul_hi_u32(magic, x)` shifted right by `s`, `d * q` a sum of shifts and constant
+/// products of `q` alone, and `magic` a reciprocal that is exact over all 32-bit `x`
+/// (`d * magic >= 2^(32+s)` and `(d * magic - 2^(32+s)) * (2^32 - 1) < 2^(32+s)`).
+/// Every value is read by the lanes of `ex` as the one the instruction used.
+fn remainder_of(f: &Func, i: &Inst, ex: &Lineage) -> Option<u32> {
+    let x = *i.srcs.first()?.first()?;
+    let m = *i.srcs.get(1)?.first()?;
+    let Src::Val(_) = x else { return None };
+    // a plain vector instruction whose lanes include those of `ex`
+    let node = |s: Src| -> Option<&Inst> {
+        let (n, k) = def_of(f, s)?;
+        (k == 0 && plain(n) && n.dsts.len() == 1 && ex.within(exec_src(f, n))).then_some(n)
+    };
+    let operand = |n: &Inst, k: usize| n.srcs.get(k)?.first().copied();
+    // coefficient of `q` in `s`: how many `q` it sums
+    fn coef(
+        s: Src,
+        q: Src,
+        node: &dyn Fn(Src) -> Option<(String, Vec<Option<Src>>)>,
+        depth: u32,
+    ) -> Option<u64> {
+        if s == q {
+            return Some(1);
+        }
+        if s == Src::Const(0) {
+            return Some(0);
+        }
+        if depth > 6 {
+            return None;
+        }
+        let (name, ops) = node(s)?;
+        let c = |k: usize| coef((*ops.get(k)?)?, q, node, depth + 1);
+        let k = |k: usize| match (*ops.get(k)?)? {
+            Src::Const(v) => Some(u64::from(v)),
+            _ => None,
+        };
+        let r = match name.as_str() {
+            "v_lshlrev_b32" => c(1)? << (k(0)? & 31),
+            "v_lshl_add_u32" => (c(0)? << (k(1)? & 31)) + c(2)?,
+            "v_add_nc_u32" => c(0)? + c(1)?,
+            "v_mul_lo_u32" => match (k(0), k(1)) {
+                (Some(m), None) => c(1)? * m,
+                (None, Some(m)) => c(0)? * m,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        (r <= u64::from(u32::MAX)).then_some(r)
+    }
+    let view = |s: Src| -> Option<(String, Vec<Option<Src>>)> {
+        let n = node(s)?;
+        let ops = (0..n.srcs.len()).map(|k| operand(n, k)).collect();
+        Some((n.instr.name().to_string(), ops))
+    };
+    // the quotient is the one leaf of the product that is not a shift or an add
+    let mut q = None;
+    let mut work = vec![(m, 0u32)];
+    while let Some((s, depth)) = work.pop() {
+        if s == Src::Const(0) {
+            continue;
+        }
+        let shaped = view(s).filter(|(n, _)| {
+            matches!(
+                n.as_str(),
+                "v_lshlrev_b32" | "v_lshl_add_u32" | "v_add_nc_u32" | "v_mul_lo_u32"
+            )
+        });
+        let Some((name, ops)) = shaped.filter(|_| depth < 6) else {
+            if q.is_some_and(|q| q != s) {
+                return None;
+            }
+            q = Some(s);
+            continue;
+        };
+        let pick: &[usize] = match name.as_str() {
+            "v_lshlrev_b32" => &[1],
+            "v_lshl_add_u32" => &[0, 2],
+            "v_add_nc_u32" => &[0, 1],
+            _ => &[0, 1],
+        };
+        for &k in pick {
+            if let Some(o) = ops.get(k).copied().flatten() {
+                if !matches!(o, Src::Const(_)) || name != "v_mul_lo_u32" {
+                    work.push((o, depth + 1));
+                }
+            }
+        }
+    }
+    let q = q?;
+    let d = coef(m, q, &view, 0)?;
+    if d == 0 || d > u64::from(u32::MAX) {
+        return None;
+    }
+    // q = (mulhi >> shift)
+    let (shift, hi) = match node(q) {
+        Some(n) if n.instr.name() == "v_lshrrev_b32" => match operand(n, 0)? {
+            Src::Const(k) => (u64::from(k & 31), operand(n, 1)?),
+            _ => return None,
+        },
+        _ => (0, q),
+    };
+    let mh = node(hi)?;
+    if mh.instr.name() != "v_mul_hi_u32" {
+        return None;
+    }
+    let magic = match (operand(mh, 0)?, operand(mh, 1)?) {
+        (Src::Const(k), y) | (y, Src::Const(k)) if y == x => u128::from(k),
+        _ => return None,
+    };
+    let total = 1u128 << (32 + shift);
+    let e = (magic * u128::from(d)).checked_sub(total)?;
+    (e * u128::from(u32::MAX) < total).then_some(d as u32)
 }
 
 /// The definition of a scalar value: the instruction, and which of its results it is.
@@ -2408,7 +2535,15 @@ impl Tr<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shader::spirv::emit::translate;
     use crate::shader::spirv::tests::{pc_func, PC_LANE_CARRY};
+    use crate::shader::structure::structure;
+
+    fn translates(f: &Func) -> bool {
+        structure(f)
+            .ok()
+            .is_some_and(|st| translate(f, &st).is_ok())
+    }
 
     #[test]
     fn pc_relative_first_lane_refuses_a_reader_outside_the_source_exec() {
@@ -2565,6 +2700,73 @@ mod tests {
             pc_unorm_index(UINT, X255, true),
         ] {
             let e = CodeValues::new(&pc_func(&lines, &[load], 255))
+                .err()
+                .expect("refused");
+            assert!(e.to_string().contains("PC-relative"), "{lines:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn pc_relative_scalar_loads_bound_a_scaled_index() {
+        let load = "[w64] s_load_dword s4, s[0:1], s6";
+        for (mul, count) in [
+            ("[w64] s_mul_i32 s6, s6, 3", 10),
+            ("[w64] s_mul_i32 s6, 3, s6", 10),
+        ] {
+            let lines = [
+                "[w64] s_and_b32 s6, s8, 3",
+                mul,
+                "[w64] s_lshl_b32 s6, s6, 2",
+            ];
+            let run = |count| {
+                let f = pc_func(&lines, &[load], count);
+                translates(&f)
+            };
+            assert!(run(count));
+            assert!(!run(count - 1));
+        }
+        // an unbounded factor wraps: nothing is proved
+        let lines = ["[w64] s_mul_i32 s6, s8, 3", "[w64] s_lshl_b32 s6, s6, 2"];
+        let f = pc_func(&lines, &[load], 64);
+        assert!(!translates(&f));
+    }
+
+    /// `x - 6 * (x / 6)` with the quotient from a multiply-high: an index in 0..=5.
+    fn pc_remainder(
+        magic: &'static str,
+        shift: &'static str,
+        times: &'static str,
+    ) -> Vec<&'static str> {
+        vec![
+            "[w64] v_mov_b32 v2, s8",
+            magic,
+            shift,
+            "[w64] v_lshlrev_b32 v4, 1, v3",
+            times,
+            "[w64] v_sub_nc_u32 v2, v2, v4",
+            "[w64] v_mov_b32 v3, 0",
+            "[w64] v_lshlrev_b64 v[3:4], 2, v[2:3]",
+            "[w64] v_add_co_u32 v5, vcc, v3, s0",
+            PC_LANE_CARRY,
+        ]
+    }
+
+    #[test]
+    fn pc_relative_global_loads_bound_a_remainder_by_a_constant() {
+        const MAGIC: &str = "[w64] v_mul_hi_u32 v3, 0xaaaaaaab, v2";
+        const SHIFT: &str = "[w64] v_lshrrev_b32 v3, 2, v3";
+        const TIMES: &str = "[w64] v_lshl_add_u32 v4, v3, 2, v4";
+        let load = "[w64] global_load_dword v7, v[5:6], off";
+        let lines = pc_remainder(MAGIC, SHIFT, TIMES);
+        CodeValues::new(&pc_func(&lines, &[load], 6)).unwrap();
+        assert!(CodeValues::new(&pc_func(&lines, &[load], 5)).is_err());
+        // a reciprocal that is off by one, a wrong shift or a wrong multiple is no remainder
+        for lines in [
+            pc_remainder("[w64] v_mul_hi_u32 v3, 0xaaaaaaac, v2", SHIFT, TIMES),
+            pc_remainder(MAGIC, "[w64] v_lshrrev_b32 v3, 1, v3", TIMES),
+            pc_remainder(MAGIC, SHIFT, "[w64] v_lshl_add_u32 v4, v3, 1, v4"),
+        ] {
+            let e = CodeValues::new(&pc_func(&lines, &[load], 64))
                 .err()
                 .expect("refused");
             assert!(e.to_string().contains("PC-relative"), "{lines:?}: {e}");

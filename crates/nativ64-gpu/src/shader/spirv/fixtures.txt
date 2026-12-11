@@ -2726,3 +2726,15 @@ bf000a36	v_and_b32 v5, 63, v0
 0a828a8f	[w64] s_lshl_b64 s[10:11], s[10:11], 2
 0b010382	[w64] s_addc_u32 s3, s11, s1
 0105147e	[w64] v_readfirstlane_b32 s10, v1
+83060693	[w64] s_mul_i32 s6, 3, s6
+03006ad5ff040202abaaaaaa	[w64] v_mul_hi_u32 v3, 0xaaaaaaab, v2
+03006ad5ff040202acaaaaaa	[w64] v_mul_hi_u32 v3, 0xaaaaaaac, v2
+8206062c	[w64] v_lshrrev_b32 v3, 2, v3
+8106062c	[w64] v_lshrrev_b32 v3, 1, v3
+81060834	[w64] v_lshlrev_b32 v4, 1, v3
+040046d703051104	[w64] v_lshl_add_u32 v4, v3, 2, v4
+040046d703031104	[w64] v_lshl_add_u32 v4, v3, 1, v4
+0209044c	[w64] v_sub_nc_u32 v2, v2, v4
+8002067e	[w64] v_mov_b32 v3, 0
+0802047e	[w64] v_mov_b32 v2, s8
+08830693	[w64] s_mul_i32 s6, s8, 3
