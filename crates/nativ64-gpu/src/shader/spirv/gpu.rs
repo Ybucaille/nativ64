@@ -23,6 +23,8 @@ pub struct Gpu {
     /// 64-bit image atomics are enabled (`R64_UINT` views of `R32G32_UINT` images).
     pub image_int64: bool,
     pub shared_int64: bool,
+    /// The driver is Mesa's RADV (`VkDriverId::MESA_RADV`).
+    pub radv: bool,
 }
 
 /// A module's pipeline with its two buffers.
@@ -89,8 +91,12 @@ impl Gpu {
         unsafe { instance.get_physical_device_features2(pd, &mut f2) };
         let sg = Subgroups::query(&instance, pd);
         let mut p13 = vk::PhysicalDeviceVulkan13Properties::default();
-        let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p13);
+        let mut p12 = vk::PhysicalDeviceVulkan12Properties::default();
+        let mut p2 = vk::PhysicalDeviceProperties2::default()
+            .push_next(&mut p13)
+            .push_next(&mut p12);
         unsafe { instance.get_physical_device_properties2(pd, &mut p2) };
+        let radv = p12.driver_id == vk::DriverId::MESA_RADV;
         let subgroup_sizes = (p13.min_subgroup_size, p13.max_subgroup_size);
         let mut mr = vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR::default()
             .shader_maximal_reconvergence(true);
@@ -154,6 +160,7 @@ impl Gpu {
             subgroups: sg,
             image_int64,
             shared_int64: f12.shader_shared_int64_atomics != 0,
+            radv,
         })
     }
 

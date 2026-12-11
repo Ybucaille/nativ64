@@ -11278,7 +11278,7 @@ pub(crate) mod stage {
 
     #[test]
     fn dispatch_buffer_atomic_cmpswap_out_of_range() {
-        let Some(g) = device() else { return };
+        let Some(g) = device_unless_radv() else { return };
         let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for compare in [0xffff_ffff, 7] {
             for ret in [false, true] {
@@ -12213,7 +12213,7 @@ pub(crate) mod stage {
 
     #[test]
     fn d16_format_stores_widen_packed_float_and_integer_components() {
-        let gpu = device();
+        let gpu = device_unless_radv();
         let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let access = [
             "buffer_store_format_d16_xyzw v[4:5], off, s[12:15], 0 offset:256",
@@ -12395,7 +12395,7 @@ pub(crate) mod stage {
 
     #[test]
     fn format_accesses_keep_bounds_and_exec_guards() {
-        let gpu = device();
+        let gpu = device_unless_radv();
         let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let cases: &[(&[&str], u32)] = &[
             (
@@ -12501,7 +12501,7 @@ pub(crate) mod stage {
             1 << 24 | 5 << 12 | 0xfac,
         );
         let t = translate_full(&cs_program(&code, &CsSpec::new(4 << 1, [64, 1, 1])), None);
-        let Some(g) = device() else { return };
+        let Some(g) = device_unless_radv() else { return };
         let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (out, _) = g.run_stage(&t.words, [1, 1, 1], &[], &[], &[], 80).unwrap();
         for j in 0..16u32 {
@@ -12876,6 +12876,20 @@ pub(crate) mod stage {
                 Some(Gpu::new().unwrap_or_else(|e| panic!("NATIV64_SPIRV_RUN is set: {e}")))
             })
             .as_ref()
+    }
+
+    /// [`device`], except on Mesa RADV (25.0.7 on an RX 6950 XT): its compiler runs a
+    /// bounds-guarded or formatted buffer access of the stage tests wrongly (an out-of-range
+    /// lane's atomic or store still lands; a CAS-loop sub-dword store hangs the queue, after which
+    /// every later test gets ERROR_DEVICE_LOST). The SPIR-V validates and llvmpipe and NVIDIA
+    /// run it right.
+    fn device_unless_radv() -> Option<&'static Gpu> {
+        let g = device()?;
+        if g.radv {
+            eprintln!("skipped: Mesa RADV miscompiles this module (see device_unless_radv)");
+            return None;
+        }
+        Some(g)
     }
 
     /// Times the driver's compile of a module on the device, with no pipeline cache:
