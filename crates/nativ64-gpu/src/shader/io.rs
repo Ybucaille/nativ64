@@ -495,6 +495,7 @@ pub fn link(vs: &ParsedShader, ps: &ParsedShader) -> Link {
     let outs = vs_params(outputs, vs.output_signature.as_ref());
     let uppers = packed_uppers(outputs, vs.output_signature.as_ref());
     let mut packed: Option<BTreeSet<u8>> = None;
+    let is_mesh = matches!(vs.record().map(|r| &r.data), Some(StageData::Mesh(_)));
     let mut l = Link::default();
     for (attr, sem) in ps_semantics(&p.inputs, ps.input_signature.as_ref()) {
         let hit = sem.as_ref().and_then(|s| {
@@ -545,6 +546,10 @@ pub fn link(vs: &ParsedShader, ps: &ParsedShader) -> Link {
         // 32-bit floats as halves.
         let corroborated = match (lower_in, lower_out) {
             (Some(a), Some(b)) => semantic(a) == semantic(b) && b.mask & a.mask == a.mask,
+            // A mesh program writes its outputs through the mesh interface, not `exp`
+            // instructions, so no `compr` export can prove them packed: the unique record-level
+            // match above, whose output record itself says packed (flag 2), is all it has.
+            _ if is_mesh && o.usage == 6 && o.flags & 2 != 0 => true,
             _ => packed
                 .get_or_insert_with(|| {
                     vs.record()
@@ -597,7 +602,7 @@ pub fn link(vs: &ParsedShader, ps: &ParsedShader) -> Link {
         };
         l.halves.insert(loc, half);
     }
-    if matches!(vs.record().map(|r| &r.data), Some(StageData::Mesh(_))) {
+    if is_mesh {
         l.packs = pack_channels(&l, &p.inputs);
     }
     if let Err(e) = l.check_locations(32) {

@@ -12890,6 +12890,27 @@ pub(crate) mod stage {
     }
 
     #[test]
+    fn mesh_half_output_links_through_a_shared_signature_row_when_its_record_says_packed() {
+        // Two semantics share the pixel input's signature register, so no strict half row names it,
+        // and a mesh program has no `exp compr` to prove the export: the output record's packed
+        // flag decides.
+        for (flags, linked) in [(3u8, true), (1, false)] {
+            let ps = shared_row_ps();
+            let mesh = mesh_blob(&mesh_lines(&[]), false, |p, e| {
+                p[e + 0xcd] = flags;
+                p[e + 0xcf] = flags;
+            });
+            let link = io::link(&mesh, &ps);
+            assert_eq!(
+                link.refusal.is_none(),
+                linked,
+                "flags {flags}: {:?}",
+                link.refusal
+            );
+        }
+    }
+
+    #[test]
     fn mesh_barriers_stay_only_where_memory_is_shared() {
         let mut lines = mesh_lines(&[]);
         let at = lines.iter().position(|l| *l == "s_barrier").unwrap();
