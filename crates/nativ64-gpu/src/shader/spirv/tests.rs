@@ -9102,9 +9102,12 @@ pub(crate) mod stage {
     }
 
     /// The buffer descriptor a program writes through: s[12:15] built from the root descriptor.
-    const CS_BUFFER: [&str; 4] = [
+    const CS_BUFFER: [&str; 5] = [
         "s_mov_b32 s12, s0",
-        "s_or_b32 s13, s1, 0x10000",
+        // The V# base is 48 bits and the stride sits above it: drop the high bits of the address
+        // (canonical on RADV, where the VAs have bits 48 and up set) before setting the stride 1.
+        "s_and_b32 s13, s1, 0xffff",
+        "s_or_b32 s13, s13, 0x10000",
         "s_mov_b32 s14, -1",
         "s_mov_b32 s15, 0x11014fac",
     ];
@@ -10940,7 +10943,7 @@ pub(crate) mod stage {
             "buffer_store_dword v8, v1, s[12:15], 0 offen offset:256".into(),
         ]);
         // Initialize the actual target separately, before the atomic.
-        lines.insert(6, "ds_write_b32 v1, v2 offset:260".into());
+        lines.insert(CS_BUFFER.len() + 2, "ds_write_b32 v1, v2 offset:260".into());
         let mut c = CsSpec::new(4 << 1, [64, 1, 1]);
         c.lds = 516;
         cs_blob(&lines.iter().map(String::as_str).collect::<Vec<_>>(), &c)
@@ -11278,7 +11281,7 @@ pub(crate) mod stage {
 
     #[test]
     fn dispatch_buffer_atomic_cmpswap_out_of_range() {
-        let Some(g) = device_unless_radv() else {
+        let Some(g) = device() else {
             return;
         };
         let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -12215,7 +12218,7 @@ pub(crate) mod stage {
 
     #[test]
     fn d16_format_stores_widen_packed_float_and_integer_components() {
-        let gpu = device_unless_radv();
+        let gpu = device();
         let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let access = [
             "buffer_store_format_d16_xyzw v[4:5], off, s[12:15], 0 offset:256",
@@ -12397,7 +12400,7 @@ pub(crate) mod stage {
 
     #[test]
     fn format_accesses_keep_bounds_and_exec_guards() {
-        let gpu = device_unless_radv();
+        let gpu = device();
         let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let cases: &[(&[&str], u32)] = &[
             (
@@ -12503,7 +12506,7 @@ pub(crate) mod stage {
             1 << 24 | 5 << 12 | 0xfac,
         );
         let t = translate_full(&cs_program(&code, &CsSpec::new(4 << 1, [64, 1, 1])), None);
-        let Some(g) = device_unless_radv() else {
+        let Some(g) = device() else {
             return;
         };
         let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -12880,20 +12883,6 @@ pub(crate) mod stage {
                 Some(Gpu::new().unwrap_or_else(|e| panic!("NATIV64_SPIRV_RUN is set: {e}")))
             })
             .as_ref()
-    }
-
-    /// [`device`], except on Mesa RADV (25.0.7 on an RX 6950 XT): its compiler runs a
-    /// bounds-guarded or formatted buffer access of the stage tests wrongly (an out-of-range
-    /// lane's atomic or store still lands; a CAS-loop sub-dword store hangs the queue, after which
-    /// every later test gets ERROR_DEVICE_LOST). The SPIR-V validates and llvmpipe and NVIDIA
-    /// run it right.
-    fn device_unless_radv() -> Option<&'static Gpu> {
-        let g = device()?;
-        if g.radv {
-            eprintln!("skipped: Mesa RADV miscompiles this module (see device_unless_radv)");
-            return None;
-        }
-        Some(g)
     }
 
     /// Times the driver's compile of a module on the device, with no pipeline cache:

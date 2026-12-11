@@ -2684,3 +2684,5 @@ fa0e0e36074105ff	v_and_b32_dpp v7, v7, v7 row_half_mirror row_mask:0xf bank_mask
 fa0e0e36074005ff	v_and_b32_dpp v7, v7, v7 row_mirror row_mask:0xf bank_mask:0xf fi:1
 080f0e36	v_and_b32_e32 v7, v8, v7
 1502047e	v_mov_b32_e32 v2, s21
+01ff0d87ffff0000	s_and_b32 s13, s1, 0xffff
+0dff0d8800000100	s_or_b32 s13, s13, 0x10000
