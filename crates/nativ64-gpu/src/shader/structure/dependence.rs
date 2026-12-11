@@ -573,6 +573,45 @@ pub fn promote_uniform_first_lanes(f: &Func, s: &mut Structured) {
     }
 }
 
+/// Whether the two 32-lane halves of a wave64 can exchange `inst` (meaning `u`) through
+/// workgroup memory, provided every invocation of the workgroup reaches it.
+fn exchangeable(f: &Func, s: &Structured, inst: &Inst, u: LaneUse) -> bool {
+    let m = &s.masks;
+    matches!(
+        u,
+        LaneUse::FirstLane
+            | LaneUse::FirstActive
+            | LaneUse::MaskFirst
+            | LaneUse::ExecFirst
+            | LaneUse::MaskWord { .. }
+    ) || (u == LaneUse::BallotCount
+        && ((inst.srcs[0].len() == 2 && super::uniform::canonical_mask_at(f, m, inst, 0))
+            || super::uniform::mask_count_half(f, m, inst, false).is_some()))
+        || matches!(u, LaneUse::WaveOut { op, .. }
+            if !matches!(op, WaveOp::FAdd | WaveOp::FMin | WaveOp::FMax)
+                || s.ordered_reductions.contains_key(&inst.instr.at))
+}
+
+/// The blocks that hold an exchangeable wave dependence outside workgroup-uniform flow: a
+/// region the exchange cannot meet every invocation of, as a barrier it holds could not.
+pub fn unconverged_exchange_blocks(f: &Func, s: &Structured, flow: &[bool]) -> Vec<usize> {
+    let mut out = Vec::new();
+    for (b, blk) in f.blocks.iter().enumerate() {
+        if flow[b] {
+            continue;
+        }
+        let waits = blk.insts.iter().any(|inst| {
+            s.masks.lanes.get(&inst.instr.at).is_some_and(|&u| {
+                needs_the_wave(f, &s.masks, inst, u).is_some() && exchangeable(f, s, inst, u)
+            })
+        });
+        if waits {
+            out.push(b);
+        }
+    }
+    out
+}
+
 /// The operations of `f` that need the whole wave in one subgroup, in block order, each with
 /// whether the two 32-lane halves of a wave64 can exchange it through workgroup memory: a
 /// first active lane, mask word/count/index, integer reduction/scan or branch vote in
@@ -591,21 +630,9 @@ fn dependences<'a>(
                 continue;
             };
             if let Some(what) = needs_the_wave(f, m, inst, u) {
-                let exchangeable = matches!(
-                    u,
-                    LaneUse::FirstLane
-                        | LaneUse::FirstActive
-                        | LaneUse::MaskFirst
-                        | LaneUse::MaskWord { .. }
-                ) || (u == LaneUse::BallotCount
-                    && ((inst.srcs[0].len() == 2
-                        && super::uniform::canonical_mask_at(f, m, inst, 0))
-                        || super::uniform::mask_count_half(f, m, inst, false).is_some()))
-                    || matches!(u, LaneUse::WaveOut { op, .. }
-                        if !matches!(op, WaveOp::FAdd | WaveOp::FMin | WaveOp::FMax)
-                            || s.ordered_reductions.contains_key(&at));
+                let exchangeable = exchangeable(f, s, inst, u);
                 let exchange = exchangeable && flow.is_some_and(|flow| flow[b]);
-                let what = if u == LaneUse::MaskFirst && !exchange {
+                let what = if matches!(u, LaneUse::MaskFirst | LaneUse::ExecFirst) && !exchange {
                     "the first lane of a mask without proved workgroup convergence"
                 } else {
                     what
@@ -654,6 +681,7 @@ pub fn wave_by_halves(f: &Func, s: &Structured) -> bool {
                 Some(
                     LaneUse::FirstLane
                         | LaneUse::MaskFirst
+                        | LaneUse::ExecFirst
                         | LaneUse::MaskWord { .. }
                         | LaneUse::BallotCount
                         | LaneUse::EarlyCount

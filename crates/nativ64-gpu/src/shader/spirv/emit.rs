@@ -1761,9 +1761,15 @@ impl Tr<'_> {
                         return bad("a first lane of a mask in a vertex or pixel program");
                     };
                     let bit = self.mask_bit(&srcs[0]);
-                    let none = self.g.k(u32::MAX);
-                    let mine = self.g.select(bit, me, none);
-                    let first = self.g.group_op(WaveOp::UMin, Scan::Reduce, mine);
+                    let first = if self.s.exchange.contains(&i.instr.at) {
+                        // the console wave's EXEC through workgroup memory, in console order
+                        let words = self.exchange_mask([bit; 2])?;
+                        self.first_mask_bit(words)
+                    } else {
+                        let none = self.g.k(u32::MAX);
+                        let mine = self.g.select(bit, me, none);
+                        self.g.group_op(WaveOp::UMin, Scan::Reduce, mine)
+                    };
                     wave = Wave::Result(Opd::V(first));
                 }
                 Some(LaneUse::EarlyCount) => {

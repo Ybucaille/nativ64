@@ -28,8 +28,8 @@ mod quad_lane;
 mod uniform;
 mod wave;
 pub use dependence::{
-    console_exchanges, promote_uniform_first_lanes, wave_by_halves, wave_dependence,
-    wave_exchanges, workgroup_flow, WaveDependence,
+    console_exchanges, promote_uniform_first_lanes, unconverged_exchange_blocks, wave_by_halves,
+    wave_dependence, wave_exchanges, workgroup_flow, WaveDependence,
 };
 pub(crate) use quad_lane::quad_lane_suffices;
 use uniform::narrows;
@@ -995,6 +995,14 @@ fn wide_blocker(
                                     }
                                     _ => true,
                                 }))
+                            // the first lane of a mask made of the lanes' own bits: the console
+                            // wave's mask is exchanged by every invocation of the workgroup
+                            || (elect_ok
+                                && *u == LaneUse::ExecFirst
+                                && i.srcs[0].iter().all(|w| match w {
+                                    Src::Val(v) => own_bit(f, s, region, *v, &mut Vec::new()),
+                                    _ => true,
+                                }))
                             // the `s_ff1` of an election has no value of its own
                             || (elect_ok
                                 && matches!(u, LaneUse::FirstActive | LaneUse::Unused))
@@ -1737,12 +1745,19 @@ pub fn subgroup_branches(f: &Func, s: &mut Structured, l: &WideLaunch) {
                 .any(|i| i.instr.name() == "s_barrier")
         })
         .collect();
-    let flow = if barriers.is_empty() {
+    // The halves of a wave64 on a narrower host subgroup exchange a first lane, a mask word or
+    // a reduction through workgroup memory, which needs every invocation too: such a region
+    // is entered everywhere like one with a barrier.
+    let halves = l.compute && l.wave == 64 && l.subgroup < l.wave;
+    let flow = if barriers.is_empty() && !halves {
         vec![]
     } else {
         workgroup_flow(f, s)
     };
-    let unproved: HashSet<BlockId> = barriers.into_iter().filter(|&b| !flow[b]).collect();
+    let mut unproved: HashSet<BlockId> = barriers.into_iter().filter(|&b| !flow[b]).collect();
+    if halves {
+        unproved.extend(unconverged_exchange_blocks(f, s, &flow));
+    }
     if !l.derivatives && unproved.is_empty() {
         return;
     }

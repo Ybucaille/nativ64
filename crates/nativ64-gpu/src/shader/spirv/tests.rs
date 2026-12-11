@@ -5636,6 +5636,7 @@ pub(crate) mod stage {
     pub(crate) mod bary;
     mod cooperative;
     mod entered_barrier;
+    mod exec_first;
     mod grad_samples;
     mod lds_subword;
     mod loop_exit;

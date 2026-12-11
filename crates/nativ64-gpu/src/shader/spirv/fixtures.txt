@@ -2695,3 +2695,16 @@ fa0e0e36074005ff	v_and_b32_dpp v7, v7, v7 row_mirror row_mask:0xf bank_mask:0xf 
 ff04aa7dff000000	[w64] v_cmpx_ne_u32 0xff, v2
 8804aa7d	[w64] v_cmpx_ne_u32 8, v2
 8404aa7d	[w64] v_cmpx_ne_u32 4, v2
+
+# Wave64 election of the first lane of a mask built from a per-lane skip (LLVM gfx1013).
+bf000a36	v_and_b32 v5, 63, v0
+850a847d	[w64] v_cmp_eq_u32 vcc, 5, v5
+0600c2d4a80a0202	[w64] v_cmp_eq_u32 s[6:7], 40, v5
+6a06ea88	[w64] s_or_b64 vcc, vcc, s[6:7]
+7e6afe87	[w64] s_and_b64 exec, exec, vcc
+027e8087	[w64] s_and_b64 s[0:1], s[2:3], exec
+001488be	[w64] s_ff1_i32_b64 s8, s[0:1]
+060065d7c1000102	[w64] v_mbcnt_lo_u32_b32 v6, -1, 0
+060066d7c10c0202	[w64] v_mbcnt_hi_u32_b32 v6, -1, v6
+080c247d	[w64] v_cmpx_eq_i32 s8, v6
+001070e001070380	buffer_store_dword v7, v1, s[12:15], 0 offen
