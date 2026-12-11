@@ -2361,14 +2361,27 @@ impl Tr<'_> {
 
     /// The reduction of `x` over this invocation's own 32-lane console wave, for an
     /// idempotent `op` (`scan` Reduce): five shuffle steps whose xor offset stays inside
-    /// the half, so the other half of the host subgroup never contributes.
+    /// the half, so the other half of the host subgroup never contributes. A shuffle
+    /// from an inactive lane (a partly filled subgroup, helper lanes) is undefined, so
+    /// the partner counts only when its bit is set in the ballot of the active lanes;
+    /// otherwise `x` stays, which an idempotent `op` does not mind.
     fn half_reduce(&mut self, op: WaveOp, x: u32) -> u32 {
         let id = self.subgroup_id();
+        let t = self.g.kb(true);
+        let active = self.wave_ballot(t);
+        let one = self.g.k(1);
         let mut x = x;
         for k in [1u32, 2, 4, 8, 16] {
             let kk = self.g.k(k);
             let lane = self.g.ibin(IBin::Xor, id, kk);
-            let other = self.g.shuffle(x, lane);
+            let shuffled = self.g.shuffle(x, lane);
+            let low = self.g.k(31);
+            let bit = self.g.ibin(IBin::And, lane, low);
+            let word = self.g.ibin(IBin::Shr, active, bit);
+            let word = self.g.ibin(IBin::And, word, one);
+            let zero = self.g.k(0);
+            let live = self.g.icmp(ICmp::Ne, word, zero);
+            let other = self.g.select(live, shuffled, x);
             let g = &mut self.g;
             x = match op {
                 WaveOp::UMin => g.ibin(IBin::UMin, x, other),

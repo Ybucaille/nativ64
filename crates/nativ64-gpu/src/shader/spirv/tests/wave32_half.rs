@@ -259,3 +259,60 @@ fn wave32_readlane_index_ge_32_reads_lane_40_mod_32() {
         assert_eq!(got[lane * p.outputs.len() + k], want, "lane {lane}");
     }
 }
+
+/// A whole-wave And reduction of a per-lane nonzero value (v0), same section shape as the
+/// pixel one in `stage::pixel_wave32`.
+const HALF_AND: &[&str] = &[
+    "s_or_saveexec_b32 s20, -1",
+    "v_mov_b32_e32 v7, v0",
+    "v_and_b32_dpp v7, v7, v7 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf fi:1",
+    "v_and_b32_dpp v7, v7, v7 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf fi:1",
+    "v_and_b32_dpp v7, v7, v7 row_half_mirror row_mask:0xf bank_mask:0xf fi:1",
+    "v_and_b32_dpp v7, v7, v7 row_mirror row_mask:0xf bank_mask:0xf fi:1",
+    "v_permlanex16_b32 v8, v7, 0, 0",
+    "v_and_b32_e32 v7, v8, v7",
+    "v_readlane_b32 s21, v7, 0",
+    "s_mov_b32 exec_lo, s20",
+    "v_mov_b32_e32 v2, s21",
+];
+
+/// A subgroup of 64 whose workgroup ends at lane 48: the half-reduction of the last half
+/// must ignore the absent lanes 48..63, whose shuffled value is undefined.
+#[test]
+fn wave32_half_reduction_ignores_the_absent_lanes_of_a_partial_subgroup() {
+    let (f, s) = half_program(HALF_AND, 64);
+    assert!(s.vote_width == 32, "the half reduction is not selected");
+    let p = translate_wave(&f, &s, 48).unwrap();
+    validate(&p.words);
+    assert!(stage::count_op(&p.words, spirv::Op::GroupNonUniformShuffle as u32) >= 5);
+    if !gpu::enabled() {
+        return;
+    }
+    let _lock = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let g = Gpu::new().unwrap();
+    if 64 < g.subgroup_sizes.0 || 64 > g.subgroup_sizes.1 {
+        eprintln!("wave32_half: subgroup64 unavailable on this device");
+        return;
+    }
+    let run = g
+        .load_wave64_partial(&p.words, p.inputs.len() * 48, p.outputs.len() * 48)
+        .unwrap();
+    // every lane holds the same bits plus a lane bit of its own: the And is 0xff00
+    let input: Vec<_> = (0..48u32)
+        .flat_map(|lane| {
+            p.inputs.iter().map(move |reg| match reg {
+                Reg::V(0) => 0xff00 | 1 << (lane % 32),
+                _ => 0,
+            })
+        })
+        .collect();
+    let got = run.go(&input).unwrap();
+    let k = p
+        .outputs
+        .iter()
+        .position(|&(r, m)| r == Reg::V(2) && !m)
+        .unwrap();
+    for lane in 0..48usize {
+        assert_eq!(got[lane * p.outputs.len() + k], 0xff00, "lane {lane}");
+    }
+}

@@ -2677,3 +2677,10 @@ c00100f4040000fa	s_load_dword s7, s[0:1], 0x4
 0b810b81	[w64] s_add_i32 s11, s11, 1
 0b810a81	[w64] s_add_i32 s10, s11, 1
 0b8b06bf	[w64] s_cmp_eq_u32 s11, 11
+00030e7e	v_mov_b32_e32 v7, v0
+fa0e0e3607b104ff	v_and_b32_dpp v7, v7, v7 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf fi:1
+fa0e0e36074e04ff	v_and_b32_dpp v7, v7, v7 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf fi:1
+fa0e0e36074105ff	v_and_b32_dpp v7, v7, v7 row_half_mirror row_mask:0xf bank_mask:0xf fi:1
+fa0e0e36074005ff	v_and_b32_dpp v7, v7, v7 row_mirror row_mask:0xf bank_mask:0xf fi:1
+080f0e36	v_and_b32_e32 v7, v8, v7
+1502047e	v_mov_b32_e32 v2, s21
