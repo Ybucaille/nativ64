@@ -11278,7 +11278,9 @@ pub(crate) mod stage {
 
     #[test]
     fn dispatch_buffer_atomic_cmpswap_out_of_range() {
-        let Some(g) = device_unless_radv() else { return };
+        let Some(g) = device_unless_radv() else {
+            return;
+        };
         let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for compare in [0xffff_ffff, 7] {
             for ret in [false, true] {
@@ -12501,7 +12503,9 @@ pub(crate) mod stage {
             1 << 24 | 5 << 12 | 0xfac,
         );
         let t = translate_full(&cs_program(&code, &CsSpec::new(4 << 1, [64, 1, 1])), None);
-        let Some(g) = device_unless_radv() else { return };
+        let Some(g) = device_unless_radv() else {
+            return;
+        };
         let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (out, _) = g.run_stage(&t.words, [1, 1, 1], &[], &[], &[], 80).unwrap();
         for j in 0..16u32 {
