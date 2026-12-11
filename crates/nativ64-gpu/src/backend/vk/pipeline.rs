@@ -1025,6 +1025,16 @@ fn max_async_words() -> usize {
     })
 }
 
+/// The cap of a deferred module under a driver cap of `driver`: the opt-in allowance as is,
+/// except on a driver capped below `MAX_MODULE_WORDS` (AMD), where it never exceeds that cap.
+fn async_cap(driver: usize, allowance: usize) -> usize {
+    if driver < MAX_MODULE_WORDS {
+        allowance.min(driver)
+    } else {
+        allowance
+    }
+}
+
 /// Bound translation too, before a refused module can reach driver compilation.
 /// Graphics keep their final combined cap; an opted-in asynchronous compute module
 /// may use the larger allowance, so do not abort it at the synchronous threshold.
@@ -1032,7 +1042,7 @@ pub(super) fn max_translation_words() -> usize {
     if async_words() == usize::MAX {
         module_cap()
     } else {
-        module_cap().max(max_async_words().min(module_cap()))
+        module_cap().max(async_cap(module_cap(), max_async_words()))
     }
 }
 
@@ -2254,7 +2264,7 @@ fn build_compute(
     fits(
         &[("compute", &words)],
         if deferred {
-            max_async_words().min(module_cap())
+            async_cap(module_cap(), max_async_words())
         } else {
             module_cap()
         },
@@ -2823,5 +2833,18 @@ mod driver_cap_tests {
         assert_eq!(cap_of_vendor(0x1002), AMD_MODULE_WORDS);
         assert!(AMD_MODULE_WORDS < MAX_MODULE_WORDS);
         assert_eq!(cap_of_vendor(0x10de), MAX_MODULE_WORDS);
+    }
+
+    #[test]
+    fn the_async_allowance_is_clamped_only_under_a_lowered_driver_cap() {
+        let nv = cap_of_vendor(0x10de);
+        assert_eq!(
+            async_cap(nv, MAX_ASYNC_MODULE_WORDS),
+            MAX_ASYNC_MODULE_WORDS
+        );
+        assert_eq!(async_cap(nv, MAX_MODULE_WORDS), MAX_MODULE_WORDS);
+        let amd = cap_of_vendor(0x1002);
+        assert_eq!(async_cap(amd, MAX_ASYNC_MODULE_WORDS), AMD_MODULE_WORDS);
+        assert_eq!(async_cap(amd, 1000), 1000);
     }
 }
