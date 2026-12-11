@@ -963,6 +963,36 @@ mod trace {
 /// modules (up to `MAX_ASYNC_MODULE_WORDS`) are compiled off the replay thread.
 const MAX_MODULE_WORDS: usize = 2 << 20;
 
+/// The most words RADV is given (AMD vendor id), below `MAX_MODULE_WORDS`: its compiler spent
+/// 348 s on a 1.74M-word compute module and then segfaulted compiling the next one (a
+/// 1.74M-word module of the capture replay, RX 6950 XT). Every other module of the capture
+/// is under 190k words, so the cap only turns away the giants.
+const AMD_MODULE_WORDS: usize = GIANT_WORDS;
+
+static DRIVER_MODULE_WORDS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(MAX_MODULE_WORDS);
+
+/// Records the module cap of the device in use (`vendor_id` from its properties).
+pub(super) fn set_driver_vendor(vendor_id: u32) {
+    DRIVER_MODULE_WORDS.store(
+        cap_of_vendor(vendor_id),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+fn cap_of_vendor(vendor_id: u32) -> usize {
+    if vendor_id == 0x1002 {
+        AMD_MODULE_WORDS
+    } else {
+        MAX_MODULE_WORDS
+    }
+}
+
+/// `MAX_MODULE_WORDS`, or the lower cap of the driver in use.
+fn module_cap() -> usize {
+    DRIVER_MODULE_WORDS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A compute module above this many words (1 MiB) is compiled by the slow compiler thread
 /// (`Worker`), its dispatches skipped until it is done.
 const ASYNC_WORDS: usize = 256 * 1024;
@@ -995,9 +1025,9 @@ fn max_async_words() -> usize {
 /// may use the larger allowance, so do not abort it at the synchronous threshold.
 pub(super) fn max_translation_words() -> usize {
     if async_words() == usize::MAX {
-        MAX_MODULE_WORDS
+        module_cap()
     } else {
-        MAX_MODULE_WORDS.max(max_async_words())
+        module_cap().max(max_async_words().min(module_cap()))
     }
 }
 
@@ -1041,7 +1071,7 @@ const TOTAL_WAIT_MS: u128 = 10_000;
 
 /// Refuses a pipeline whose modules the driver would take too long to compile.
 fn fits_the_driver(modules: &[(&str, &[u32])]) -> Result<(), String> {
-    fits(modules, MAX_MODULE_WORDS)
+    fits(modules, module_cap())
 }
 
 /// Refuses a module (or modules in all) above `cap` words.
@@ -2219,9 +2249,9 @@ fn build_compute(
     fits(
         &[("compute", &words)],
         if deferred {
-            max_async_words()
+            max_async_words().min(module_cap())
         } else {
-            MAX_MODULE_WORDS
+            module_cap()
         },
     )?;
     trace::driver(pd, &[("compute", &words)]);
@@ -2776,5 +2806,17 @@ mod tests {
             w.done.try_recv().is_err(),
             "nothing is handed out after the halt"
         );
+    }
+}
+
+#[cfg(test)]
+mod driver_cap_tests {
+    use super::*;
+
+    #[test]
+    fn amd_caps_the_module_words_below_the_default() {
+        assert_eq!(cap_of_vendor(0x1002), AMD_MODULE_WORDS);
+        assert!(AMD_MODULE_WORDS < MAX_MODULE_WORDS);
+        assert_eq!(cap_of_vendor(0x10de), MAX_MODULE_WORDS);
     }
 }

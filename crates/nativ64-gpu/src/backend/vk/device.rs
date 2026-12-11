@@ -347,6 +347,9 @@ fn type_rank(t: vk::PhysicalDeviceType) -> u32 {
 impl Gpu {
     /// What this device offers the shader translator.
     pub fn host(&self) -> crate::shader::spirv::Host {
+        // The module cap depends on the driver: record it before anything is translated.
+        let vendor = unsafe { self.instance.get_physical_device_properties(self.phys) }.vendor_id;
+        super::pipeline::set_driver_vendor(vendor);
         crate::shader::spirv::Host {
             max_module_words: super::pipeline::max_translation_words(),
             fragment_barycentric: self.caps.fragment_barycentric,
