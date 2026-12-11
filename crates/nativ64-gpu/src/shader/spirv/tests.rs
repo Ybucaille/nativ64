@@ -2538,6 +2538,73 @@ fn pc_relative_loads_clamp_a_cbuffer_index_to_the_image() {
     .is_err());
 }
 
+/// The assumed address adds the register offset once and the immediate as a signed count.
+#[test]
+fn pc_relative_cbuffer_index_keeps_register_and_signed_immediate_offsets() {
+    let head = [
+        "[w64] v_mov_b32 v1, s8",
+        "[w64] v_readfirstlane_b32 s6, v1",
+        "[w64] s_ashr_i32 s7, s6, 31",
+        "[w64] s_lshl_b64 s[6:7], s[6:7], 2",
+        "[w64] s_add_u32 s2, s6, s0",
+        "[w64] s_addc_u32 s3, s7, s1",
+        "[w64] s_mov_b32 s5, 8",
+    ];
+    for (load, v1, want) in [
+        ("[w64] s_load_dword s4, s[2:3], s5", 0, 0x80000002),
+        ("[w64] s_load_dword s4, s[2:3], s5", 1, 0x80000003),
+        ("[w64] s_load_dword s4, s[2:3], 0x8", 1, 0x80000003),
+        (
+            "[w64] s_load_dword s4, s[2:3], s5 offset:-0x8",
+            1,
+            0x80000001,
+        ),
+    ] {
+        let f = pc_func(&head, &[load], 8);
+        let p = translate(&f, &structure(&f).unwrap()).unwrap();
+        on_gpu(
+            &runner(&p),
+            &p,
+            &[],
+            &[(Reg::S(8), v1)],
+            &[((Reg::S(4), false), want)].into(),
+        );
+    }
+}
+
+/// The zero high half the assumption admits is the sign half of the low add's own offset.
+#[test]
+fn pc_relative_cbuffer_index_refuses_an_unrelated_high_half() {
+    let load = ["[w64] s_load_dword s4, s[2:3], 0"];
+    let shifted = [
+        "[w64] v_mov_b32 v1, s8",
+        "[w64] v_readfirstlane_b32 s6, v1",
+        "[w64] s_ashr_i32 s7, s6, 31",
+        "[w64] s_lshl_b64 s[6:7], s[6:7], 2",
+    ];
+    // a. the low add is bounded; the high half comes from a cbuffer shift
+    let mut a = vec![
+        "[w64] s_and_b32 s6, s8, 31",
+        "[w64] s_lshl_b32 s6, s6, 2",
+        "[w64] v_mov_b32 v1, s8",
+        "[w64] v_readfirstlane_b32 s10, v1",
+        "[w64] s_ashr_i32 s11, s10, 31",
+        "[w64] s_lshl_b64 s[10:11], s[10:11], 2",
+    ];
+    a.extend(["[w64] s_add_u32 s2, s6, s0", "[w64] s_addc_u32 s3, s11, s1"]);
+    assert!(module_of(&pc_func(&a, &load, 40)).is_err());
+    // b. low from one shift, high from another
+    let mut b = vec![
+        "[w64] v_mov_b32 v1, s8",
+        "[w64] v_readfirstlane_b32 s10, v1",
+        "[w64] s_ashr_i32 s11, s10, 31",
+        "[w64] s_lshl_b64 s[10:11], s[10:11], 2",
+    ];
+    b.extend(shifted[1..].iter().copied());
+    b.extend(["[w64] s_add_u32 s2, s6, s0", "[w64] s_addc_u32 s3, s11, s1"]);
+    assert!(module_of(&pc_func(&b, &load, 8)).is_err());
+}
+
 #[test]
 fn pc_relative_jumps_keep_constant_targets_only() {
     let lines = [

@@ -2717,3 +2717,12 @@ bf000a36	v_and_b32 v5, 63, v0
 06020e7e	[w64] v_mov_b32 v7, s6
 056a0fd707010002	[w64] v_add_co_u32 v5, vcc, v7, s0
 040128f4100000fa	[w64] s_buffer_load_dwordx4 s[4:7], s[8:11], 0x10
+00900280	[w64] s_add_u32 s2, s0, 16
+880385be	[w64] s_mov_b32 s5, 8
+010100f40000000a	[w64] s_load_dword s4, s[2:3], s5
+010100f4080000fa	[w64] s_load_dword s4, s[2:3], 0x8
+010100f4f8ff1f0a	[w64] s_load_dword s4, s[2:3], s5 offset:-0x8
+0a9f0b91	[w64] s_ashr_i32 s11, s10, 31
+0a828a8f	[w64] s_lshl_b64 s[10:11], s[10:11], 2
+0b010382	[w64] s_addc_u32 s3, s11, s1
+0105147e	[w64] v_readfirstlane_b32 s10, v1

@@ -1212,7 +1212,7 @@ fn def_of(f: &Func, s: Src) -> Option<(&Inst, usize)> {
 }
 
 /// A scalar that comes from a constant buffer or a first-lane read, with only a constant
-/// scaling or offset (and a product of two such values) on top: the index a table read
+/// scaling or offset (and a product of two such values, or an `s_mov_b32` copy) on top: the index a table read
 /// takes from the draw's data. Nothing in the instructions bounds it.
 fn cbuffer_value(f: &Func, s: Src, depth: u32) -> bool {
     let Some((i, dst)) = def_of(f, s) else {
@@ -1282,10 +1282,25 @@ fn cbuffer_offset(f: &Func, s: Src, high: bool) -> bool {
     (k & 63) == 2 && sign && cbuffer_value(f, lo, 0)
 }
 
-/// The high addend of a scalar 64-bit address add is zero, or the sign half of an offset
-/// the cbuffer-index assumption admits.
-fn zero_high(f: &Func, s: Src) -> bool {
-    bounds(f, s, 0) == Some((0, 0)) || cbuffer_offset(f, s, true)
+/// The high addend of the scalar 64-bit address add whose low half is `add` is zero, or the
+/// sign half of the very offset the cbuffer-index assumption admits for that low add: both
+/// halves must come from one `s_lshl_b64`, never from two unrelated ones.
+fn zero_high(f: &Func, add: &Inst, s: Src) -> bool {
+    if bounds(f, s, 0) == Some((0, 0)) {
+        return true;
+    }
+    let same = |o: Src| match (def_of(f, o), def_of(f, s)) {
+        (Some((a, 0)), Some((b, 1))) => std::ptr::eq(a, b),
+        _ => false,
+    };
+    add.instr.name() == "s_add_u32"
+        && cbuffer_offset(f, s, true)
+        && add
+            .srcs
+            .iter()
+            .take(2)
+            .filter_map(|d| d.first())
+            .any(|&o| same(o) && cbuffer_offset(f, o, false) && bounds(f, o, 0).is_none())
 }
 
 /// PC dwords are never ordinary integers. Low halves use a separate register bank
@@ -1824,7 +1839,7 @@ impl CodeValues {
                         let zero_ok = if vector {
                             vbounds(f, zero, &ex, 0) == Some((0, 0))
                         } else {
-                            zero_high(f, zero)
+                            def_of(f, carries[0]).is_some_and(|(add, _)| zero_high(f, add, zero))
                         };
                         if !matches!(self.prove(f, high, depth + 1)?, CodeKind::High) || !zero_ok {
                             return None;
@@ -1978,7 +1993,7 @@ fn paired_in(f: &Func, low: Src, high: Src, depth: u32, budget: &mut u32) -> boo
         if vector {
             vbounds(f, s, &ex, 0) == Some((0, 0))
         } else {
-            zero_high(f, s)
+            zero_high(f, add, s)
         }
     };
     let Some((high, _)) = high_and_zero(&carry.srcs, |s| !zero(s)) else {
@@ -2365,7 +2380,9 @@ impl Tr<'_> {
         let index = self.g.ibin(IBin::Add, base, offset);
         let index = if assumed {
             // the table is the whole image: the address is the index, plus the immediate
-            let imm = self.g.k(imm as u32 / 4 + lo / 4);
+            // `index` already holds the register offset (`off >> 2`); the immediate may be
+            // negative (signed 21 bits), so add it as a wrapping dword count
+            let imm = self.g.k((imm >> 2) as u32);
             self.g.ibin(IBin::Add, index, imm)
         } else {
             let first = self.g.k((base_lo & !3) / 4 + lo / 4);
