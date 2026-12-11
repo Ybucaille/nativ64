@@ -990,6 +990,11 @@ fn cap_of_vendor(vendor_id: u32) -> usize {
 
 /// `MAX_MODULE_WORDS`, or the lower cap of the driver in use.
 fn module_cap() -> usize {
+    // Unit tests share the process with GPU tests that record their device's vendor: keep
+    // the size tests independent of the machine.
+    if cfg!(test) {
+        return MAX_MODULE_WORDS;
+    }
     DRIVER_MODULE_WORDS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
