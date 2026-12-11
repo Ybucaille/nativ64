@@ -2647,13 +2647,11 @@ mod tests {
         }
     }
 
-    fn test_layout(gpu: &super::Gpu) -> vk::PipelineLayout {
-        // SAFETY: a plain empty layout, destroyed by the test.
-        unsafe {
-            gpu.device
-                .create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default(), None)
-                .expect("a pipeline layout")
-        }
+    /// The runtime's bindless layout (set 0 and 8 push bytes): `WRITER` uses both, and a driver
+    /// may not tolerate a pipeline made with a layout lacking what its module declares (RADV
+    /// crashes inside vkCreateComputePipelines).
+    fn test_bindless(gpu: &super::Gpu) -> crate::backend::vk::bindless::Bindless<'_> {
+        crate::backend::vk::bindless::Bindless::new(gpu).expect("the bindless layout")
     }
 
     fn compute_job(
@@ -2707,7 +2705,8 @@ mod tests {
     fn drain_destroys_a_built_result_nobody_waits_for() {
         let _changes = gpu_changes_lock();
         let Some(gpu) = gpu_or_skip() else { return };
-        let layout = test_layout(&gpu);
+        let bindless = test_bindless(&gpu);
+        let layout = bindless.layout;
         let key: Key = (0xB0B0, false, Vec::new(), 0);
         let w = Worker::spawn(1).expect("a compile thread");
         enqueue(&w, compute_job(&gpu, layout, key.clone(), WRITER.to_vec()));
@@ -2731,7 +2730,6 @@ mod tests {
             "nothing is inserted for a key that is not pending"
         );
         drop(p); // stops and joins the idle worker
-        unsafe { gpu.device.destroy_pipeline_layout(layout, None) };
     }
 
     /// A compile that finishes after the halt destroys its own pipeline and hands out nothing.
@@ -2739,7 +2737,8 @@ mod tests {
     fn a_compile_finishing_after_the_halt_destroys_its_own_pipeline() {
         let _changes = gpu_changes_lock();
         let Some(gpu) = gpu_or_skip() else { return };
-        let layout = test_layout(&gpu);
+        let bindless = test_bindless(&gpu);
+        let layout = bindless.layout;
         let key: Key = (0xC0C0, false, Vec::new(), 0);
         let mut w = Worker::spawn(1).expect("a compile thread");
         // hold the compile at its start until the halt has landed, whatever the load
@@ -2777,6 +2776,5 @@ mod tests {
             w.done.try_recv().is_err(),
             "nothing is handed out after the halt"
         );
-        unsafe { gpu.device.destroy_pipeline_layout(layout, None) };
     }
 }
