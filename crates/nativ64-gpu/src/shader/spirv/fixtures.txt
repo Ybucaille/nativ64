@@ -2686,3 +2686,12 @@ fa0e0e36074005ff	v_and_b32_dpp v7, v7, v7 row_mirror row_mask:0xf bank_mask:0xf 
 1502047e	v_mov_b32_e32 v2, s21
 01ff0d87ffff0000	s_and_b32 s13, s1, 0xffff
 0dff0d8800000100	s_or_b32 s13, s13, 0x10000
+# A table index from a UNORM texel: scaled, truncated, and kept off one value (llvm-mc gfx1013, wavefrontsize64).
+0000c3e900080280	[w64] tbuffer_load_format_xyzw v[8:11], off, s[8:11], 0 format:[BUF_FMT_8_8_8_8_UNORM]
+0000e3e900080280	[w64] tbuffer_load_format_xyzw v[8:11], off, s[8:11], 0 format:[BUF_FMT_8_8_8_8_UINT]
+02004bd5ff16c20300007f43	[w64] v_fma_f32 v2, 0x437f0000, v11, 0.5
+02004bd5ff16c20300008043	[w64] v_fma_f32 v2, 0x43800000, v11, 0.5
+020f047e	[w64] v_cvt_u32_f32 v2, v2
+ff04aa7dff000000	[w64] v_cmpx_ne_u32 0xff, v2
+8804aa7d	[w64] v_cmpx_ne_u32 8, v2
+8404aa7d	[w64] v_cmpx_ne_u32 4, v2

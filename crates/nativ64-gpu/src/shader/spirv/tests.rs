@@ -1673,6 +1673,34 @@ fn pc_relative_global_loads_read_the_table_under_a_cmpx_bound() {
 }
 
 #[test]
+fn pc_relative_global_loads_trim_an_excluded_end_of_the_bound() {
+    let load = "[w64] global_load_dword v7, v[5:6], off";
+    // lanes below 9, then not 8: indices 0..=7, in either order of the two compares
+    for narrow in [
+        ["[w64] v_cmpx_gt_i32 9, v2", "[w64] v_cmpx_ne_u32 8, v2"],
+        ["[w64] v_cmpx_ne_u32 8, v2", "[w64] v_cmpx_gt_i32 9, v2"],
+    ] {
+        let mut lines = [&PC_LANE_INDEX[..], &[PC_LANE_CARRY]].concat();
+        lines.splice(2..3, narrow);
+        let f = pc_func(&lines, &[load], 8);
+        let p = translate(&f, &structure(&f).unwrap()).unwrap();
+        validate(&p.words);
+        on_gpu(
+            &runner(&p),
+            &p,
+            &[],
+            &[],
+            &[((Reg::V(7), false), 0x80000000)].into(),
+        );
+        assert!(module_of(&pc_func(&lines, &[load], 7)).is_err());
+    }
+    // an excluded value inside the range trims nothing
+    let mut lines = [&PC_LANE_INDEX[..], &[PC_LANE_CARRY]].concat();
+    lines.splice(2..3, ["[w64] v_cmpx_gt_i32 9, v2", "[w64] v_cmpx_ne_u32 4, v2"]);
+    assert!(module_of(&pc_func(&lines, &[load], 8)).is_err());
+}
+
+#[test]
 fn pc_relative_global_loads_refuse_unproven_bounds() {
     let load = "[w64] global_load_dword v7, v[5:6], off";
     let with = |k: usize, line: &'static str| {

@@ -496,6 +496,7 @@ enum Rel {
     Gt,
     Ge,
     Eq,
+    Ne,
 }
 
 /// Both halves identify an EXEC domain; wave32 uses an all-ones high sentinel.
@@ -870,6 +871,7 @@ fn cmpx_limit(i: &Inst) -> Option<Limit> {
         "gt" => Rel::Gt,
         "ge" => Rel::Ge,
         "eq" => Rel::Eq,
+        "ne" => Rel::Ne,
         _ => return None,
     };
     let (a, b) = (*i.srcs.first()?.first()?, *i.srcs.get(1)?.first()?);
@@ -884,6 +886,7 @@ fn cmpx_limit(i: &Inst) -> Option<Limit> {
                 Rel::Gt => Rel::Lt,
                 Rel::Ge => Rel::Le,
                 Rel::Eq => Rel::Eq,
+                Rel::Ne => Rel::Ne,
             },
             k,
         ),
@@ -969,7 +972,10 @@ pub(super) fn vbounds(f: &Func, s: Src, ex: &Lineage, depth: u32) -> Option<(u32
         _ => bounds(f, s, 0),
     };
     let mut r = natural;
-    for l in ex.limits.iter().filter(|l| l.val == v) {
+    // a `!=` only trims an end of the range the other limits left, so it goes last
+    let of = |l: &&Limit| l.val == v;
+    let ne = |l: &&Limit| matches!(l.rel, Rel::Ne);
+    for l in (ex.limits.iter().filter(of).filter(|l| !ne(l))).chain(ex.limits.iter().filter(of).filter(ne)) {
         // a signed compare is an unsigned one only on non-negative values
         let (lo, hi) = r.or(if l.signed { None } else { Some((0, u32::MAX)) })?;
         if l.signed && (hi >= 1 << 31 || l.k >= 1 << 31) {
@@ -981,11 +987,60 @@ pub(super) fn vbounds(f: &Func, s: Src, ex: &Lineage, depth: u32) -> Option<(u32
             Rel::Gt => (lo.max(l.k.checked_add(1)?), hi),
             Rel::Ge => (lo.max(l.k), hi),
             Rel::Eq => (lo.max(l.k), hi.min(l.k)),
+            // a range only loses an end it holds
+            Rel::Ne if lo == l.k => (lo.checked_add(1)?, hi),
+            Rel::Ne if hi == l.k => (lo, hi.checked_sub(1)?),
+            Rel::Ne => (lo, hi),
         })
         .filter(|(a, b)| a <= b);
         r?;
     }
     r
+}
+
+/// Inclusive bounds of a float value for the lanes of `ex`: constants, the UNORM channels of a
+/// `tbuffer_load_format` (0..=1, whatever the loaded texel) and a plain `v_fma_f32` of such
+/// values. Interval arithmetic in f64 (a product of two f32 is exact there).
+fn fbounds(f: &Func, s: Src, ex: &Lineage, depth: u32) -> Option<(f64, f64)> {
+    if depth > 16 {
+        return None;
+    }
+    if let Src::Const(k) = s {
+        let x = f64::from(f32::from_bits(k));
+        return x.is_finite().then_some((x, x));
+    }
+    let Src::Val(v) = s else { return None };
+    let ValDef::Inst { block, index } = f.vals[v.0 as usize].def else {
+        return None;
+    };
+    let i = &f.blocks[block].insts[index];
+    if i.dsts.iter().all(|d| d.1 != v)
+        || i.instr.dpp.is_some()
+        || i.instr.sdwa.is_some()
+        || i.instr.mods != Mods::default()
+        || !exec_src(f, i).is_none_or(|e| ex.within(Some(e)))
+    {
+        return None;
+    }
+    let name = i.instr.name();
+    if name.starts_with("tbuffer_load_format_") && !name.contains("_d16_") {
+        // the unified format field, as the lowering reads it (value 1, not printed, is 8 UNORM)
+        let unorm = match crate::shader::gfx10::UFMT.get(usize::from(i.instr.mem.format)) {
+            Some(&"") => i.instr.mem.format == 1,
+            Some(n) => n.ends_with("_UNORM"),
+            None => false,
+        };
+        return unorm.then_some((0.0, 1.0));
+    }
+    if name == "v_fma_f32" {
+        let op = |k: usize| fbounds(f, *i.srcs.get(k)?.first()?, ex, depth + 1);
+        let (a, b, c) = (op(0)?, op(1)?, op(2)?);
+        let products = [a.0 * b.0, a.0 * b.1, a.1 * b.0, a.1 * b.1];
+        let lo = products.iter().copied().fold(f64::INFINITY, f64::min) + c.0;
+        let hi = products.iter().copied().fold(f64::NEG_INFINITY, f64::max) + c.1;
+        return (lo.is_finite() && hi.is_finite()).then_some((lo, hi));
+    }
+    None
 }
 
 fn vector_bounds(f: &Func, i: &Inst, v: Val, ex: &Lineage, depth: u32) -> Option<(u32, u32)> {
@@ -1086,6 +1141,13 @@ fn vector_bounds(f: &Func, i: &Inst, v: Val, ex: &Lineage, depth: u32) -> Option
                 (lo, hi)
             };
             return Some((lo.checked_mul(k)?, hi.checked_mul(k)?));
+        }
+        // truncation toward zero of a float with a proved range (the margin absorbs the
+        // rounding of the interval arithmetic)
+        "v_cvt_u32_f32" if dst == 0 => {
+            let (a, b) = fbounds(f, src(0, 0)?, ex, depth + 1)?;
+            let (a, b) = ((a - 1e-3).max(0.0), (b + 1e-3).max(0.0));
+            return (b < 4_294_967_000.0).then_some((a.floor() as u32, b.floor() as u32));
         }
         "v_cndmask_b32" if dst == 0 => {
             let (a, b) = sub(src(0, 0)?)?;
@@ -2263,6 +2325,52 @@ mod tests {
                 Err(e) => e,
             };
             assert!(e.to_string().contains("PC-relative"), "{narrow}: {e}");
+        }
+    }
+
+    /// A table index scaled from a UNORM texel's last channel: `255 * w + 0.5` truncated is 0..=255.
+    fn pc_unorm_index(format: &'static str, scale: &'static str, exclude: bool) -> Vec<&'static str> {
+        let mut lines = vec![
+            format,
+            "[w64] s_waitcnt vmcnt(0)",
+            scale,
+            "[w64] v_cvt_u32_f32 v2, v2",
+        ];
+        if exclude {
+            lines.push("[w64] v_cmpx_ne_u32 0xff, v2");
+        }
+        lines.extend([
+            "[w64] v_ashrrev_i32 v3, 31, v2",
+            "[w64] v_lshlrev_b64 v[3:4], 2, v[2:3]",
+            "[w64] v_add_co_u32 v5, vcc, v3, s0",
+            PC_LANE_CARRY,
+        ]);
+        lines
+    }
+
+    #[test]
+    fn pc_relative_global_loads_bound_an_index_scaled_from_a_unorm_texel() {
+        const UNORM: &str = "[w64] tbuffer_load_format_xyzw v[8:11], off, s[8:11], 0 format:[BUF_FMT_8_8_8_8_UNORM]";
+        const UINT: &str = "[w64] tbuffer_load_format_xyzw v[8:11], off, s[8:11], 0 format:[BUF_FMT_8_8_8_8_UINT]";
+        const X255: &str = "[w64] v_fma_f32 v2, 0x437f0000, v11, 0.5";
+        const X256: &str = "[w64] v_fma_f32 v2, 0x43800000, v11, 0.5";
+        let load = "[w64] global_load_dword v7, v[5:6], off";
+        // 0..=255 without 255: a table of 255 words, and not one word fewer
+        let lines = pc_unorm_index(UNORM, X255, true);
+        let f = pc_func(&lines, &[load], 255);
+        CodeValues::new(&f).unwrap();
+        assert!(CodeValues::new(&pc_func(&lines, &[load], 254)).is_err());
+        // 255 is still an index when it is not excluded
+        let lines = pc_unorm_index(UNORM, X255, false);
+        assert!(CodeValues::new(&pc_func(&lines, &[load], 255)).is_err());
+        assert!(CodeValues::new(&pc_func(&lines, &[load], 256)).is_ok());
+        // a scale of 256 reaches index 256; an integer texel has no range
+        for lines in [
+            pc_unorm_index(UNORM, X256, true),
+            pc_unorm_index(UINT, X255, true),
+        ] {
+            let e = CodeValues::new(&pc_func(&lines, &[load], 255)).err().expect("refused");
+            assert!(e.to_string().contains("PC-relative"), "{lines:?}: {e}");
         }
     }
 }
