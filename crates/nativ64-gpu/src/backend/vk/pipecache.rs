@@ -26,9 +26,10 @@ use std::time::{Duration, Instant};
 
 /// How long no pipeline must have been created before the cache is saved.
 const SAVE_QUIET: Duration = Duration::from_secs(5);
-/// The largest cache file read or written (a title's world needs more than 256 MiB). A bigger
-/// cache is not written, the previous file stays.
-const MAX_BYTES: u64 = 768 << 20;
+/// The largest cache file read or written (a title's world needs more than 1 GiB; the copy is
+/// held once and freed at once, under the < 10 GB RAM budget at 1080p). A bigger cache is not
+/// written, the previous file stays.
+const MAX_BYTES: u64 = 2 << 30;
 /// How often the saver looks.
 const POLL: Duration = Duration::from_secs(1);
 
