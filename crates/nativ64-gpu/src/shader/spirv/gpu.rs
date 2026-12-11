@@ -530,7 +530,17 @@ impl Gpu {
         images: &[StageImage],
         out_words: usize,
     ) -> Result<(Vec<u32>, Vec<Vec<f32>>), String> {
-        self.run_stage_typed(words, groups, out_at, user, tables, images, out_words, None, u64::MAX)
+        self.run_stage_typed(
+            words,
+            groups,
+            out_at,
+            user,
+            tables,
+            images,
+            out_words,
+            None,
+            u64::MAX,
+        )
     }
 
     /// `run_stage_out_at` with the output buffer on a pool-style cached host-visible type
