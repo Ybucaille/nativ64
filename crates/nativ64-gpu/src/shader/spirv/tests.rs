@@ -5169,6 +5169,57 @@ fn a_uniform_mask_copied_to_a_vgpr_keeps_all_its_bits() {
     }
 }
 
+/// `s_cselect_b32 s, -1, 0` on a scalar compare is one word, 0 or all ones, in every lane:
+/// the program reads it whole (`s_cmp_eq_u32 s, -1`, or `s_and_b32 s, counter, s` into a
+/// vector add), which a one-bit lane mask could not give.
+#[test]
+fn a_uniform_all_ones_word_read_as_a_number_keeps_every_bit() {
+    let lines = [
+        "s_cmp_gt_u32 s0, s1",
+        "s_cselect_b32 s2, -1, 0",
+        "s_cmp_eq_u32 s2, -1",
+        "s_cselect_b32 s3, 5, 7",
+        "v_mov_b32 v1, s3",
+    ];
+    assert_eq!(first_cross_lane(&lines), "");
+    let (fun, st) = wave_ok(&lines);
+    module_of(&fun).unwrap();
+    for (a, b, expected) in [(9, 8, 5), (8, 9, 7)] {
+        for host in [4, 8, 32] {
+            for out in lock(&fun, &st, 32, host, |_| {
+                vec![(Reg::S(0), a), (Reg::S(1), b)]
+            }) {
+                assert_eq!(get(&out, Reg::V(1)), expected);
+            }
+        }
+    }
+    let lines = [
+        "s_cmp_gt_u32 s0, s1",
+        "s_cselect_b32 s2, -1, 0",
+        "s_and_b32 s3, s4, s2",
+        "v_add_nc_u32 v1, s3, v0",
+    ];
+    assert_eq!(first_cross_lane(&lines), "");
+    let (fun, st) = wave_ok(&lines);
+    module_of(&fun).unwrap();
+    for (a, b, counter) in [(9, 8, 0xfffffff8), (8, 9, 0xfffffff8), (9, 8, 3)] {
+        for host in [4, 8, 32] {
+            let outs = lock(&fun, &st, 32, host, |l| {
+                vec![
+                    (Reg::S(0), a),
+                    (Reg::S(1), b),
+                    (Reg::S(4), counter),
+                    (V0, l),
+                ]
+            });
+            for (lane, out) in outs.iter().enumerate() {
+                let kept = if a > b { counter } else { 0 };
+                assert_eq!(get(out, Reg::V(1)), kept.wrapping_add(lane as u32));
+            }
+        }
+    }
+}
+
 #[test]
 fn a_lane_mask_move_reassembles_the_word_instead_of_expanding_one_bit() {
     let lines = ["v_cmp_lt_u32_e32 vcc_lo, 3, v0", "v_mov_b32 v1, vcc_lo"];

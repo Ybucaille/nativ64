@@ -317,17 +317,135 @@ pub fn type_masks(f: &Func) -> Masks {
     // can type more spills, so the typing runs again with the new seeds until nothing moves
     let mut seeds = HashSet::default();
     for _ in 0..4 {
-        let m = type_masks_with(f, &seeds);
+        let m = type_masks_numeric(f, &seeds);
         let more = m.slot_masks.clone();
         if more == seeds {
             return m;
         }
         seeds = more;
     }
-    type_masks_with(f, &HashSet::default())
+    type_masks_numeric(f, &HashSet::default())
 }
 
-fn type_masks_with(f: &Func, seeds: &HashSet<Val>) -> Masks {
+/// `type_masks_with`, then again with the scalar selects of 0 / -1 on a plain scalar compare
+/// typed as numbers (`numeric_selects`), when that typing still proves them so.
+fn type_masks_numeric(f: &Func, seeds: &HashSet<Val>) -> Masks {
+    let m = type_masks_with(f, seeds, &HashSet::default());
+    let numeric = numeric_selects(f, &m);
+    if numeric.is_empty() {
+        return m;
+    }
+    let again = type_masks_with(f, seeds, &numeric);
+    if numeric_selects(f, &again) == numeric {
+        again
+    } else {
+        m
+    }
+}
+
+/// The byte offsets of the `s_cselect` of the constants 0 and -1 whose condition is the SCC of
+/// a scalar instruction that reads no mask (`s_cmp_eq_u32 s6, -1`): the same word in every
+/// lane, 0 or all ones, so a number. Typed as a mask it is one bit per lane, and the scalar
+/// uses that mean the whole word (`s_cmp_eq_u32 s, -1`; `s_and_b32 s, counter, s` feeding a
+/// vector add) would read the bit. It is a number only when every read is of that kind: a
+/// scalar compare, or an `s_and_b32` with another number. Any other read (a vector move, an
+/// `s_and` with EXEC) keeps it a mask, which those reads rebuild exactly.
+fn numeric_selects(f: &Func, m: &Masks) -> HashSet<usize> {
+    // every read of a value: the reading instruction, or None for a phi or a branch
+    let mut reads: HashMap<Val, Vec<Option<&Inst>>> = HashMap::default();
+    for blk in &f.blocks {
+        for p in &blk.phis {
+            for (_, s) in &p.args {
+                if let Src::Val(v) = s {
+                    reads.entry(*v).or_default().push(None);
+                }
+            }
+        }
+        for inst in &blk.insts {
+            for s in inst
+                .srcs
+                .iter()
+                .flatten()
+                .chain(inst.imps.iter().map(|(_, s)| s))
+            {
+                if let Src::Val(v) = s {
+                    reads.entry(*v).or_default().push(Some(inst));
+                }
+            }
+        }
+        if let Term::Branch { cond, .. } = &blk.term {
+            for (_, s) in cond {
+                if let Src::Val(v) = s {
+                    reads.entry(*v).or_default().push(None);
+                }
+            }
+        }
+    }
+    let mut out = HashSet::default();
+    for blk in &f.blocks {
+        for inst in &blk.insts {
+            if !matches!(
+                mask_op_of(inst),
+                Some(MaskOp {
+                    bit: Bit::Cselect,
+                    save: false,
+                    ..
+                })
+            ) {
+                continue;
+            }
+            let consts = inst
+                .srcs
+                .iter()
+                .flatten()
+                .all(|s| matches!(s, Src::Const(0) | Src::Const(u32::MAX)));
+            let Some(&(_, Src::Val(scc))) = inst.imps.iter().find(|(r, _)| *r == Reg::Scc) else {
+                continue;
+            };
+            let ValDef::Inst { block, index } = f.vals[scc.0 as usize].def else {
+                continue;
+            };
+            let def = &f.blocks[block].insts[index];
+            let plain = !is_vector(&def.instr)
+                && mask_op_of(def).is_none()
+                && !def
+                    .srcs
+                    .iter()
+                    .flatten()
+                    .chain(def.imps.iter().map(|(_, s)| s))
+                    .any(|s| m.is_mask_src(s));
+            let dsts: Vec<Val> = mask_dsts(inst).collect();
+            let number_reads = dsts.iter().all(|d| {
+                !is_exec(f.vals[d.0 as usize].reg)
+                    && reads.get(d).is_none_or(|rs| {
+                        rs.iter().all(|r| {
+                            let Some(r) = r else { return false };
+                            if r.instr.enc == Enc::Sopc {
+                                return true;
+                            }
+                            matches!(
+                                mask_op_of(r),
+                                Some(MaskOp {
+                                    bit: Bit::And,
+                                    save: false,
+                                    ..
+                                })
+                            ) && r.srcs.iter().flatten().all(|s| match s {
+                                Src::Val(v) => v == d || !m.masks.contains(v),
+                                _ => false,
+                            })
+                        })
+                    })
+            });
+            if consts && plain && number_reads && !dsts.is_empty() {
+                out.insert(inst.instr.at);
+            }
+        }
+    }
+    out
+}
+
+fn type_masks_with(f: &Func, seeds: &HashSet<Val>, numeric: &HashSet<usize>) -> Masks {
     let mut m = Masks::default();
     m.masks.extend(seeds.iter().copied());
     // the values that are masks by what defines them, not by what they are made of
@@ -360,7 +478,8 @@ fn type_masks_with(f: &Func, seeds: &HashSet<Val>) -> Masks {
                         }
                     }
                 }
-            } else if let Some(op) = mask_op_of(inst) {
+            } else if let Some(op) = mask_op_of(inst).filter(|_| !numeric.contains(&inst.instr.at))
+            {
                 m.masks.extend(mask_dsts(inst));
                 cands.push(Cand::Op(b, k, op));
             }

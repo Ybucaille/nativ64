@@ -2738,3 +2738,7 @@ bf000a36	v_and_b32 v5, 63, v0
 8002067e	[w64] v_mov_b32 v3, 0
 0802047e	[w64] v_mov_b32 v2, s8
 08830693	[w64] s_mul_i32 s6, s8, 3
+02c106bf	s_cmp_eq_u32 s2, -1
+04020387	s_and_b32 s3, s4, s2
+0300024a	v_add_nc_u32 v1, s3, v0
+85870385	s_cselect_b32 s3, 5, 7
