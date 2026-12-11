@@ -917,7 +917,7 @@ mod tests {
             },
             layout: 0,
         };
-        let n = (BUFFER_TOTAL_CAP / one) as u64 + 2;
+        let n = BUFFER_TOTAL_CAP / one + 2;
         let objects = Objects {
             resources: (0..n).map(|i| resource(base + i * one, one)).collect(),
             ..Default::default()
