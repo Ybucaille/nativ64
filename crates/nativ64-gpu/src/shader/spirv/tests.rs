@@ -1696,7 +1696,10 @@ fn pc_relative_global_loads_trim_an_excluded_end_of_the_bound() {
     }
     // an excluded value inside the range trims nothing
     let mut lines = [&PC_LANE_INDEX[..], &[PC_LANE_CARRY]].concat();
-    lines.splice(2..3, ["[w64] v_cmpx_gt_i32 9, v2", "[w64] v_cmpx_ne_u32 4, v2"]);
+    lines.splice(
+        2..3,
+        ["[w64] v_cmpx_gt_i32 9, v2", "[w64] v_cmpx_ne_u32 4, v2"],
+    );
     assert!(module_of(&pc_func(&lines, &[load], 8)).is_err());
 }
 
@@ -2438,6 +2441,101 @@ fn pc_relative_global_loads_follow_a_counted_loop_through_vgprs() {
     // a table one word short: the last iteration reads past it
     let f = pc_func(&lines, &[], 3);
     assert!(module_of(&f).is_err());
+}
+
+/// The cbuffer-index assumption: a table index read from the draw's data, with no bound in the
+/// instructions, clamps to the whole program image.
+#[test]
+fn pc_relative_loads_clamp_a_cbuffer_index_to_the_image() {
+    let index = |first: &'static str, shift: &'static str| {
+        vec![
+            "[w64] v_mov_b32 v1, s8",
+            first,
+            "[w64] s_ashr_i32 s7, s6, 31",
+            shift,
+            "[w64] s_add_u32 s2, s6, s0",
+            "[w64] s_addc_u32 s3, s7, s1",
+        ]
+    };
+    let load = ["[w64] s_load_dword s4, s[2:3], 0"];
+    let lines = index(
+        "[w64] v_readfirstlane_b32 s6, v1",
+        "[w64] s_lshl_b64 s[6:7], s[6:7], 2",
+    );
+    let f = pc_func(&lines, &load, 8);
+    let p = translate(&f, &structure(&f).unwrap()).unwrap();
+    validate(&p.words);
+    // inside the image the dword is the console's (the data, and the zero padding before it);
+    // outside it (either side, undefined there) the address clamps to the last dword
+    for (v1, want) in [
+        (0, 0x80000000),
+        (3, 0x80000003),
+        (7, 0x80000007),
+        (8, 0x80000007),
+        (1000, 0x80000007),
+        (-1000i32 as u32, 0x80000007),
+        (-1i32 as u32, 0),
+    ] {
+        on_gpu(
+            &runner(&p),
+            &p,
+            &[],
+            &[(Reg::S(8), v1)],
+            &[((Reg::S(4), false), want)].into(),
+        );
+    }
+    // scaled by a product and an offset
+    let lines = [
+        "[w64] v_mov_b32 v1, s8",
+        "[w64] v_readfirstlane_b32 s6, v1",
+        "[w64] s_mul_i32 s6, s6, 3",
+        "[w64] s_add_i32 s6, s6, 1",
+        "[w64] s_ashr_i32 s7, s6, 31",
+        "[w64] s_lshl_b64 s[6:7], s[6:7], 2",
+        "[w64] s_add_u32 s2, s6, s0",
+        "[w64] s_addc_u32 s3, s7, s1",
+    ];
+    let f = pc_func(&lines, &load, 8);
+    let p = translate(&f, &structure(&f).unwrap()).unwrap();
+    for (v1, want) in [(0, 0x80000001), (2, 0x80000007), (3, 0x80000007)] {
+        on_gpu(
+            &runner(&p),
+            &p,
+            &[],
+            &[(Reg::S(8), v1)],
+            &[((Reg::S(4), false), want)].into(),
+        );
+    }
+    // an argument that no constant buffer or first-lane read gave, a scale other than a
+    // dword's, and a high half that is not the sign of the low one stay refused
+    let plain = index(
+        "[w64] s_mov_b32 s6, s8",
+        "[w64] s_lshl_b64 s[6:7], s[6:7], 2",
+    );
+    assert!(module_of(&pc_func(&plain, &load, 8)).is_err());
+    let wide = index(
+        "[w64] v_readfirstlane_b32 s6, v1",
+        "[w64] s_lshl_b64 s[6:7], s[6:7], 3",
+    );
+    assert!(module_of(&pc_func(&wide, &load, 8)).is_err());
+    let mut unsigned = lines.to_vec();
+    unsigned[4] = "[w64] s_mov_b32 s7, 0";
+    assert!(module_of(&pc_func(&unsigned, &load, 8)).is_err());
+    // the assumption is for a scalar load: a vector read of the image stays refused
+    let mut vector = lines.to_vec();
+    vector.truncate(6);
+    vector.extend([
+        "[w64] v_mov_b32 v7, s6",
+        "[w64] v_mov_b32 v4, 0",
+        "[w64] v_add_co_u32 v5, vcc, v7, s0",
+        PC_LANE_CARRY,
+    ]);
+    assert!(module_of(&pc_func(
+        &vector,
+        &["[w64] global_load_dword v7, v[5:6], off"],
+        8
+    ))
+    .is_err());
 }
 
 #[test]

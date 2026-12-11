@@ -975,7 +975,9 @@ pub(super) fn vbounds(f: &Func, s: Src, ex: &Lineage, depth: u32) -> Option<(u32
     // a `!=` only trims an end of the range the other limits left, so it goes last
     let of = |l: &&Limit| l.val == v;
     let ne = |l: &&Limit| matches!(l.rel, Rel::Ne);
-    for l in (ex.limits.iter().filter(of).filter(|l| !ne(l))).chain(ex.limits.iter().filter(of).filter(ne)) {
+    for l in (ex.limits.iter().filter(of).filter(|l| !ne(l)))
+        .chain(ex.limits.iter().filter(of).filter(ne))
+    {
         // a signed compare is an unsigned one only on non-negative values
         let (lo, hi) = r.or(if l.signed { None } else { Some((0, u32::MAX)) })?;
         if l.signed && (hi >= 1 << 31 || l.k >= 1 << 31) {
@@ -1199,6 +1201,88 @@ fn vector_bounds(f: &Func, i: &Inst, v: Val, ex: &Lineage, depth: u32) -> Option
     }
 }
 
+/// The definition of a scalar value: the instruction, and which of its results it is.
+fn def_of(f: &Func, s: Src) -> Option<(&Inst, usize)> {
+    let Src::Val(v) = s else { return None };
+    let ValDef::Inst { block, index } = f.vals[v.0 as usize].def else {
+        return None;
+    };
+    let i = &f.blocks[block].insts[index];
+    Some((i, i.dsts.iter().position(|d| d.1 == v)?))
+}
+
+/// A scalar that comes from a constant buffer or a first-lane read, with only a constant
+/// scaling or offset (and a product of two such values) on top: the index a table read
+/// takes from the draw's data. Nothing in the instructions bounds it.
+fn cbuffer_value(f: &Func, s: Src, depth: u32) -> bool {
+    let Some((i, 0)) = def_of(f, s) else {
+        return false;
+    };
+    if depth > 8
+        || i.instr.dpp.is_some()
+        || i.instr.sdwa.is_some()
+        || i.instr.mods != Mods::default()
+    {
+        return false;
+    }
+    let name = i.instr.name();
+    if name.starts_with("s_buffer_load_dword") || name == "v_readfirstlane_b32" {
+        return true;
+    }
+    let (Some(&a), Some(&b)) = (
+        i.srcs.first().and_then(|d| d.first()),
+        i.srcs.get(1).and_then(|d| d.first()),
+    ) else {
+        return name == "s_mov_b32"
+            && i.srcs
+                .first()
+                .and_then(|d| d.first())
+                .is_some_and(|&a| cbuffer_value(f, a, depth + 1));
+    };
+    let konst = |s: Src| matches!(s, Src::Const(_));
+    let rec = |s: Src| cbuffer_value(f, s, depth + 1);
+    match name {
+        "s_ashr_i32" | "s_lshl_b32" | "s_lshr_b32" => rec(a) && konst(b),
+        "s_add_i32" | "s_add_u32" => (rec(a) && konst(b)) || (konst(a) && rec(b)),
+        "s_mul_i32" => (rec(a) && (konst(b) || rec(b))) || (konst(a) && rec(b)),
+        _ => false,
+    }
+}
+
+/// Half of a byte offset `s_lshl_b64 [lo, sign(lo)], k` of a cbuffer value: its low half
+/// (`high` false) or its high half (`high` true), the one the address's high add takes.
+/// The cbuffer-index assumption (see `CodeValues::assumed`) reads such an offset as one
+/// that keeps the address inside the program image.
+fn cbuffer_offset(f: &Func, s: Src, high: bool) -> bool {
+    let Some((i, dst)) = def_of(f, s) else {
+        return false;
+    };
+    if i.instr.name() != "s_lshl_b64" || dst != usize::from(high) || i.instr.mods != Mods::default()
+    {
+        return false;
+    }
+    let (Some(&[lo, hi]), Some(Src::Const(k))) = (
+        i.srcs.first().map(Vec::as_slice),
+        i.srcs.get(1).and_then(|d| d.first()).copied(),
+    ) else {
+        return false;
+    };
+    // the high half is the sign of the low one: `s_ashr_i32 hi, lo, 31`
+    let sign = def_of(f, hi).is_some_and(|(j, d)| {
+        d == 0
+            && j.instr.name() == "s_ashr_i32"
+            && j.srcs.first().and_then(|d| d.first()) == Some(&lo)
+            && j.srcs.get(1).and_then(|d| d.first()) == Some(&Src::Const(31))
+    });
+    (k & 63) == 2 && sign && cbuffer_value(f, lo, 0)
+}
+
+/// The high addend of a scalar 64-bit address add is zero, or the sign half of an offset
+/// the cbuffer-index assumption admits.
+fn zero_high(f: &Func, s: Src) -> bool {
+    bounds(f, s, 0) == Some((0, 0)) || cbuffer_offset(f, s, true)
+}
+
 /// PC dwords are never ordinary integers. Low halves use a separate register bank
 /// containing byte offsets into the program; high halves and carries stay symbolic.
 #[derive(Clone, Copy, Debug)]
@@ -1215,6 +1299,9 @@ pub(super) struct CodeValues {
     /// when they differ from the operand itself.
     olds: HashMap<Val, Vec<Src>>,
     kinds: Vec<Option<CodeKind>>,
+    /// The scalar address adds whose offset is a cbuffer index (`cbuffer_offset`): a Low
+    /// that holds only under the cbuffer-index ASSUMPTION, separate from the exact proofs.
+    assumed: Vec<bool>,
     visited: Vec<bool>,
     /// The EXEC a vector instruction proved a value under: only its lanes hold it.
     vexec: Vec<Option<Exec>>,
@@ -1287,6 +1374,15 @@ impl CodeValues {
         }
     }
 
+    /// The cbuffer-index assumption: a scalar `s_getpc` constant base plus the byte offset
+    /// of an index that comes from a constant buffer or a first-lane read. No instruction
+    /// bounds it, so it is assumed (never proved) to address a dword of the program image,
+    /// as it does on the console for every index defined there; a load through it clamps
+    /// its address to the whole image (`code_load`). Only a direct result of that add holds.
+    pub(super) fn assumed(&self, s: Src) -> bool {
+        matches!(s, Src::Val(v) if self.assumed.get(v.0 as usize).copied().unwrap_or(false))
+    }
+
     pub(super) fn kind(&self, s: Src) -> Option<CodeKind> {
         match s {
             Src::CodeLo(o) => Some(CodeKind::Low(o, o)),
@@ -1314,6 +1410,7 @@ impl CodeValues {
                 discard_old: Vec::new(),
                 olds: HashMap::default(),
                 kinds: Vec::new(),
+                assumed: Vec::new(),
                 visited: Vec::new(),
                 vexec: Vec::new(),
             });
@@ -1323,6 +1420,7 @@ impl CodeValues {
             discard_old: discard_old(f),
             olds: HashMap::default(),
             kinds: vec![None; f.vals.len()],
+            assumed: vec![false; f.vals.len()],
             visited: vec![false; f.vals.len()],
             vexec: vec![None; f.vals.len()],
         };
@@ -1668,15 +1766,33 @@ impl CodeValues {
                             return None;
                         };
                         let ex = lineage(f, exec_src(f, i));
-                        let (a, b) = if vector {
-                            self.vector_over(f, i, &base, v)?;
-                            vbounds(f, offset, &ex, 0)?
-                        } else {
-                            bounds(f, offset, 0)?
-                        };
-                        let (lo, hi) = (lo.checked_add(a)?, hi.checked_add(b)?);
                         let data = f.code_data.as_ref()?;
                         let end = u64::from(data.at) + 4 * data.words.len() as u64;
+                        let bound = if vector {
+                            self.vector_over(f, i, &base, v)?;
+                            vbounds(f, offset, &ex, 0)
+                        } else {
+                            bounds(f, offset, 0)
+                        };
+                        let Some((a, b)) = bound else {
+                            // the cbuffer-index assumption: the sum is a dword of the image
+                            if vector
+                                || self.assumed(base)
+                                || !cbuffer_offset(f, offset, false)
+                                || end > u64::from(u32::MAX)
+                            {
+                                return None;
+                            }
+                            let k = if i.dsts[dst].0 == Reg::Scc {
+                                CodeKind::Carry
+                            } else {
+                                self.assumed[v.0 as usize] = true;
+                                CodeKind::Low(0, end as u32 - 4)
+                            };
+                            self.kinds[v.0 as usize] = Some(k);
+                            return Some(k);
+                        };
+                        let (lo, hi) = (lo.checked_add(a)?, hi.checked_add(b)?);
                         if u64::from(hi) >= end {
                             return None;
                         }
@@ -1703,7 +1819,7 @@ impl CodeValues {
                         let zero_ok = if vector {
                             vbounds(f, zero, &ex, 0) == Some((0, 0))
                         } else {
-                            bounds(f, zero, 0) == Some((0, 0))
+                            zero_high(f, zero)
                         };
                         if !matches!(self.prove(f, high, depth + 1)?, CodeKind::High) || !zero_ok {
                             return None;
@@ -1857,7 +1973,7 @@ fn paired_in(f: &Func, low: Src, high: Src, depth: u32, budget: &mut u32) -> boo
         if vector {
             vbounds(f, s, &ex, 0) == Some((0, 0))
         } else {
-            bounds(f, s, 0) == Some((0, 0))
+            zero_high(f, s)
         }
     };
     let Some((high, _)) = high_and_zero(&carry.srcs, |s| !zero(s)) else {
@@ -2010,8 +2126,17 @@ impl Tr<'_> {
         let tu = self.g.t_u32();
         let data = self.f.code_data.as_ref().expect("checked by the caller");
         let count = (end - start) / 4;
-        let first = ((start - data.at) / 4) as usize;
-        let words = data.words[first..first + count as usize].to_vec();
+        let first = (start / 4) as usize;
+        // the whole image: the instructions, then the trailing constant data
+        let words: Vec<u32> = data
+            .head
+            .iter()
+            .chain(&data.words)
+            .skip(first)
+            .take(count as usize)
+            .copied()
+            .collect();
+        debug_assert_eq!(words.len(), count as usize);
         let values: Vec<_> = words.iter().map(|&v| self.g.k(v)).collect();
         let size = self.g.k(count);
         let array = self.g.m.fresh_array(tu, size);
@@ -2199,11 +2324,24 @@ impl Tr<'_> {
             .as_ref()
             .ok_or_else(|| refuse("no trailing constant data was retained"))?;
         let data_end = i64::from(data.at) + 4 * data.words.len() as i64;
-        if start < i64::from(data.at) || end > data_end {
+        // The cbuffer-index ASSUMPTION (not a proof, see `CodeValues::assumed`): the address is
+        // clamped to the whole program image, so an index the console reads inside its own image
+        // reads the same dword here; only an index outside it (undefined there) differs.
+        let assumed = self.code_values.assumed(*base);
+        let (start, end) = if assumed {
+            if lo != hi || imm + i64::from(hi) + i64::from(4 * n) > data_end {
+                return Err(refuse(
+                    "the cbuffer-index assumption needs a constant scalar offset inside the image",
+                ));
+            }
+            (0, data_end)
+        } else if start < i64::from(data.at) || end > data_end {
             return Err(refuse(
                 "the complete load range is not within the binary's trailing constant data",
             ));
-        }
+        } else {
+            (start, end)
+        };
         let (start, end) = (start as u32, end as u32);
         let count = (end - start) / 4;
         // Bound the initializer and its SPIR-V instruction size. Do not build an unbounded
@@ -2220,8 +2358,14 @@ impl Tr<'_> {
         let base = self.code_read(*base)?;
         let base = self.g.op(Op::ShiftRightLogical, tu, &[base, two]);
         let index = self.g.ibin(IBin::Add, base, offset);
-        let first = self.g.k((base_lo & !3) / 4 + lo / 4);
-        let index = self.g.ibin(IBin::Sub, index, first);
+        let index = if assumed {
+            // the table is the whole image: the address is the index, plus the immediate
+            let imm = self.g.k(imm as u32 / 4 + lo / 4);
+            self.g.ibin(IBin::Add, index, imm)
+        } else {
+            let first = self.g.k((base_lo & !3) / 4 + lo / 4);
+            self.g.ibin(IBin::Sub, index, first)
+        };
         // A first-lane address is bounded only when its EXEC has a source lane.
         // Scalar loads still execute in an empty host half (even for a proved Copy).
         // Keep the entire load inside the table there; proved addresses are unchanged.
@@ -2329,7 +2473,11 @@ mod tests {
     }
 
     /// A table index scaled from a UNORM texel's last channel: `255 * w + 0.5` truncated is 0..=255.
-    fn pc_unorm_index(format: &'static str, scale: &'static str, exclude: bool) -> Vec<&'static str> {
+    fn pc_unorm_index(
+        format: &'static str,
+        scale: &'static str,
+        exclude: bool,
+    ) -> Vec<&'static str> {
         let mut lines = vec![
             format,
             "[w64] s_waitcnt vmcnt(0)",
@@ -2351,7 +2499,8 @@ mod tests {
     #[test]
     fn pc_relative_global_loads_bound_an_index_scaled_from_a_unorm_texel() {
         const UNORM: &str = "[w64] tbuffer_load_format_xyzw v[8:11], off, s[8:11], 0 format:[BUF_FMT_8_8_8_8_UNORM]";
-        const UINT: &str = "[w64] tbuffer_load_format_xyzw v[8:11], off, s[8:11], 0 format:[BUF_FMT_8_8_8_8_UINT]";
+        const UINT: &str =
+            "[w64] tbuffer_load_format_xyzw v[8:11], off, s[8:11], 0 format:[BUF_FMT_8_8_8_8_UINT]";
         const X255: &str = "[w64] v_fma_f32 v2, 0x437f0000, v11, 0.5";
         const X256: &str = "[w64] v_fma_f32 v2, 0x43800000, v11, 0.5";
         let load = "[w64] global_load_dword v7, v[5:6], off";
@@ -2369,7 +2518,9 @@ mod tests {
             pc_unorm_index(UNORM, X256, true),
             pc_unorm_index(UINT, X255, true),
         ] {
-            let e = CodeValues::new(&pc_func(&lines, &[load], 255)).err().expect("refused");
+            let e = CodeValues::new(&pc_func(&lines, &[load], 255))
+                .err()
+                .expect("refused");
             assert!(e.to_string().contains("PC-relative"), "{lines:?}: {e}");
         }
     }

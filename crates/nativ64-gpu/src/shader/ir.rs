@@ -201,6 +201,8 @@ pub struct CodeData {
     /// Byte offset relative to the start of the native program.
     pub at: u32,
     pub words: Vec<u32>,
+    /// The dwords before `at` (the instructions): with `words`, the whole program image.
+    pub head: Vec<u32>,
 }
 
 impl Func {
@@ -1682,6 +1684,12 @@ pub fn build(code: &[u8], entry: usize, wave32: bool, regs: &EntryRegs) -> Resul
                         .max()
                         .unwrap_or(code.len());
                     f.code_data = Some(CodeData {
+                        head: code[..end]
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|b| u32::from_le_bytes(*b))
+                            .collect(),
                         at: end as u32,
                         words: code[end..]
                             .as_chunks::<4>()

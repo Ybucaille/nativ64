@@ -2708,3 +2708,11 @@ bf000a36	v_and_b32 v5, 63, v0
 060066d7c10c0202	[w64] v_mbcnt_hi_u32_b32 v6, -1, v6
 080c247d	[w64] v_cmpx_eq_i32 s8, v6
 001070e001070380	buffer_store_dword v7, v1, s[12:15], 0 offen
+01050c7e	[w64] v_readfirstlane_b32 s6, v1
+069f0791	[w64] s_ashr_i32 s7, s6, 31
+0683868f	[w64] s_lshl_b64 s[6:7], s[6:7], 3
+840120f4100000fa	[w64] s_buffer_load_dword s6, s[8:11], 0x10
+06830693	[w64] s_mul_i32 s6, s6, 3
+06810681	[w64] s_add_i32 s6, s6, 1
+06020e7e	[w64] v_mov_b32 v7, s6
+056a0fd707010002	[w64] v_add_co_u32 v5, vcc, v7, s0
