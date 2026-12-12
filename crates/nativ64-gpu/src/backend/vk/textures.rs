@@ -290,30 +290,100 @@ fn holes_hash(len: usize) -> u64 {
     0x6e61_7469_7636_3448 ^ (len as u64).rotate_left(17)
 }
 
-/// A 64-bit hash of `b` (four multiplicative lanes, 32 bytes a round).
-fn hash64(b: &[u8]) -> u64 {
-    const K: [u64; 4] = [
-        0x9e37_79b1_85eb_ca87,
-        0xc2b2_ae3d_27d4_eb4f,
-        0x1656_67b1_9e37_79f9,
-        0x27d4_eb2f_1656_67c5,
-    ];
-    let mut lane = [0x243f_6a88_85a3_08d3u64, 1, 2, 3];
-    let (chunks, rest) = b.as_chunks::<32>();
-    for c in chunks {
-        for (i, l) in lane.iter_mut().enumerate() {
-            let w = u64::from_le_bytes(c[8 * i..8 * i + 8].try_into().unwrap());
-            *l = (*l ^ w).wrapping_mul(K[i]).rotate_left(31);
+/// The streaming form of [`hash64`]: the same 64-bit hash (four multiplicative lanes, 32 bytes a
+/// round, the length folded at the end), fed slice by slice.
+struct Hasher64 {
+    lane: [u64; 4],
+    tail: [u8; 32],
+    tail_len: usize,
+    len: u64,
+}
+
+impl Hasher64 {
+    fn new() -> Self {
+        Hasher64 {
+            lane: [0x243f_6a88_85a3_08d3, 1, 2, 3],
+            tail: [0; 32],
+            tail_len: 0,
+            len: 0,
         }
     }
-    let mut h = lane[0].rotate_left(1)
-        ^ lane[1].rotate_left(7)
-        ^ lane[2].rotate_left(12)
-        ^ lane[3].rotate_left(18);
-    for &x in rest {
-        h = (h ^ u64::from(x)).wrapping_mul(K[0]).rotate_left(11);
+
+    fn update(&mut self, mut b: &[u8]) {
+        const K: [u64; 4] = [
+            0x9e37_79b1_85eb_ca87,
+            0xc2b2_ae3d_27d4_eb4f,
+            0x1656_67b1_9e37_79f9,
+            0x27d4_eb2f_1656_67c5,
+        ];
+        self.len += b.len() as u64;
+        if self.tail_len > 0 {
+            let need = 32 - self.tail_len;
+            let take = need.min(b.len());
+            self.tail[self.tail_len..self.tail_len + take].copy_from_slice(&b[..take]);
+            self.tail_len += take;
+            b = &b[take..];
+            if self.tail_len == 32 {
+                for (i, l) in self.lane.iter_mut().enumerate() {
+                    let w = u64::from_le_bytes(self.tail[8 * i..8 * i + 8].try_into().unwrap());
+                    *l = (*l ^ w).wrapping_mul(K[i]).rotate_left(31);
+                }
+                self.tail_len = 0;
+            } else {
+                return;
+            }
+        }
+        let (chunks, rest) = b.as_chunks::<32>();
+        for c in chunks {
+            for (i, l) in self.lane.iter_mut().enumerate() {
+                let w = u64::from_le_bytes(c[8 * i..8 * i + 8].try_into().unwrap());
+                *l = (*l ^ w).wrapping_mul(K[i]).rotate_left(31);
+            }
+        }
+        self.tail[..rest.len()].copy_from_slice(rest);
+        self.tail_len = rest.len();
     }
-    h ^ (b.len() as u64).wrapping_mul(K[3])
+
+    fn finish(self) -> u64 {
+        const K: [u64; 4] = [
+            0x9e37_79b1_85eb_ca87,
+            0xc2b2_ae3d_27d4_eb4f,
+            0x1656_67b1_9e37_79f9,
+            0x27d4_eb2f_1656_67c5,
+        ];
+        let mut h = self.lane[0].rotate_left(1)
+            ^ self.lane[1].rotate_left(7)
+            ^ self.lane[2].rotate_left(12)
+            ^ self.lane[3].rotate_left(18);
+        for &x in &self.tail[..self.tail_len] {
+            h = (h ^ u64::from(x)).wrapping_mul(K[0]).rotate_left(11);
+        }
+        h ^ (self.len).wrapping_mul(K[3])
+    }
+}
+
+/// A 64-bit hash of `b` (four multiplicative lanes, 32 bytes a round).
+fn hash64(b: &[u8]) -> u64 {
+    let mut h = Hasher64::new();
+    h.update(b);
+    h.finish()
+}
+
+/// The streaming hash fed slice by slice is the one-shot hash.
+#[cfg(test)]
+#[test]
+fn the_streaming_hash_matches_the_one_shot_hash() {
+    for len in [0usize, 1, 31, 32, 33, 64, 100, 4096, 65537] {
+        let b: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(31).wrapping_add(7)) as u8).collect();
+        let mut h = Hasher64::new();
+        let mut i = 0;
+        while i < len {
+            let n = ((i * 7) % 37 + 1).min(len - i);
+            h.update(&b[i..i + n]);
+            i += n;
+        }
+        assert_eq!(h.finish(), hash64(&b), "len {len}");
+    }
 }
 
 fn components(mapping: u32) -> vk::ComponentMapping {
@@ -979,35 +1049,63 @@ fn upload(
     let _step = profile::step(profile::Step::Upload);
     let th = profile::start();
     let t0 = std::time::Instant::now();
-    let (gathered, hash) = if holes {
-        (Some(vec![0u8; size]), holes_hash(size))
+    // Hashed without copying: a hole page hashes as the zeros it reads as, fed page by page, so
+    // telling whether the range changed never allocates its size. The copy is made only when
+    // the hash differs and the range is uploaded.
+    let pages = crate::xmem::holes_of(at, size);
+    let any_holes = pages.as_ref().is_some_and(|p| p.iter().any(|&h| h));
+    let hash = if holes {
+        holes_hash(size)
     } else {
         super::replay::ABSENT_HASHED.fetch_add(
             super::replay::absent_bytes(at, size),
             std::sync::atomic::Ordering::Relaxed,
         );
-        // Pages of the title's pool it never wrote are taken as zeros, not read: a read would
-        // make the pool allocate them (a render target or a texture not streamed in yet).
-        // SAFETY: the range lies in committed, readable pages of the memory table, pinned so.
-        let gathered = unsafe { crate::xmem::copy_skipping_holes(at, size) };
-        // SAFETY: as above.
-        let data = gathered
-            .as_deref()
-            .unwrap_or_else(|| unsafe { std::slice::from_raw_parts(at as *const u8, size) });
-        let hash = hash64(data);
-        stats.hashed += size as u64;
-        profile::count(Count::Hashed, size as u64);
-        (gathered, hash)
+        match &pages {
+            // SAFETY: the range lies in committed, readable pages of the memory table, pinned so.
+            Some(p) if any_holes => {
+                let mut h = Hasher64::new();
+                let zeros = [0u8; crate::xmem::PHYSICAL_PAGE];
+                let first = at & !(crate::xmem::PHYSICAL_PAGE - 1);
+                for (i, &hole) in p.iter().enumerate() {
+                    let page = first + i * crate::xmem::PHYSICAL_PAGE;
+                    let (from, to) = (
+                        page.max(at),
+                        (page + crate::xmem::PHYSICAL_PAGE).min(at + size),
+                    );
+                    if hole {
+                        h.update(&zeros[..to - from]);
+                    } else {
+                        // SAFETY: a page of the range that is not a hole.
+                        h.update(unsafe { std::slice::from_raw_parts(from as *const u8, to - from) });
+                    }
+                }
+                h.finish()
+            }
+            // SAFETY: as above.
+            _ => hash64(unsafe { std::slice::from_raw_parts(at as *const u8, size) }),
+        }
     };
-    // SAFETY: as above.
-    let data = gathered
-        .as_deref()
-        .unwrap_or_else(|| unsafe { std::slice::from_raw_parts(at as *const u8, size) });
+    stats.hashed += size as u64;
+    profile::count(Count::Hashed, size as u64);
     profile::stop(Phase::Hash, th);
     if t.uploaded == Some(hash) {
         profile::exec_since(Exec::UploadNs, t0);
         return false;
     }
+    // The range changed and is uploaded: a hole page must read as zeros without being read (a
+    // read would make the pool allocate it), so the copy is made only now, and only when a page
+    // of the range is a hole.
+    // SAFETY: as above.
+    let gathered = if any_holes && !holes {
+        Some(unsafe { crate::xmem::copy_skipping_holes(at, size) }.expect("a hole in the range"))
+    } else {
+        None
+    };
+    // SAFETY: as above.
+    let data = gathered
+        .as_deref()
+        .unwrap_or_else(|| unsafe { std::slice::from_raw_parts(at as *const u8, size) });
     let tu = profile::start();
     let volume = t.desc.dimension == TEXTURE3D;
     let layers = if volume {
@@ -1052,18 +1150,22 @@ fn upload(
         let len = slice * depth as usize;
         let out = &mut dst[offset..offset + len * grow];
         // the mapped staging memory is not read back: the packed texels go through the heap
-        let mut packed = vec![0u8; if emulated { len } else { 0 }];
-        let into = if emulated {
+        let mut packed = vec![0u8; if emulated && !holes { len } else { 0 }];
+        let into = if emulated && !holes {
             &mut packed[..]
         } else {
             &mut out[..]
         };
-        if let Err(err) = detile(layout, 0, sub, t.address, data, into, (row, slice)) {
+        // an all-holes range reads as zeros and is not read (a read would allocate pool pages):
+        // the staging is zeroed straight, no copy of the range is made
+        if holes {
+            out.fill(0);
+        } else if let Err(err) = detile(layout, 0, sub, t.address, data, into, (row, slice)) {
             log_once(format!("cannot detile {:?}: {err}", t.desc));
             tex.ring.rollback(total);
             return false;
         }
-        if emulated {
+        if emulated && !holes {
             super::rgb9e5::expand(&packed, out);
         }
         regions.push(vk::BufferImageCopy {

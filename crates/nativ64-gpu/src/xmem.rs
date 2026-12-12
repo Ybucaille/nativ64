@@ -108,7 +108,7 @@ const PAGE_SIZE: usize = 4096;
 static TRANSFERRED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Size of a physical page of the console's allocator.
-const PHYSICAL_PAGE: usize = 64 << 10;
+pub const PHYSICAL_PAGE: usize = 64 << 10;
 /// Most pages outstanding at once (16 GiB of address space in the pool file, sparse).
 const MAX_PHYSICAL_PAGES: usize = 1 << 18;
 
@@ -1253,6 +1253,12 @@ fn hole_pages(at: usize, end: usize) -> Option<Vec<bool>> {
         i += n;
     }
     Some(holes)
+}
+
+/// For each 64 KiB page of `at..at + len`: whether it views a pool slot the title never wrote
+/// (a hole). None when the range is not in pool pages.
+pub fn holes_of(at: usize, len: usize) -> Option<Vec<bool>> {
+    at.checked_add(len).and_then(|end| hole_pages(at, end))
 }
 
 /// True when every 64 KiB page of `at..at + len` views a pool slot the title never wrote: the
