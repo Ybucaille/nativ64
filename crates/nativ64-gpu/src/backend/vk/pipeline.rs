@@ -316,6 +316,14 @@ fn prefetch_cap() -> usize {
     })
 }
 
+/// Words of in-flight budget one prefetch compile takes: a batch's driver compiles then share
+/// the `CompileBudget` with the slow lane's instead of adding their memory on top of it.
+const PREFETCH_WORDS: usize = 16 * 1024;
+
+/// Jobs waiting in the non-giant slow lane above which a burst is underway: the lane then gets
+/// one thread instead of several, so the driver compiles fewer pipelines at once.
+const BURST_BACKLOG: usize = 8;
+
 impl Work {
     /// The module's size in words (graphics: all stages).
     fn size(&self) -> usize {
