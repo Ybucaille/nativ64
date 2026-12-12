@@ -432,8 +432,7 @@ impl Gpu {
 
     /// The stamp of the batch being recorded: a pipeline used now belongs to it.
     pub(super) fn pipeline_use_stamp(&self) -> u64 {
-        self.submit_no
-            .load(std::sync::atomic::Ordering::Acquire)
+        self.submit_no.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Records that the batch being recorded is number `n` (`DxRender::batch`).
@@ -448,12 +447,10 @@ impl Gpu {
         use std::sync::atomic::Ordering;
         let mut cur = self.done_no.load(Ordering::Relaxed);
         while n > cur {
-            match self.done_no.compare_exchange_weak(
-                cur,
-                n,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            ) {
+            match self
+                .done_no
+                .compare_exchange_weak(cur, n, Ordering::AcqRel, Ordering::Relaxed)
+            {
                 Ok(_) => break,
                 Err(c) => cur = c,
             }

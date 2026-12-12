@@ -618,12 +618,17 @@ mod tests {
     fn detile_slice_matches_detile_per_depth_slice() {
         for (d, name) in [
             (desc(3, (64, 48, 1), 3, 11, 0x100 | 24, 0), "8-bit mips"),
-            (desc(3, (33, 21, 4), 2, 7, 0x100 | 27, 0), "16-bit array"),
-            (desc(4, (40, 30, 6), 1, 5, 0x100 | 24, 0), "8-bit 3D"),
+            (desc(3, (33, 21, 4), 2, 48, 0x100 | 27, 0), "16-bit array"),
+            (desc(4, (40, 30, 6), 1, 11, 0x100 | 24, 0), "8-bit 3D"),
         ] {
             let l = Layout::new(&d).unwrap();
             let p = &l.planes[0];
-            let subs = l.mip_levels * if l.dimension == 4 { 1 } else { l.depth_or_array };
+            let subs = l.mip_levels
+                * if l.dimension == 4 {
+                    1
+                } else {
+                    l.depth_or_array
+                };
             let mut tiled = vec![0u8; p.size as usize];
             for sub in 0..subs {
                 let m = &p.mips[(sub % l.mip_levels) as usize];
@@ -643,7 +648,11 @@ mod tests {
                 for z in 0..depth {
                     let mut one = vec![0u8; slice];
                     detile_slice(&l, 0, sub, 0, &tiled, &mut one, row, z as u32).unwrap();
-                    assert_eq!(one, whole[z as usize * slice..(z as usize + 1) * slice], "{name} sub {sub} slice {z}");
+                    assert_eq!(
+                        one,
+                        whole[z as usize * slice..(z as usize + 1) * slice],
+                        "{name} sub {sub} slice {z}"
+                    );
                 }
             }
         }

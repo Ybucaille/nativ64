@@ -374,7 +374,9 @@ fn hash64(b: &[u8]) -> u64 {
 #[test]
 fn the_streaming_hash_matches_the_one_shot_hash() {
     for len in [0usize, 1, 31, 32, 33, 64, 100, 4096, 65537] {
-        let b: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(31).wrapping_add(7)) as u8).collect();
+        let b: Vec<u8> = (0..len)
+            .map(|i| (i.wrapping_mul(31).wrapping_add(7)) as u8)
+            .collect();
         let mut h = Hasher64::new();
         let mut i = 0;
         while i < len {
@@ -1077,7 +1079,9 @@ fn upload(
                         h.update(&zeros[..to - from]);
                     } else {
                         // SAFETY: a page of the range that is not a hole.
-                        h.update(unsafe { std::slice::from_raw_parts(from as *const u8, to - from) });
+                        h.update(unsafe {
+                            std::slice::from_raw_parts(from as *const u8, to - from)
+                        });
                     }
                 }
                 h.finish()
@@ -1158,8 +1162,7 @@ fn upload(
             // copy of the subresource: the mapped staging memory is not read back
             let mut packed = vec![0u8; slice];
             for z in 0..depth {
-                if let Err(err) =
-                    detile_slice(layout, 0, sub, t.address, data, &mut packed, row, z)
+                if let Err(err) = detile_slice(layout, 0, sub, t.address, data, &mut packed, row, z)
                 {
                     log_once(format!("cannot detile {:?}: {err}", t.desc));
                     tex.ring.rollback(total);

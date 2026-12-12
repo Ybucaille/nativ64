@@ -550,14 +550,19 @@ impl<'g> Pipelines<'g> {
     fn wait_for(&mut self, key: &Key) {
         let each = u128::from(wait_ms());
         if each == 0
-            || !matches!(self.map.get(key).map(|e| &e.outcome), Some(Outcome::Pending(_)))
+            || !matches!(
+                self.map.get(key).map(|e| &e.outcome),
+                Some(Outcome::Pending(_))
+            )
         {
             return;
         }
         let _busy = nativ64::stall::busy();
         let t0 = Instant::now();
-        while matches!(self.map.get(key).map(|e| &e.outcome), Some(Outcome::Pending(_)))
-            && t0.elapsed().as_millis() < each
+        while matches!(
+            self.map.get(key).map(|e| &e.outcome),
+            Some(Outcome::Pending(_))
+        ) && t0.elapsed().as_millis() < each
             && self.waited + t0.elapsed().as_millis() < TOTAL_WAIT_MS
         {
             std::thread::sleep(Duration::from_millis(2));
@@ -732,10 +737,13 @@ impl<'g> Pipelines<'g> {
                     super::dxrender::stats::add(&super::dxrender::stats::PIPE_REBUILDS, 1);
                 }
                 let o = self.settle(&k, job.pd, job.rect, built);
-                self.map.insert(k, Entry {
-                    outcome: o,
-                    last_used: stamp,
-                });
+                self.map.insert(
+                    k,
+                    Entry {
+                        outcome: o,
+                        last_used: stamp,
+                    },
+                );
             }
         } else {
             let built = parallel::map(&jobs, workers, |job| take(job));
@@ -745,10 +753,13 @@ impl<'g> Pipelines<'g> {
                     super::dxrender::stats::add(&super::dxrender::stats::PIPE_REBUILDS, 1);
                 }
                 let o = self.settle(&k, job.pd, job.rect, built);
-                self.map.insert(k, Entry {
-                    outcome: o,
-                    last_used: stamp,
-                });
+                self.map.insert(
+                    k,
+                    Entry {
+                        outcome: o,
+                        last_used: stamp,
+                    },
+                );
             }
         }
         profile::exec_add(profile::Exec::Pipelines, jobs.len() as u64);
@@ -798,13 +809,20 @@ impl<'g> Pipelines<'g> {
                     keys.push(k.clone());
                 }
             }
-            let picks = lru_evict(&resident, done, resident_words_budget(), resident_count_budget());
+            let picks = lru_evict(
+                &resident,
+                done,
+                resident_words_budget(),
+                resident_count_budget(),
+            );
             if picks.is_empty() {
                 return;
             }
             for &i in &picks {
                 let k = keys[i].clone();
-                let Some(e) = self.map.remove(&k) else { continue };
+                let Some(e) = self.map.remove(&k) else {
+                    continue;
+                };
                 self.evicted.insert(k.0);
                 if let Outcome::Built(b) = e.outcome {
                     // SAFETY: its last submission has finished (`done_through`); it is in no
@@ -3078,5 +3096,4 @@ mod residency_tests {
         assert!(lru_evict(&e, 100, 30, 2).is_empty());
         assert!(lru_evict(&[], 100, 0, 0).is_empty());
     }
-
 }

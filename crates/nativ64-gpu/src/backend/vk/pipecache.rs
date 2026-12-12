@@ -388,8 +388,15 @@ impl PipelineCache {
             *mapped = None;
             let _ = std::fs::remove_file(file);
         }
-        if mapped.as_ref().is_some_and(|m| !accepted(m.header(), props)) {
-            reject(&file, &mut mapped, "made by another driver or device, or damaged");
+        if mapped
+            .as_ref()
+            .is_some_and(|m| !accepted(m.header(), props))
+        {
+            reject(
+                &file,
+                &mut mapped,
+                "made by another driver or device, or damaged",
+            );
         }
         let create = |m: Option<&MappedFile>| {
             let mut info = vk::PipelineCacheCreateInfo::default();
@@ -562,9 +569,8 @@ mod tests {
         );
         assert_eq!(std::fs::read(&file).unwrap(), [2u8; 10]);
         // over the cap by its size: the data is never written, the last file stays
-        let never = |_: *mut u8, _: usize| -> Result<usize, String> {
-            panic!("wrote an oversized cache")
-        };
+        let never =
+            |_: *mut u8, _: usize| -> Result<usize, String> { panic!("wrote an oversized cache") };
         assert_eq!(write_capped_mapped(&file, 11, 10, never), Ok(None));
         assert_eq!(std::fs::read(&file).unwrap(), [2u8; 10]);
         // grown past the cap between the size and the data
