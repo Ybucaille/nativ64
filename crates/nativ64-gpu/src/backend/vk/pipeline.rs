@@ -318,7 +318,7 @@ fn prefetch_cap() -> usize {
 
 /// Words of in-flight budget one prefetch compile takes: a batch's driver compiles then share
 /// the `CompileBudget` with the slow lane's instead of adding their memory on top of it.
-const PREFETCH_WORDS: usize = 16 * 1024;
+const PREFETCH_WORDS: usize = 8 * 1024;
 
 /// Jobs waiting in the non-giant slow lane above which a burst is underway: the lane then gets
 /// one thread instead of several, so the driver compiles fewer pipelines at once.
@@ -374,7 +374,7 @@ impl CompileBudget {
             std::env::var("NATIV64_COMPILE_WORDS")
                 .ok()
                 .and_then(|v| v.trim().parse().ok())
-                .unwrap_or(64 * 1024)
+                .unwrap_or(16 * 1024)
         })
     }
 
