@@ -65,7 +65,7 @@ use super::{log_once, Gpu};
 use crate::d3d12::descriptor::{view_at, Consumer, View};
 use crate::d3d12::resource::{info_of_checked, take_released, ResourceDesc};
 use crate::fx::{HashMap, HashSet};
-use crate::texture::detile;
+use crate::texture::{detile, detile_slice};
 use ash::{vk, Device};
 use nativ64::api_ms_win_core_memory as table;
 
@@ -1149,24 +1149,28 @@ fn upload(
         let sub = mip + layer * layout.mip_levels;
         let len = slice * depth as usize;
         let out = &mut dst[offset..offset + len * grow];
-        // the mapped staging memory is not read back: the packed texels go through the heap
-        let mut packed = vec![0u8; if emulated && !holes { len } else { 0 }];
-        let into = if emulated && !holes {
-            &mut packed[..]
-        } else {
-            &mut out[..]
-        };
         // an all-holes range reads as zeros and is not read (a read would allocate pool pages):
         // the staging is zeroed straight, no copy of the range is made
         if holes {
             out.fill(0);
-        } else if let Err(err) = detile(layout, 0, sub, t.address, data, into, (row, slice)) {
+        } else if emulated {
+            // the packed texels go through the heap one depth slice at a time, not as a full
+            // copy of the subresource: the mapped staging memory is not read back
+            let mut packed = vec![0u8; slice];
+            for z in 0..depth {
+                if let Err(err) =
+                    detile_slice(layout, 0, sub, t.address, data, &mut packed, row, z)
+                {
+                    log_once(format!("cannot detile {:?}: {err}", t.desc));
+                    tex.ring.rollback(total);
+                    return false;
+                }
+                super::rgb9e5::expand(&packed, &mut out[z as usize * slice * 2..]);
+            }
+        } else if let Err(err) = detile(layout, 0, sub, t.address, data, out, (row, slice)) {
             log_once(format!("cannot detile {:?}: {err}", t.desc));
             tex.ring.rollback(total);
             return false;
-        }
-        if emulated && !holes {
-            super::rgb9e5::expand(&packed, out);
         }
         regions.push(vk::BufferImageCopy {
             buffer_offset: base + offset as u64,

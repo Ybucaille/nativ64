@@ -337,6 +337,46 @@ fn detile_with(
     Ok(())
 }
 
+/// One depth slice `z` of subresource `subresource` (mip + slice * mips) of plane `plane` out of
+/// the tiled memory `tiled` into `linear`, which holds that one slice: rows of `row_pitch`
+/// bytes. Only the texels are written.
+pub fn detile_slice(
+    layout: &Layout,
+    plane: usize,
+    subresource: u32,
+    base: u64,
+    tiled: &[u8],
+    linear: &mut [u8],
+    row_pitch: usize,
+    z: u32,
+) -> Result<(), TileError> {
+    let w = walk(layout, plane, subresource)?;
+    let p = &layout.planes[plane];
+    if (tiled.len() as u64) < p.offset + p.size {
+        return Err(TileError::TiledTooSmall);
+    }
+    if z >= w.depth {
+        return Err(TileError::NoSubresource);
+    }
+    let m = &p.mips[w.mip];
+    let row_bytes = m.width as usize * p.element_bytes as usize;
+    let rows = m.height as usize;
+    if (rows > 1 && row_pitch < row_bytes) || rows * row_pitch > linear.len() {
+        return Err(TileError::LinearTooSmall);
+    }
+    let addr = Addresser::new(layout, plane, w.mip, base)?;
+    let xt = addr.x_table();
+    let job = Job {
+        addr: &addr,
+        xt: &xt,
+        tiled,
+        e: p.element_bytes as usize,
+        row_pitch,
+    };
+    job.run(0, rows, w.layer0 + z, linear);
+    Ok(())
+}
+
 /// Subresources of at least this many bytes are detiled by several threads.
 const PARALLEL_MIN_BYTES: usize = 1 << 20;
 const MAX_THREADS: usize = 8;
@@ -569,6 +609,41 @@ mod tests {
                         src[at..at + bytes],
                         "{d:?}: plane {pi} subresource {sub} slice {z} row {y}"
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn detile_slice_matches_detile_per_depth_slice() {
+        for (d, name) in [
+            (desc(3, (64, 48, 1), 3, 11, 0x100 | 24, 0), "8-bit mips"),
+            (desc(3, (33, 21, 4), 2, 7, 0x100 | 27, 0), "16-bit array"),
+            (desc(4, (40, 30, 6), 1, 5, 0x100 | 24, 0), "8-bit 3D"),
+        ] {
+            let l = Layout::new(&d).unwrap();
+            let p = &l.planes[0];
+            let subs = l.mip_levels * if l.dimension == 4 { 1 } else { l.depth_or_array };
+            let mut tiled = vec![0u8; p.size as usize];
+            for sub in 0..subs {
+                let m = &p.mips[(sub % l.mip_levels) as usize];
+                let depth = if l.dimension != 4 {
+                    1
+                } else if l.thick {
+                    m.depth
+                } else {
+                    (l.depth_or_array >> (sub % l.mip_levels)).max(1)
+                };
+                let row = m.width as usize * p.element_bytes as usize;
+                let slice = row * m.height as usize;
+                let src = pattern(sub, slice * depth as usize);
+                tile(&l, 0, sub, 0, &mut tiled, &src, (row, slice)).unwrap();
+                let mut whole = vec![0u8; src.len()];
+                detile(&l, 0, sub, 0, &tiled, &mut whole, (row, slice)).unwrap();
+                for z in 0..depth {
+                    let mut one = vec![0u8; slice];
+                    detile_slice(&l, 0, sub, 0, &tiled, &mut one, row, z as u32).unwrap();
+                    assert_eq!(one, whole[z as usize * slice..(z as usize + 1) * slice], "{name} sub {sub} slice {z}");
                 }
             }
         }

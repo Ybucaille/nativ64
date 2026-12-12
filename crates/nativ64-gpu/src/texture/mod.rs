@@ -12,4 +12,4 @@ pub mod swizzle_tables;
 pub use equation::{Config, Equation, EquationError, SwizzleMode, SERIES_S, SERIES_X};
 pub use format::{format_info, FormatInfo, Planes};
 pub use layout::{suggest_mode, Layout, LayoutError};
-pub use tile::{detile, tile, Addresser, TileError};
+pub use tile::{detile, detile_slice, tile, Addresser, TileError};
