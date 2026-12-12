@@ -303,16 +303,16 @@ impl Worker {
     }
 }
 
-/// The most threads a prefetch batch may compile on (`NATIV64_PREFETCH_THREADS`, default 2): each
+/// The most threads a prefetch batch may compile on (`NATIV64_PREFETCH_THREADS`, default 1): each
 /// driver compile holds hundreds of MB of host memory, and a batch of the world's first frames
-/// on all cores took the process past its RAM budget.
+/// on several threads at once took the process past its RAM budget.
 fn prefetch_cap() -> usize {
     static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
         std::env::var("NATIV64_PREFETCH_THREADS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
-            .map_or(2, |n| n.max(1))
+            .map_or(1, |n| n.max(1))
     })
 }
 
