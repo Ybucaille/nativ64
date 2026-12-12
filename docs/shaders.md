@@ -210,7 +210,8 @@ and outputs). No jump table.
 node test reads no memory and every ray misses: a box node names no child, any other node is the
 triangle miss. The ray passes run, end on their first node and write their own "nothing hit"
 (unshadowed) values. The instance reads of those walks (`global_load` at computed addresses) are
-never reached and give 0 without touching memory. `NATIV64_TITLE_RT=1` compiles the node test below instead; the translation
+never reached and give 0 without touching memory, and a single-dword header read of a structure
+(`s_load_dword` at a computed address) reads it as empty. `NATIV64_TITLE_RT=1` compiles the node test below instead; the translation
 cache keys on it.
 
 **Ray node test.** `image_bvh_intersect_ray` / `image_bvh64_intersect_ray` are computed in

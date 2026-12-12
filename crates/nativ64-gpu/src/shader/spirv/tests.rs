@@ -11389,17 +11389,18 @@ pub(crate) mod stage {
     fn global_load_of_a_computed_address_translates_only_in_a_walk_with_ray_tracing_off() {
         let load = "global_load_dword v4, v[2:3], off";
         let walk = "image_bvh64_intersect_ray v[20:23], [v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12], s[4:7]";
+        let operands: Vec<String> = (1..13).map(|v| format!("v_mov_b32 v{v}, 0")).collect();
+        let mut prelude = CS_BUFFER.to_vec();
+        prelude.extend(operands.iter().map(String::as_str));
+        // the node test's descriptor
+        prelude.extend([
+            "s_mov_b32 s4, 0",
+            "s_brev_b32 s5, 1",
+            "s_mov_b32 s6, -1",
+            "s_mov_b32 s7, 0x890003ff",
+        ]);
         let refusal = |lines: &[&str], on: bool| {
-            let operands: Vec<String> = (1..13).map(|v| format!("v_mov_b32 v{v}, 0")).collect();
-            let mut all = CS_BUFFER.to_vec();
-            all.extend(operands.iter().map(String::as_str));
-            // the node test's descriptor
-            all.extend([
-                "s_mov_b32 s4, 0",
-                "s_brev_b32 s5, 1",
-                "s_mov_b32 s6, -1",
-                "s_mov_b32 s7, 0x890003ff",
-            ]);
+            let mut all = prelude.clone();
             all.extend(lines);
             let mut c = CsSpec::new(3 << 1, [1, 1, 1]);
             c.constants = Some(3);
@@ -11411,6 +11412,28 @@ pub(crate) mod stage {
         assert!(refusal(&[load], false), "no walk");
         assert!(!refusal(&[walk, load], false), "walk, off");
         assert!(refusal(&[walk, load], true), "walk, on");
+
+        // the structure's header, read through a pointer that was itself loaded
+        let header = [
+            walk,
+            "s_mov_b32 s3, s1",
+            "s_lshr_b64 s[8:9], s[2:3], 3",
+            "s_load_dwordx2 s[2:3], s[8:9], 0x0",
+            "s_load_dword s4, s[2:3], 0x0",
+        ];
+        let reads_memory = |lines: &[&str], on: bool| {
+            let mut all = prelude.clone();
+            all.extend(lines);
+            let mut c = CsSpec::new(3 << 1, [1, 1, 1]);
+            c.constants = Some(3);
+            crate::shader::spirv::emit::TEST_TITLE_RT.set(Some(on));
+            let t = translate_full(&cs_blob(&all, &c), None);
+            crate::shader::spirv::emit::TEST_TITLE_RT.set(None);
+            t.memory_addresses
+        };
+        assert!(reads_memory(&header[1..], false), "no walk");
+        assert!(!reads_memory(&header, false), "walk, off");
+        assert!(reads_memory(&header, true), "walk, on");
     }
 
     /// One ray against hand-built nodes in title memory, addressed with the 64-bit form on a

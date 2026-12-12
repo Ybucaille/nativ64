@@ -70,6 +70,8 @@ pub(in crate::shader::spirv) struct Analysis {
     /// Scalar loads through a root-constant pointer: the user dword whose `table_base`
     /// slot holds its translation.
     pointer_loads: HashMap<(usize, usize), u8>,
+    /// A ray walk's header reads with the title's ray tracing off (`unbuilt_reads`).
+    unbuilt: HashSet<(usize, usize)>,
     pub(in crate::shader::spirv) pointers: Vec<RootPointer>,
     /// The values those loads define: user data, like the user SGPRs.
     spilled: HashSet<Val>,
@@ -129,6 +131,40 @@ fn user_derived_in(
     }
 }
 
+/// Whether the program walks rays while the title's ray tracing is off ([`super::title_rt`]):
+/// nothing built what it walks.
+fn walks_unbuilt(f: &Func) -> bool {
+    !super::title_rt()
+        && f.blocks.iter().any(|b| {
+            b.insts
+                .iter()
+                .any(|i| i.instr.name().starts_with("image_bvh"))
+        })
+}
+
+/// The single-dword raw loads of such a walk at addresses that are not user data: the header
+/// of a structure, read before walking it. Nothing built it, so they read it as empty (0).
+fn unbuilt_reads(f: &Func, a: &Analysis) -> HashSet<(usize, usize)> {
+    if !walks_unbuilt(f) {
+        return HashSet::default();
+    }
+    let device: HashSet<Val> = a.device_words.union(&a.spilled).copied().collect();
+    let mut out = HashSet::default();
+    for (b, blk) in f.blocks.iter().enumerate() {
+        for (k, i) in blk.insts.iter().enumerate() {
+            let raw = i.instr.name() == "s_load_dword"
+                && !a.table_loads.contains_key(&(b, k))
+                && !a.spill_loads.contains_key(&(b, k))
+                && !a.pointer_loads.contains_key(&(b, k));
+            let unproven = |w: &Vec<Src>| !w.iter().all(|s| user_derived(f, &device, *s, 0));
+            if raw && i.srcs.first().is_some_and(unproven) {
+                out.insert((b, k));
+            }
+        }
+    }
+    out
+}
+
 /// Whether the program reads memory through an address that is not user data: a raw scalar
 /// load, or a buffer the code builds (not loaded from a table), whose words are not
 /// user-derived.
@@ -146,6 +182,7 @@ fn reads_memory_addresses(f: &Func, a: &Analysis, code: &super::code_data::CodeV
                     if table_loads.contains_key(&(b, k))
                         || a.spill_loads.contains_key(&(b, k))
                         || a.pointer_loads.contains_key(&(b, k))
+                        || a.unbuilt.contains(&(b, k))
                         // These loads must pass code_load's complete proof before a
                         // module can be returned. They never issue a device-address read.
                         || i.srcs.first().is_some_and(|s| s.iter().any(|s| code.has(*s)))
@@ -1046,6 +1083,7 @@ pub(in crate::shader::spirv) fn analyze(
         spill_loads,
         spilled,
         pointer_loads: HashMap::default(),
+        unbuilt: HashSet::default(),
         pointers: Vec::new(),
         table_loads: HashMap::default(),
         origin: HashMap::default(),
@@ -1124,6 +1162,7 @@ pub(in crate::shader::spirv) fn analyze(
         }
     }
     if a.loaded.is_empty() {
+        a.unbuilt = unbuilt_reads(f, &a);
         a.memory_addresses = reads_memory_addresses(f, &a, code);
         return Ok(a);
     }
@@ -1428,6 +1467,7 @@ pub(in crate::shader::spirv) fn analyze(
             }
         }
     }
+    a.unbuilt = unbuilt_reads(f, &a);
     a.memory_addresses = reads_memory_addresses(f, &a, code);
     Ok(a)
 }
@@ -2746,6 +2786,9 @@ impl<'a> Tr<'a> {
         if c.inst.dsts.len() != n {
             return bad("an SMEM load whose results do not match its width");
         }
+        if self.res().analysis.unbuilt.contains(&(b, k)) {
+            return Ok(Some(vec![Opd::V(self.g.k(0))]));
+        }
         if let Some(load) = self.res().analysis.spill_loads.get(&(b, k)).copied() {
             return self.user_data_load(c, load, n).map(Some);
         }
@@ -2835,8 +2878,7 @@ impl<'a> Tr<'a> {
     /// instances through computed addresses, past a box hit that never happens. Zero, with no
     /// memory read; elsewhere the load stays refused (computed addresses are not translated).
     fn unreached_global_load(&mut self, c: &Ctx<Gen>) -> Option<Vec<Opd<Gen>>> {
-        let walks = |i: &crate::shader::ir::Inst| i.instr.name().starts_with("image_bvh");
-        if super::title_rt() || !self.f.blocks.iter().any(|b| b.insts.iter().any(walks)) {
+        if !walks_unbuilt(self.f) {
             return None;
         }
         let zero = self.g.k(0);
