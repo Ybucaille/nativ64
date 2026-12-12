@@ -760,18 +760,6 @@ impl<'g> Pipelines<'g> {
                 t0.elapsed().as_millis()
             );
         }
-        let stamp = gpu.pipeline_use_stamp();
-        for (job, built) in jobs.iter().zip(built) {
-            let k = key(job.pd, job.rect);
-            if self.evicted.remove(&job.pd.serial) {
-                super::dxrender::stats::add(&super::dxrender::stats::PIPE_REBUILDS, 1);
-            }
-            let o = self.settle(&k, job.pd, job.rect, built);
-            self.map.insert(k, Entry {
-                outcome: o,
-                last_used: stamp,
-            });
-        }
         self.evict(None);
     }
 
