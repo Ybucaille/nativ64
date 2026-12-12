@@ -1164,9 +1164,15 @@ static DRIVER_MODULE_WORDS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(MAX_MODULE_WORDS);
 
 /// Records the module cap of the device in use (`vendor_id` from its properties).
+/// `NATIV64_MODULE_WORDS` can only lower it: a run that must stay inside a memory cap
+/// refuses the giant modules whose driver compile alone would exceed it.
 pub(super) fn set_driver_vendor(vendor_id: u32) {
+    let lowered = std::env::var("NATIV64_MODULE_WORDS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(usize::MAX);
     DRIVER_MODULE_WORDS.store(
-        cap_of_vendor(vendor_id),
+        cap_of_vendor(vendor_id).min(lowered),
         std::sync::atomic::Ordering::Relaxed,
     );
 }
