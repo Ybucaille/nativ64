@@ -572,8 +572,11 @@ impl<'g> Pipelines<'g> {
                 let n = work.size();
                 let lane = usize::from(n > GIANT_WORDS);
                 if self.worker[lane].is_none() {
-                    // the giants get a thread of their own; the rest share the spare cores
-                    let threads = if lane == 1 {
+                    // the giants get a thread of their own; the rest share the spare cores,
+                    // but one while a burst is queuing behind them (each driver compile holds
+                    // hundreds of MB of host memory)
+                    let threads = if lane == 1 || QUEUED[0].load(Ordering::Relaxed) > BURST_BACKLOG
+                    {
                         1
                     } else {
                         parallel::workers().min(4)
@@ -702,7 +705,44 @@ impl<'g> Pipelines<'g> {
         };
         let shared = Mutex::new((bindless, samplers));
         let layouts = layouts_of(&shared);
-        let built = parallel::map(&jobs, workers, |job| compile(gpu, &layouts, job, &[]));
+        let stamp = gpu.pipeline_use_stamp();
+        let take = |job: &Job<'_>| {
+            // a prefetch compile counts against the same in-flight budget as the slow lane's:
+            // the world's first frames queue hundreds of modules and the batch used to add
+            // unbounded driver-compiler memory on top of it
+            let _permit = CompileBudget::acquire(PREFETCH_WORDS);
+            compile(gpu, &layouts, job, &[])
+        };
+        if workers == 1 {
+            // one job at a time, settled as it finishes: each job's translated modules are
+            // freed (or sent to the slow lane) right after its pipeline is made, instead of
+            // the whole batch's buffers being held until the last compile ends
+            for job in &jobs {
+                let built = take(job);
+                let k = key(job.pd, job.rect);
+                if self.evicted.remove(&job.pd.serial) {
+                    super::dxrender::stats::add(&super::dxrender::stats::PIPE_REBUILDS, 1);
+                }
+                let o = self.settle(&k, job.pd, job.rect, built);
+                self.map.insert(k, Entry {
+                    outcome: o,
+                    last_used: stamp,
+                });
+            }
+        } else {
+            let built = parallel::map(&jobs, workers, |job| take(job));
+            for (job, built) in jobs.iter().zip(built) {
+                let k = key(job.pd, job.rect);
+                if self.evicted.remove(&job.pd.serial) {
+                    super::dxrender::stats::add(&super::dxrender::stats::PIPE_REBUILDS, 1);
+                }
+                let o = self.settle(&k, job.pd, job.rect, built);
+                self.map.insert(k, Entry {
+                    outcome: o,
+                    last_used: stamp,
+                });
+            }
+        }
         profile::exec_add(profile::Exec::Pipelines, jobs.len() as u64);
         profile::exec_since(profile::Exec::PipelineNs, t0);
         if t0.elapsed() >= profile::SLOW_EXECUTE {
