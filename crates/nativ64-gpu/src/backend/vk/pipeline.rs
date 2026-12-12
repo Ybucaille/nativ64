@@ -366,7 +366,7 @@ impl CompileBudget {
             std::env::var("NATIV64_COMPILE_WORDS")
                 .ok()
                 .and_then(|v| v.trim().parse().ok())
-                .unwrap_or(128 * 1024)
+                .unwrap_or(64 * 1024)
         })
     }
 
