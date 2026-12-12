@@ -220,6 +220,8 @@ impl Worker {
                                     let job = g.0.swap_remove(at);
                                     QUEUED[0].fetch_sub(1, Ordering::Relaxed);
                                     QUEUED[1].fetch_sub(job.work.size(), Ordering::Relaxed);
+                                    // a sender may be waiting for room in the queue
+                                    queue.wake.notify_all();
                                     break job;
                                 }
                                 g = queue.wake.wait(g).unwrap_or_else(|e| e.into_inner());
@@ -286,10 +288,20 @@ impl Worker {
         })
     }
 
-    /// Queues a job; false when no thread is left to take it.
+    /// Queues a job, waiting while the words already waiting pass the queue budget (the waiting
+    /// modules are host memory too); false when no thread is left to take it.
     fn send(&self, job: Slow) -> bool {
         let mut g = self.queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
         let words = job.work.size();
+        while !g.1
+            && !queue_fits(
+                QUEUED[1].load(Ordering::Relaxed),
+                words,
+                queue_words_budget(),
+            )
+        {
+            g = self.queue.wake.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
         if g.1 {
             return false;
         }
@@ -364,7 +376,7 @@ impl CompileBudget {
             std::env::var("NATIV64_COMPILE_WORDS")
                 .ok()
                 .and_then(|v| v.trim().parse().ok())
-                .unwrap_or(512 * 1024)
+                .unwrap_or(128 * 1024)
         })
     }
 
@@ -816,6 +828,24 @@ fn resident_words_budget() -> usize {
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(4 * 1024 * 1024)
     })
+}
+
+/// The words of modules waiting for a compile thread (`NATIV64_QUEUE_WORDS`, default 2M): each
+/// waiting job holds its SPIR-V in host memory, and a burst of large modules queued in all once
+/// took the process past its RAM budget on top of the in-flight compiles.
+fn queue_words_budget() -> usize {
+    static B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *B.get_or_init(|| {
+        std::env::var("NATIV64_QUEUE_WORDS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(2 << 20)
+    })
+}
+
+/// Whether `words` more may wait in the queue, `queued` already waiting (always when none is).
+fn queue_fits(queued: usize, words: usize, limit: usize) -> bool {
+    queued == 0 || queued.saturating_add(words) <= limit
 }
 
 /// The residency budget in pipelines (`NATIV64_PIPELINE_COUNT`, default 1024).
@@ -3025,5 +3055,17 @@ mod residency_tests {
         let e = r(&[(1, 10), (2, 20)]);
         assert!(lru_evict(&e, 100, 30, 2).is_empty());
         assert!(lru_evict(&[], 100, 0, 0).is_empty());
+    }
+
+    #[test]
+    fn a_module_waits_only_while_the_queue_is_full() {
+        use super::queue_fits;
+        // an empty queue takes anything, even a module bigger than the budget (it runs alone)
+        assert!(queue_fits(0, usize::MAX, 1));
+        // under the budget: accepted
+        assert!(queue_fits(100, 50, 150));
+        // past it: refused until a compile thread takes some
+        assert!(!queue_fits(100, 51, 150));
+        assert!(queue_fits(99, 51, 150));
     }
 }
