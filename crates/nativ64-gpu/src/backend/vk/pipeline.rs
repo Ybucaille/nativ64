@@ -803,9 +803,13 @@ fn lru_evict(
 ) -> Vec<usize> {
     let mut words: usize = resident.iter().map(|r| r.2).sum();
     let mut count = resident.len();
+    // Eligible: strictly older than the newest finished batch. A pipeline looked up while
+    // its batch is being recorded is stamped with the previous batch number, which may
+    // already be done; `<` keeps it (it is in the command buffer being filled) until the
+    // batch it was bound into has finished.
     let mut eligible: Vec<(u64, usize, usize)> = resident
         .iter()
-        .filter(|r| r.1 <= done)
+        .filter(|r| r.1 < done)
         .map(|&(i, last, w)| (last, w, i))
         .collect();
     eligible.sort_by_key(|e| e.0);
@@ -3038,6 +3042,11 @@ mod residency_tests {
         // the finished one is evicted, the in-flight one stays
         let e = r(&[(3, 1000), (10, 1000)]);
         assert_eq!(lru_evict(&e, 5, 0, 0), vec![0]);
+        // one stamped with the newest finished batch is in the batch being recorded: stays
+        let e = r(&[(5, 1000), (10, 1000)]);
+        assert!(lru_evict(&e, 5, 0, 0).is_empty());
+        // once a newer batch has finished, the older one is evicted again
+        assert_eq!(lru_evict(&e, 6, 0, 0), vec![0]);
     }
 
     #[test]
