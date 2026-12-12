@@ -8,8 +8,10 @@
 //! can be evicted: a cache grown past `MAX_BYTES` is not written and the previous file (under the
 //! limit) stays, so later runs still find what it held; a file over the limit is not loaded.
 //! The size is asked of the driver before its data, so an oversized cache is never copied. The
-//! file is written beside itself and renamed over, and only the driver keeps the data: the copy
-//! read from or written to the file is freed at once.
+//! file is written beside itself and renamed over. The driver reads and writes the cache
+//! straight through a file-backed mapping of the file: the copy is page cache (reclaimable
+//! under pressure), never anonymous memory, so a multi-GiB world cache does not push the
+//! run over its RAM cap.
 //!
 //! Where: `$XDG_CACHE_HOME` (default `~/.cache`) `/nativ64/<name>/pipelines.bin`, the name
 //! being `NATIV64_APP_ID` or the title's executable stem.
@@ -17,7 +19,8 @@
 use super::log_once;
 use ash::{vk, Device};
 use std::ffi::OsString;
-use std::io::{self, Write as _};
+use std::io;
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -81,30 +84,76 @@ fn quiet_enough(new: usize, since_last_new: Duration) -> bool {
     new > 0 && since_last_new >= SAVE_QUIET
 }
 
-/// Reads `file` unless it is larger than `cap` bytes, in which case the cache starts empty
-/// (the file stays until a save replaces it).
-fn read_capped(file: &Path, cap: u64) -> io::Result<Vec<u8>> {
-    let len = std::fs::metadata(file)?.len();
-    if len > cap {
-        log_once(format!(
-            "the pipeline cache {} is {} MiB, over the {} MiB limit: not loaded",
-            file.display(),
-            len >> 20,
-            cap >> 20
-        ));
-        return Ok(Vec::new());
-    }
-    std::fs::read(file)
+/// A read-only mapping of a file: the driver reads the cache straight from the page cache,
+/// so loading it costs no anonymous memory.
+struct MappedFile {
+    ptr: *mut libc::c_void,
+    len: usize,
 }
 
-/// Writes the driver's data over `file` when its `size` (asked first) and the data `fetch`
-/// returns fit in `cap` bytes; otherwise `file` is left as it is and nothing is copied (the
-/// data is only fetched once its size fits). Returns the bytes written, `None` if over `cap`.
-fn write_capped(
+impl MappedFile {
+    /// Maps `file` unless it is empty or larger than `cap` bytes, in which case `None` (the
+    /// cache starts empty; the file stays until a save replaces it).
+    fn open(file: &Path, cap: u64) -> io::Result<Option<MappedFile>> {
+        let len = std::fs::metadata(file)?.len();
+        if len == 0 {
+            return Ok(None);
+        }
+        if len > cap {
+            log_once(format!(
+                "the pipeline cache {} is {} MiB, over the {} MiB limit: not loaded",
+                file.display(),
+                len >> 20,
+                cap >> 20
+            ));
+            return Ok(None);
+        }
+        let f = std::fs::File::open(file)?;
+        // SAFETY: a valid fd, a length the file has.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len as usize,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                f.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Some(MappedFile {
+            ptr,
+            len: len as usize,
+        }))
+    }
+
+    /// The first bytes of the mapping, for the header check.
+    fn header(&self) -> &[u8] {
+        let n = self.len.min(32);
+        // SAFETY: the mapping is len bytes, n <= len.
+        unsafe { std::slice::from_raw_parts(self.ptr as *const u8, n) }
+    }
+}
+
+impl Drop for MappedFile {
+    fn drop(&mut self) {
+        // SAFETY: the mapping is ours.
+        unsafe { libc::munmap(self.ptr, self.len) };
+    }
+}
+
+/// Writes the driver's data over `file` when its `size` (asked first) and the length `fill`
+/// returns fit in `cap` bytes; otherwise `file` is left as it is and nothing is written. The
+/// data is serialized by `fill` straight into a shared mapping of the temporary file, so
+/// the copy is page cache, not anonymous memory. Returns the bytes written, `None` if over
+/// `cap`.
+fn write_capped_mapped(
     file: &Path,
     size: usize,
     cap: u64,
-    fetch: impl FnOnce() -> Result<Vec<u8>, String>,
+    fill: impl FnOnce(*mut u8, usize) -> Result<usize, String>,
 ) -> Result<Option<usize>, String> {
     let over = |len: usize| {
         let over = len as u64 > cap;
@@ -118,16 +167,67 @@ fn write_capped(
         }
         over
     };
-    if over(size) {
+    if size == 0 || over(size) {
         return Ok(None);
     }
-    // the cache may have grown since its size was asked
-    let data = fetch()?;
-    if over(data.len()) {
-        return Ok(None);
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    replace(file, &data).map_err(|e| e.to_string())?;
-    Ok(Some(data.len()))
+    let mut tmp = file.as_os_str().to_owned();
+    tmp.push(format!(".{}.tmp", std::process::id()));
+    let tmp = PathBuf::from(tmp);
+    let result = (|| -> Result<Option<usize>, String> {
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)
+            .map_err(|e| e.to_string())?;
+        f.set_len(size as u64).map_err(|e| e.to_string())?;
+        // SAFETY: a valid fd, a length the file was just given.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                f.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error().to_string());
+        }
+        let unmap = || {
+            // SAFETY: the mapping is size bytes.
+            unsafe { libc::munmap(ptr, size) };
+        };
+        // the cache may have grown since its size was asked
+        match fill(ptr as *mut u8, size) {
+            Ok(n) if !over(n) => {
+                // SAFETY: the mapping is size bytes.
+                unsafe { libc::msync(ptr, size, libc::MS_SYNC) };
+                unmap();
+                drop(f);
+                std::fs::rename(&tmp, file).map_err(|e| e.to_string())?;
+                Ok(Some(n))
+            }
+            Ok(n) => {
+                over(n);
+                unmap();
+                Ok(None)
+            }
+            Err(e) => {
+                unmap();
+                Err(e)
+            }
+        }
+    })();
+    if !matches!(result, Ok(Some(_))) {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// Removes the `<file name>.*.tmp` files a run ended by `_exit` or a crash left beside `file`.
@@ -145,26 +245,6 @@ fn remove_stale_tmp(file: &Path) {
             let _ = std::fs::remove_file(e.path());
         }
     }
-}
-
-/// Writes `data` beside `file`, then renames it over.
-fn replace(file: &Path, data: &[u8]) -> io::Result<()> {
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let mut tmp = file.as_os_str().to_owned();
-    tmp.push(format!(".{}.tmp", std::process::id()));
-    let tmp = PathBuf::from(tmp);
-    let written = std::fs::File::create(&tmp)
-        .and_then(|mut f| {
-            f.write_all(data)?;
-            f.sync_all()
-        })
-        .and_then(|()| std::fs::rename(&tmp, file));
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    written
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -213,10 +293,23 @@ impl Shared {
         let result = if asked != vk::Result::SUCCESS {
             Err(format!("vkGetPipelineCacheData: {asked}"))
         } else {
-            write_capped(&self.file, size, MAX_BYTES, || {
-                // SAFETY: as above.
-                unsafe { self.device.get_pipeline_cache_data(self.handle) }
-                    .map_err(|e| format!("vkGetPipelineCacheData: {e}"))
+            let device = self.device.handle();
+            let cache = self.handle;
+            write_capped_mapped(&self.file, size, MAX_BYTES, |ptr, len| {
+                let mut n = len;
+                // SAFETY: as above; the mapping is len bytes, readable and writable.
+                let r = unsafe {
+                    (self.device.fp_v1_0().get_pipeline_cache_data)(
+                        device,
+                        cache,
+                        &mut n,
+                        ptr as *mut libc::c_void,
+                    )
+                };
+                match r {
+                    vk::Result::SUCCESS => Ok(n),
+                    _ => Err(format!("vkGetPipelineCacheData: {r}")),
+                }
             })
         };
         match result {
@@ -278,44 +371,49 @@ impl PipelineCache {
         file: PathBuf,
     ) -> Result<PipelineCache, vk::Result> {
         remove_stale_tmp(&file);
-        let mut data = match read_capped(&file, MAX_BYTES) {
-            Ok(d) => d,
+        let mut mapped = match MappedFile::open(&file, MAX_BYTES) {
+            Ok(m) => m,
             Err(e) => {
                 if e.kind() != io::ErrorKind::NotFound {
                     log_once(format!("the pipeline cache {}: {e}", file.display()));
                 }
-                Vec::new()
+                None
             }
         };
-        let reject = |why: &str| {
+        fn reject(file: &Path, mapped: &mut Option<MappedFile>, why: &str) {
             eprintln!(
                 "nativ64-gpu: pipeline cache {} dropped: {why}",
                 file.display()
             );
-            let _ = std::fs::remove_file(&file);
-        };
-        if !data.is_empty() && !accepted(&data, props) {
-            reject("made by another driver or device, or damaged");
-            data = Vec::new();
+            *mapped = None;
+            let _ = std::fs::remove_file(file);
         }
-        let create = |data: &[u8]| {
-            let info = vk::PipelineCacheCreateInfo::default().initial_data(data);
-            // SAFETY: a valid device; the data outlives the call.
+        if mapped.as_ref().is_some_and(|m| !accepted(m.header(), props)) {
+            reject(&file, &mut mapped, "made by another driver or device, or damaged");
+        }
+        let create = |m: Option<&MappedFile>| {
+            let mut info = vk::PipelineCacheCreateInfo::default();
+            if let Some(m) = m {
+                info.initial_data_size = m.len;
+                info.p_initial_data = m.ptr as *const libc::c_void;
+            }
+            // SAFETY: a valid device; the mapping outlives the call.
             unsafe { device.create_pipeline_cache(&info, None) }
         };
-        let handle = match create(&data) {
+        let handle = match create(mapped.as_ref()) {
             Ok(h) => h,
-            Err(e) if !data.is_empty() => {
-                reject(&format!("vkCreatePipelineCache: {e}"));
-                data = Vec::new();
-                create(&data)?
+            Err(e) if mapped.is_some() => {
+                let why = format!("vkCreatePipelineCache: {e}");
+                reject(&file, &mut mapped, &why);
+                create(None)?
             }
             Err(e) => return Err(e),
         };
+        let loaded = mapped.as_ref().map_or(0, |m| m.len);
         eprintln!(
             "nativ64-gpu: pipeline cache {}: loaded {} KiB",
             file.display(),
-            data.len() >> 10
+            loaded >> 10
         );
         let shared = Arc::new(Shared {
             device: device.clone(),
@@ -339,7 +437,7 @@ impl PipelineCache {
             shared,
             saver,
             #[cfg(test)]
-            loaded: data.len(),
+            loaded,
         })
     }
 
@@ -442,28 +540,46 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("pipelines.bin");
         std::fs::write(&file, [1u8; 10]).unwrap();
-        assert_eq!(read_capped(&file, 10).unwrap().len(), 10);
-        assert!(read_capped(&file, 9).unwrap().is_empty());
+        let m = MappedFile::open(&file, 10).unwrap().unwrap();
+        assert_eq!(m.len, 10);
+        drop(m);
+        assert!(MappedFile::open(&file, 9).unwrap().is_none());
         assert!(
             file.exists(),
             "an oversized file is not loaded, not deleted"
         );
 
-        let data = |n: usize, b: u8| move || Ok::<_, String>(vec![b; n]);
-        assert_eq!(write_capped(&file, 10, 10, data(10, 2)), Ok(Some(10)));
+        let fill = |ret: usize, b: u8| {
+            move |ptr: *mut u8, len: usize| -> Result<usize, String> {
+                // SAFETY: the mapping is len bytes in the test too.
+                unsafe { std::ptr::write_bytes(ptr, b, len) };
+                Ok(ret)
+            }
+        };
+        assert_eq!(
+            write_capped_mapped(&file, 10, 10, fill(10, 2)),
+            Ok(Some(10))
+        );
         assert_eq!(std::fs::read(&file).unwrap(), [2u8; 10]);
-        // over the cap by its size: the data is never fetched, the last file stays
-        let never = || -> Result<Vec<u8>, String> { panic!("fetched an oversized cache") };
-        assert_eq!(write_capped(&file, 11, 10, never), Ok(None));
+        // over the cap by its size: the data is never written, the last file stays
+        let never = |_: *mut u8, _: usize| -> Result<usize, String> {
+            panic!("wrote an oversized cache")
+        };
+        assert_eq!(write_capped_mapped(&file, 11, 10, never), Ok(None));
         assert_eq!(std::fs::read(&file).unwrap(), [2u8; 10]);
         // grown past the cap between the size and the data
-        assert_eq!(write_capped(&file, 10, 10, data(11, 3)), Ok(None));
+        assert_eq!(write_capped_mapped(&file, 10, 10, fill(11, 3)), Ok(None));
         assert_eq!(std::fs::read(&file).unwrap(), [2u8; 10]);
         assert_eq!(
-            write_capped(&file, 1, 10, || Err("lost".into())),
+            write_capped_mapped(&file, 1, 10, |_, _| Err("lost".into())),
             Err("lost".into())
         );
         assert_eq!(std::fs::read(&file).unwrap(), [2u8; 10]);
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            1,
+            "no temporary file is left behind"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
