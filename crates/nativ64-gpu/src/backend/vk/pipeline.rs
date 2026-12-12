@@ -81,6 +81,8 @@ pub struct Built {
     pub topology_type: u32,
     /// The list topology of the pipeline's class (dynamic topologies must stay in it).
     pub topology: vk::PrimitiveTopology,
+    /// SPIR-V words of the pipeline's modules: the residency budget's size proxy.
+    pub words: usize,
 }
 
 pub enum Outcome {
@@ -437,9 +439,16 @@ fn compile_slow(job: &Slow) -> Result<vk::Pipeline, String> {
     }
 }
 
+/// A cached outcome and the batch it was last used in (the LRU stamp).
+struct Entry {
+    outcome: Outcome,
+    /// The batch being recorded when the pipeline was last looked up or built.
+    last_used: u64,
+}
+
 pub struct Pipelines<'g> {
     gpu: &'g Gpu,
-    map: HashMap<Key, Outcome>,
+    map: HashMap<Key, Entry>,
     /// Made on first use: one for the modules up to `GIANT_WORDS`, one for those above, so
     /// that a module the driver takes ten minutes for holds back none of the others.
     worker: [Option<Worker>; 2],
@@ -447,6 +456,8 @@ pub struct Pipelines<'g> {
     async_words: usize,
     /// Milliseconds the replay thread has waited for the slow compiler so far.
     waited: u128,
+    /// Serials evicted by the residency budget (to count their rebuilds).
+    evicted: HashSet<u64>,
 }
 
 impl<'g> Pipelines<'g> {
@@ -467,6 +478,7 @@ impl<'g> Pipelines<'g> {
             worker: [None, None],
             async_words: async_words(),
             waited: 0,
+            evicted: HashSet::default(),
         }
     }
 
@@ -488,7 +500,10 @@ impl<'g> Pipelines<'g> {
                     done.grown >> 10
                 );
             }
-            if !matches!(self.map.get(&done.key), Some(Outcome::Pending(_))) {
+            if !matches!(
+                self.map.get(&done.key).map(|e| &e.outcome),
+                Some(Outcome::Pending(_))
+            ) {
                 // nobody waits for this pipeline: it is ours to destroy
                 if let Ok(p) = done.made {
                     #[cfg(test)]
@@ -503,14 +518,15 @@ impl<'g> Pipelines<'g> {
             let Some(slot) = self.map.get_mut(&done.key) else {
                 continue;
             };
-            let Outcome::Pending(b) = slot else { continue };
-            *slot = match done.made {
+            let Outcome::Pending(b) = &slot.outcome else {
+                continue;
+            };
+            let b = b.clone();
+            slot.last_used = self.gpu.pipeline_use_stamp();
+            slot.outcome = match done.made {
                 Ok(pipeline) => {
                     self.gpu.pipeline_added();
-                    Outcome::Built(Built {
-                        pipeline,
-                        ..b.clone()
-                    })
+                    Outcome::Built(Built { pipeline, ..b })
                 }
                 Err(why) => {
                     log_once(format!("pipeline {serial} is not replayed: {why}"));
@@ -523,12 +539,14 @@ impl<'g> Pipelines<'g> {
     /// Waits, within `wait_ms` and the run's total, for a pipeline the slow compiler has.
     fn wait_for(&mut self, key: &Key) {
         let each = u128::from(wait_ms());
-        if each == 0 || !matches!(self.map.get(key), Some(Outcome::Pending(_))) {
+        if each == 0
+            || !matches!(self.map.get(key).map(|e| &e.outcome), Some(Outcome::Pending(_)))
+        {
             return;
         }
         let _busy = nativ64::stall::busy();
         let t0 = Instant::now();
-        while matches!(self.map.get(key), Some(Outcome::Pending(_)))
+        while matches!(self.map.get(key).map(|e| &e.outcome), Some(Outcome::Pending(_)))
             && t0.elapsed().as_millis() < each
             && self.waited + t0.elapsed().as_millis() < TOTAL_WAIT_MS
         {
@@ -604,6 +622,7 @@ impl<'g> Pipelines<'g> {
         let gpu = self.gpu;
         self.drain();
         let key = (pd.serial, rect, formats.to_vec(), gpu.subgroups.size);
+        let stamp = gpu.pipeline_use_stamp();
         if !self.map.contains_key(&key) {
             // the title waits for this compile (`nativ64::stall`)
             let _busy = nativ64::stall::busy();
@@ -619,11 +638,23 @@ impl<'g> Pipelines<'g> {
             let built = compile(gpu, &layouts_of(&shared), &job, formats);
             profile::exec_add(profile::Exec::Pipelines, 1);
             profile::exec_since(profile::Exec::PipelineNs, t0);
+            if self.evicted.remove(&pd.serial) {
+                super::dxrender::stats::add(&super::dxrender::stats::PIPE_REBUILDS, 1);
+            }
             let o = self.settle(&key, pd, rect, built);
-            self.map.insert(key.clone(), o);
+            self.map.insert(
+                key.clone(),
+                Entry {
+                    outcome: o,
+                    last_used: stamp,
+                },
+            );
             self.wait_for(&key);
+        } else if let Some(e) = self.map.get_mut(&key) {
+            e.last_used = stamp;
         }
-        &self.map[&key]
+        self.evict();
+        &self.map[&key].outcome
     }
 
     /// Builds together, on several threads, those of `wanted` (pipeline, rectangle variant;
@@ -678,18 +709,26 @@ impl<'g> Pipelines<'g> {
                 t0.elapsed().as_millis()
             );
         }
+        let stamp = gpu.pipeline_use_stamp();
         for (job, built) in jobs.iter().zip(built) {
             let k = key(job.pd, job.rect);
+            if self.evicted.remove(&job.pd.serial) {
+                super::dxrender::stats::add(&super::dxrender::stats::PIPE_REBUILDS, 1);
+            }
             let o = self.settle(&k, job.pd, job.rect, built);
-            self.map.insert(k, o);
+            self.map.insert(k, Entry {
+                outcome: o,
+                last_used: stamp,
+            });
         }
+        self.evict();
     }
 
     /// How many pipeline variants were successfully built.
     pub fn built(&self) -> usize {
         self.map
             .values()
-            .filter(|o| matches!(o, Outcome::Built(_)))
+            .filter(|e| matches!(e.outcome, Outcome::Built(_)))
             .count()
     }
 
@@ -698,9 +737,96 @@ impl<'g> Pipelines<'g> {
     pub fn pending(&self) -> usize {
         self.map
             .values()
-            .filter(|o| matches!(o, Outcome::Pending(_)))
+            .filter(|e| matches!(e.outcome, Outcome::Pending(_)))
             .count()
     }
+
+    /// Destroys resident pipelines past the budget, least-recently-used first, but only those
+    /// whose last submission has finished on the GPU: never one still in flight. A destroyed
+    /// pipeline is rebuilt on its next use (the pipeline cache makes that cheap).
+    fn evict(&mut self) {
+        loop {
+            let done = self.gpu.done_through();
+            let mut keys: Vec<Key> = Vec::new();
+            let mut resident: Vec<(usize, u64, usize)> = Vec::new();
+            for (k, e) in self.map.iter() {
+                if let Outcome::Built(b) = &e.outcome {
+                    resident.push((keys.len(), e.last_used, b.words));
+                    keys.push(k.clone());
+                }
+            }
+            let picks = lru_evict(&resident, done, resident_words_budget(), resident_count_budget());
+            if picks.is_empty() {
+                return;
+            }
+            for &i in &picks {
+                let k = keys[i].clone();
+                let Some(e) = self.map.remove(&k) else { continue };
+                self.evicted.insert(k.0);
+                if let Outcome::Built(b) = e.outcome {
+                    // SAFETY: its last submission has finished (`done_through`); it is in no
+                    // command buffer still running.
+                    unsafe { self.gpu.device.destroy_pipeline(b.pipeline, None) };
+                }
+                super::dxrender::stats::add(&super::dxrender::stats::PIPE_EVICTS, 1);
+            }
+        }
+    }
+}
+
+/// Of the resident pipelines `(index, last_used, words)`, the indices to destroy to fit the
+/// budgets: least-recently-used first among those whose last submission has finished
+/// (`last_used <= done`); never one still in flight. Empty when nothing eligible, whatever
+/// the budget.
+fn lru_evict(
+    resident: &[(usize, u64, usize)],
+    done: u64,
+    words_budget: usize,
+    count_budget: usize,
+) -> Vec<usize> {
+    let mut words: usize = resident.iter().map(|r| r.2).sum();
+    let mut count = resident.len();
+    let mut eligible: Vec<(u64, usize, usize)> = resident
+        .iter()
+        .filter(|r| r.1 <= done)
+        .map(|&(i, last, w)| (last, w, i))
+        .collect();
+    eligible.sort_by_key(|e| e.0);
+    let mut picks = Vec::new();
+    for (last, w, i) in eligible {
+        let _ = last;
+        if words <= words_budget && count <= count_budget {
+            break;
+        }
+        picks.push(i);
+        words = words.saturating_sub(w);
+        count -= 1;
+    }
+    picks
+}
+
+/// The residency budget in SPIR-V words (`NATIV64_PIPELINE_WORDS`, default 4M): the driver's
+/// resident memory for pipelines grows with the modules' size, and 2546 never-released
+/// pipelines took it to 7.5G.
+fn resident_words_budget() -> usize {
+    static B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *B.get_or_init(|| {
+        std::env::var("NATIV64_PIPELINE_WORDS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(4 * 1024 * 1024)
+    })
+}
+
+/// The residency budget in pipelines (`NATIV64_PIPELINE_COUNT`, default 1024).
+fn resident_count_budget() -> usize {
+    static B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *B.get_or_init(|| {
+        std::env::var("NATIV64_PIPELINE_COUNT")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(1024)
+    })
 }
 
 impl Drop for Pipelines<'_> {
@@ -724,8 +850,8 @@ impl Drop for Pipelines<'_> {
             }
         }
         self.drain();
-        for o in self.map.values() {
-            if let Outcome::Built(b) = o {
+        for e in self.map.values() {
+            if let Outcome::Built(b) = &e.outcome {
                 // SAFETY: built by us; the queue is idle when the backend drops.
                 unsafe { self.gpu.device.destroy_pipeline(b.pipeline, None) };
             }
@@ -1939,6 +2065,10 @@ fn build(
         blends,
         layout: layouts.layout,
     };
+    let words = gfx.vs.len()
+        + gfx.ps.as_ref().map_or(0, Vec::len)
+        + gfx.gs.as_ref().map_or(0, Vec::len)
+        + gfx.task.as_ref().map_or(0, Vec::len);
     let built = Built {
         pipeline: vk::Pipeline::null(),
         mesh,
@@ -1952,6 +2082,7 @@ fn build(
         strip_cut: fixed.strip_cut != 0,
         topology: topo,
         topology_type: g.topology_type,
+        words,
     };
     if async_all {
         return Ok(Made::Deferred(built, Work::Graphics(Box::new(gfx))));
@@ -2270,6 +2401,7 @@ fn build_compute(
         },
     )?;
     trace::driver(pd, &[("compute", &words)]);
+    let nwords = words.len();
     let mut built = Built {
         pipeline: vk::Pipeline::null(),
         mesh: false,
@@ -2283,6 +2415,7 @@ fn build_compute(
         strip_cut: false,
         topology_type: 0,
         topology: vk::PrimitiveTopology::POINT_LIST,
+        words: nwords,
     };
     let work = Work::Compute {
         words,
@@ -2846,5 +2979,51 @@ mod driver_cap_tests {
         let amd = cap_of_vendor(0x1002);
         assert_eq!(async_cap(amd, MAX_ASYNC_MODULE_WORDS), AMD_MODULE_WORDS);
         assert_eq!(async_cap(amd, 1000), 1000);
+    }
+}
+
+#[cfg(test)]
+mod residency_tests {
+    use super::lru_evict;
+
+    /// `(index, last_used, words)` resident entries.
+    fn r(entries: &[(u64, usize)]) -> Vec<(usize, u64, usize)> {
+        entries
+            .iter()
+            .enumerate()
+            .map(|(i, &(last, w))| (i, last, w))
+            .collect()
+    }
+
+    #[test]
+    fn an_in_flight_pipeline_is_never_evicted() {
+        // over budget, but the only entry is still in flight (last_used > done)
+        let e = r(&[(10, 1000)]);
+        assert!(lru_evict(&e, 5, 0, 0).is_empty());
+        // the finished one is evicted, the in-flight one stays
+        let e = r(&[(3, 1000), (10, 1000)]);
+        assert_eq!(lru_evict(&e, 5, 0, 0), vec![0]);
+    }
+
+    #[test]
+    fn eviction_is_least_recently_used_first_until_the_budget_fits() {
+        let e = r(&[(7, 100), (2, 100), (5, 100), (1, 100)]);
+        // 400 words resident, budget 150: evict stamps 1 and 2 (oldest first), 200 left > 150,
+        // so also stamp 5 -> 100 left; stamp 7 stays.
+        assert_eq!(lru_evict(&e, 100, 150, 1024), vec![3, 1, 2]);
+    }
+
+    #[test]
+    fn the_count_budget_alone_evicts_down_to_it() {
+        let e = r(&[(1, 10), (2, 10), (3, 10)]);
+        assert_eq!(lru_evict(&e, 100, usize::MAX, 1), vec![0, 1]);
+        assert!(lru_evict(&e, 100, usize::MAX, 3).is_empty());
+    }
+
+    #[test]
+    fn nothing_to_evict_when_already_under_budget() {
+        let e = r(&[(1, 10), (2, 20)]);
+        assert!(lru_evict(&e, 100, 30, 2).is_empty());
+        assert!(lru_evict(&[], 100, 0, 0).is_empty());
     }
 }

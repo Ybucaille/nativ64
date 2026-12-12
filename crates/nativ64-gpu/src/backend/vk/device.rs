@@ -169,6 +169,11 @@ pub struct Gpu {
     abandoned: std::sync::atomic::AtomicBool,
     /// Command pool, buffer and fence `submit_once` reuses (created on first use).
     submit: Mutex<Option<SubmitState>>,
+    /// The batch being recorded (`DxRender::batch`): the stamp of a pipeline's last use.
+    pub(super) submit_no: std::sync::atomic::AtomicU64,
+    /// Watermark: every submitted batch numbered up to this one has finished on the GPU
+    /// (batches run in queue order, so a recycled slot's number clears all below it).
+    pub(super) done_no: std::sync::atomic::AtomicU64,
 }
 
 struct SubmitState {
@@ -425,6 +430,41 @@ impl Gpu {
         }
     }
 
+    /// The stamp of the batch being recorded: a pipeline used now belongs to it.
+    pub(super) fn pipeline_use_stamp(&self) -> u64 {
+        self.submit_no
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Records that the batch being recorded is number `n` (`DxRender::batch`).
+    pub(super) fn note_recording(&self, n: u64) {
+        self.submit_no
+            .store(n, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Records that every batch numbered up to `n` has finished (its slot was recycled after
+    /// its fence). Batches run in queue order, so this only ever moves forward.
+    pub(super) fn note_done(&self, n: u64) {
+        use std::sync::atomic::Ordering;
+        let mut cur = self.done_no.load(Ordering::Relaxed);
+        while n > cur {
+            match self.done_no.compare_exchange_weak(
+                cur,
+                n,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(c) => cur = c,
+            }
+        }
+    }
+
+    /// Every batch numbered up to this one has finished on the GPU.
+    pub(super) fn done_through(&self) -> u64 {
+        self.done_no.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Open the best device, honouring the `NATIV64_GPU` environment variable.
     pub fn open() -> Result<Gpu> {
         Gpu::open_with(std::env::var("NATIV64_GPU").ok().as_deref())
@@ -529,6 +569,8 @@ impl Gpu {
                     cache: None,
                     abandoned: std::sync::atomic::AtomicBool::new(false),
                     submit: Mutex::new(None),
+                    submit_no: std::sync::atomic::AtomicU64::new(0),
+                    done_no: std::sync::atomic::AtomicU64::new(0),
                     mem_props,
                     import_align,
                     phys,

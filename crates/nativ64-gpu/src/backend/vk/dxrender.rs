@@ -45,6 +45,10 @@ pub mod stats {
     pub static GPU_NS: AtomicU64 = AtomicU64::new(0);
     /// Render passes begun (each ends with a full barrier).
     pub static PASSES: AtomicU64 = AtomicU64::new(0);
+    /// Resident pipelines destroyed by the residency budget (LRU, finished submissions only).
+    pub static PIPE_EVICTS: AtomicU64 = AtomicU64::new(0);
+    /// Pipelines rebuilt after such an eviction.
+    pub static PIPE_REBUILDS: AtomicU64 = AtomicU64::new(0);
 
     /// Read-backs by call site and resource: count and wait in ns, since `take_sites`.
     static SITES: std::sync::Mutex<Vec<(String, u64, u64)>> = std::sync::Mutex::new(Vec::new());
@@ -70,6 +74,14 @@ pub mod stats {
 
     pub(crate) fn add(c: &AtomicU64, n: u64) {
         c.fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// Pipelines evicted by the residency budget and rebuilt after an eviction, in all.
+    pub fn pipe_residency() -> (u64, u64) {
+        (
+            PIPE_EVICTS.load(Ordering::Relaxed),
+            PIPE_REBUILDS.load(Ordering::Relaxed),
+        )
     }
 
     /// Every counter, in declaration order, reset to zero.
@@ -1301,8 +1313,10 @@ impl DxRender {
             Some(n) => n,
             None => {
                 let mut old = self.inflight.pop_front().unwrap();
+                let no = old.no;
                 // SAFETY: a submitted slot, not recorded into.
                 unsafe { old.recycle(&self.gpu.device) };
+                self.gpu.note_done(no);
                 for r in old.freed.drain(..) {
                     self.statics.release(self.gpu, r);
                 }
@@ -1319,6 +1333,7 @@ impl DxRender {
             self.free.push(done);
         }
         self.batch += 1;
+        self.gpu.note_recording(self.batch);
         self.recording = false;
         self.arena_used = 0;
         self.placed.clear();
@@ -1342,8 +1357,10 @@ impl DxRender {
     fn wait_through(&mut self, n: u64) {
         while self.inflight.front().is_some_and(|f| f.no <= n) {
             let mut f = self.inflight.pop_front().unwrap();
+            let no = f.no;
             // SAFETY: a submitted slot, not recorded into.
             unsafe { f.recycle(&self.gpu.device) };
+            self.gpu.note_done(no);
             for r in f.freed.drain(..) {
                 self.statics.release(self.gpu, r);
             }
