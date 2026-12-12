@@ -2711,6 +2711,9 @@ impl<'a> Tr<'a> {
             Enc::Mimg if c.inst.instr.name().starts_with("image_bvh") => self.image_bvh(c),
             Enc::Mimg => self.image_sample(c),
             Enc::Ds => self.ds(c),
+            Enc::Flat if c.inst.instr.name().starts_with("global_load_dword") => {
+                Ok(self.unreached_global_load(c))
+            }
             _ => Ok(None),
         }
     }
@@ -2826,6 +2829,22 @@ impl<'a> Tr<'a> {
             out.push(Opd::V(self.bda_u32(a)));
         }
         Ok(Some(out))
+    }
+
+    /// `global_load_dword*` of a ray walk with the title's ray tracing off: the walks read their
+    /// instances through computed addresses, past a box hit that never happens. Zero, with no
+    /// memory read; elsewhere the load stays refused (computed addresses are not translated).
+    fn unreached_global_load(&mut self, c: &Ctx<Gen>) -> Option<Vec<Opd<Gen>>> {
+        let walks = |i: &crate::shader::ir::Inst| i.instr.name().starts_with("image_bvh");
+        if super::title_rt() || !self.f.blocks.iter().any(|b| b.insts.iter().any(walks)) {
+            return None;
+        }
+        let zero = self.g.k(0);
+        Some(
+            (0..c.inst.dsts.len())
+                .map(|j| self.lane_result(c, j, zero))
+                .collect(),
+        )
     }
 
     /// The result `new` of a vector instruction: the old value in the lanes that are off.

@@ -11384,6 +11384,35 @@ pub(crate) mod stage {
         cs_blob(&lines, &c)
     }
 
+    /// A computed `global_load` is refused, unless it belongs to a ray walk whose rays all miss.
+    #[test]
+    fn global_load_of_a_computed_address_translates_only_in_a_walk_with_ray_tracing_off() {
+        let load = "global_load_dword v4, v[2:3], off";
+        let walk = "image_bvh64_intersect_ray v[20:23], [v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12], s[4:7]";
+        let refusal = |lines: &[&str], on: bool| {
+            let operands: Vec<String> = (1..13).map(|v| format!("v_mov_b32 v{v}, 0")).collect();
+            let mut all = CS_BUFFER.to_vec();
+            all.extend(operands.iter().map(String::as_str));
+            // the node test's descriptor
+            all.extend([
+                "s_mov_b32 s4, 0",
+                "s_brev_b32 s5, 1",
+                "s_mov_b32 s6, -1",
+                "s_mov_b32 s7, 0x890003ff",
+            ]);
+            all.extend(lines);
+            let mut c = CsSpec::new(3 << 1, [1, 1, 1]);
+            c.constants = Some(3);
+            crate::shader::spirv::emit::TEST_TITLE_RT.set(Some(on));
+            let r = io::translate_stage(&cs_blob(&all, &c), &[], None, 64);
+            crate::shader::spirv::emit::TEST_TITLE_RT.set(None);
+            r.map(|t| validate(&t.words)).is_err()
+        };
+        assert!(refusal(&[load], false), "no walk");
+        assert!(!refusal(&[walk, load], false), "walk, off");
+        assert!(refusal(&[walk, load], true), "walk, on");
+    }
+
     /// One ray against hand-built nodes in title memory, addressed with the 64-bit form on a
     /// descriptor of base 0: the four dwords of each test are the hardware's.
     #[test]

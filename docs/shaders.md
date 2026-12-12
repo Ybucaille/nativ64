@@ -209,7 +209,8 @@ and outputs). No jump table.
 **Title ray tracing off (default).** Nothing builds the title's acceleration structures, so the
 node test reads no memory and every ray misses: a box node names no child, any other node is the
 triangle miss. The ray passes run, end on their first node and write their own "nothing hit"
-(unshadowed) values. `NATIV64_TITLE_RT=1` compiles the node test below instead; the translation
+(unshadowed) values. The instance reads of those walks (`global_load` at computed addresses) are
+never reached and give 0 without touching memory. `NATIV64_TITLE_RT=1` compiles the node test below instead; the translation
 cache keys on it.
 
 **Ray node test.** `image_bvh_intersect_ray` / `image_bvh64_intersect_ray` are computed in
