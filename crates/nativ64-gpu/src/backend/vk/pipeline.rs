@@ -665,7 +665,8 @@ impl<'g> Pipelines<'g> {
         } else if let Some(e) = self.map.get_mut(&key) {
             e.last_used = stamp;
         }
-        self.evict();
+        // the pipeline just looked up is never evicted by its own lookup
+        self.evict(Some(&key));
         &self.map[&key].outcome
     }
 
@@ -733,7 +734,7 @@ impl<'g> Pipelines<'g> {
                 last_used: stamp,
             });
         }
-        self.evict();
+        self.evict(None);
     }
 
     /// How many pipeline variants were successfully built.
@@ -755,13 +756,17 @@ impl<'g> Pipelines<'g> {
 
     /// Destroys resident pipelines past the budget, least-recently-used first, but only those
     /// whose last submission has finished on the GPU: never one still in flight. A destroyed
-    /// pipeline is rebuilt on its next use (the pipeline cache makes that cheap).
-    fn evict(&mut self) {
+    /// pipeline is rebuilt on its next use (the pipeline cache makes that cheap). `protect` is
+    /// the key of the lookup being served: it is never evicted by its own call.
+    fn evict(&mut self, protect: Option<&Key>) {
         loop {
             let done = self.gpu.done_through();
             let mut keys: Vec<Key> = Vec::new();
             let mut resident: Vec<(usize, u64, usize)> = Vec::new();
             for (k, e) in self.map.iter() {
+                if Some(k) == protect {
+                    continue;
+                }
                 if let Outcome::Built(b) = &e.outcome {
                     resident.push((keys.len(), e.last_used, b.words));
                     keys.push(k.clone());
