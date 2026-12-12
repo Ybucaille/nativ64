@@ -2742,3 +2742,32 @@ bf000a36	v_and_b32 v5, 63, v0
 04020387	s_and_b32 s3, s4, s2
 0300024a	v_add_nc_u32 v1, s3, v0
 85870385	s_cselect_b32 s3, 5, 7
+010383be	s_mov_b32 s3, s1
+02838890	s_lshr_b64 s[8:9], s[2:3], 3
+810b85be	s_brev_b32 s5, 1
+ff0387beff030089	s_mov_b32 s7, 0x890003ff
+03038bbe	s_mov_b32 s11, s3
+ff02067e0000c842	v_mov_b32 v3, 0x42c80000
+ff02087e0000803e	v_mov_b32 v4, 0.25
+ff020a7e0000803e	v_mov_b32 v5, 0.25
+f3020c7e	v_mov_b32 v6, -1.0
+ff02147e0000807f	v_mov_b32 v10, 0x7f800000
+ff02167e0000807f	v_mov_b32 v11, 0x7f800000
+8502024a	v_add_nc_u32 v1, 5, v1
+079f9cf10114010002030405060708090a0b0c00	image_bvh64_intersect_ray v[20:23], [v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12], s[4:7]
+000078e000140380	buffer_store_dwordx4 v[20:23], off, s[12:15], 0
+9402024a	v_add_nc_u32 v1, 20, v1
+100078e000140380	buffer_store_dwordx4 v[20:23], off, s[12:15], 0 offset:16
+9802024a	v_add_nc_u32 v1, 24, v1
+200078e000140380	buffer_store_dwordx4 v[20:23], off, s[12:15], 0 offset:32
+9e02024a	v_add_nc_u32 v1, 30, v1
+300078e000140380	buffer_store_dwordx4 v[20:23], off, s[12:15], 0 offset:48
+400078e000140380	buffer_store_dwordx4 v[20:23], off, s[12:15], 0 offset:64
+ff02067e00006040	v_mov_b32 v3, 0x40600000
+500078e000140380	buffer_store_dwordx4 v[20:23], off, s[12:15], 0 offset:80
+f402087e	v_mov_b32 v4, 2.0
+f4020a7e	v_mov_b32 v5, 2.0
+600078e000140380	buffer_store_dwordx4 v[20:23], off, s[12:15], 0 offset:96
+0a021a7e	v_mov_b32 v13, s10
+0b021c7e	v_mov_b32 v14, s11
+700070e000140380	buffer_store_dword v20, off, s[12:15], 0 offset:112

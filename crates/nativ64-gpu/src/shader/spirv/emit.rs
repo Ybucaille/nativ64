@@ -10,6 +10,10 @@
 use crate::fx::HashMap;
 use std::collections::BTreeMap;
 
+mod bvh;
+pub(crate) use bvh::title_rt;
+#[cfg(test)]
+pub(crate) use bvh::TEST_TITLE_RT;
 mod code_data;
 mod cooperative;
 mod mesh;
@@ -923,7 +927,7 @@ type Built = (
 
 /// The full-subgroup width a stage using `LaneUse::Rank` needs (its console wave), else 0.
 pub fn rank_width(f: &Func, s: &Structured) -> u32 {
-    if !s.masks.lanes.values().any(|u| *u == LaneUse::Rank) {
+    if !s.masks.needs_console_wave() {
         0
     } else if f.wave32 {
         32

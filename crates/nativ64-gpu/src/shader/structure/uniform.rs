@@ -246,6 +246,13 @@ fn mask_half_with_scc(
         if !seen.insert(v) {
             return true;
         }
+        // A wave32 program has one dword per mask: a plain number that meets a mask (a phi
+        // arm, an operand of a bitwise operation) is that dword, and lane n's bit of it is
+        // bit n (`bit_src_ok`). There is no other half it could stand for.
+        if f.wave32 && !m.is_mask(v) {
+            *grounded = true;
+            return true;
+        }
         let value = &f.vals[v.0 as usize];
         match value.def {
             ValDef::Arg => {
@@ -308,6 +315,10 @@ fn mask_half_with_scc(
                 for src in i.srcs.iter().filter_map(|d| d.get(half as usize)) {
                     let valid = match src {
                         Src::Const(c) if *c == 0 || *c == u32::MAX => {
+                            *grounded = true;
+                            true
+                        }
+                        Src::Val(x) if f.wave32 && !m.is_mask(*x) => {
                             *grounded = true;
                             true
                         }
@@ -2761,16 +2772,19 @@ pub(super) fn lane_uses(f: &Func, m: &Masks, slots: &HashSet<u16>) -> HashMap<us
                 // Keep quad-local operations supported under lane-wise flow. These
                 // region sets include the join to reject divergent phis; membership
                 // alone does not make a quad source unavailable.
-                if matches!(
-                    u,
-                    LaneUse::RowShift { .. }
-                        | LaneUse::BallotCount
-                        | LaneUse::MaskFirst
-                        | LaneUse::MaskWord { .. }
-                        | LaneUse::MbcntMask { .. }
-                        | LaneUse::Swizzle { .. }
-                        | LaneUse::Gather
-                ) {
+                // In lockstep every invocation is there to rebuild a mask word.
+                if !(m.lockstep && matches!(u, LaneUse::MaskWord { .. }))
+                    && matches!(
+                        u,
+                        LaneUse::RowShift { .. }
+                            | LaneUse::BallotCount
+                            | LaneUse::MaskFirst
+                            | LaneUse::MaskWord { .. }
+                            | LaneUse::MbcntMask { .. }
+                            | LaneUse::Swizzle { .. }
+                            | LaneUse::Gather
+                    )
+                {
                     let (divergent, looping, inside, _) =
                         regions.get_or_insert_with(|| divergent_blocks(f, m));
                     // A swizzle after the join of a lane-wise branch whose EXEC was restored

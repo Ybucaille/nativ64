@@ -18,7 +18,6 @@ use crate::shader::gfx10::{Enc, Operand, Slot};
 use crate::shader::io::{Class, HalfInput, PsAttr, PsVgpr, StageIo, VsAttr};
 use crate::shader::ir::{Reg, Src, ValDef};
 use crate::shader::spirv::alu::{Backend, Ctx, IBin, Unsupported};
-use crate::shader::structure::LaneUse;
 
 /// The root block's user dwords past the first 32 (`user_high`, `backend/vk/rootblock.rs`).
 pub(super) const USER_HIGH_DWORDS: u32 = 30;
@@ -163,9 +162,15 @@ fn writes_memory(i: &crate::shader::gfx10::Instr) -> bool {
                 || name.starts_with("flat_load")
                 || name.starts_with("global_load"))
         }
-        Enc::Mimg => !["image_load", "image_sample", "image_gather4", "image_get_"]
-            .iter()
-            .any(|p| name.starts_with(p)),
+        Enc::Mimg => ![
+            "image_load",
+            "image_sample",
+            "image_gather4",
+            "image_get_",
+            "image_bvh",
+        ]
+        .iter()
+        .any(|p| name.starts_with(p)),
         _ => false,
     }
 }
@@ -748,7 +753,7 @@ impl<'a> Tr<'a> {
                 if n >= c.thread_ids {
                     return unsupported(&format!("entry v{n}"));
                 }
-                if self.s.masks.lanes.values().any(|u| *u == LaneUse::Rank) {
+                if self.s.masks.needs_console_wave() {
                     let mut index = self.console_index();
                     for axis in 0..n {
                         let size = self.g.k(c.group[axis as usize]);

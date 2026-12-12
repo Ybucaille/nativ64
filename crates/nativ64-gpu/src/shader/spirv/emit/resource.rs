@@ -1596,7 +1596,7 @@ impl<'a> Tr<'a> {
         self.g.op(Op::IAdd, t, &[a, b])
     }
 
-    fn add_k64(&mut self, a: u32, k: u64) -> u32 {
+    pub(super) fn add_k64(&mut self, a: u32, k: u64) -> u32 {
         let k = self.k64(k);
         self.add64(a, k)
     }
@@ -1794,7 +1794,7 @@ impl<'a> Tr<'a> {
         Ok(self.g.load(tu, tmp))
     }
 
-    fn and(&mut self, a: u32, b: Option<u32>) -> u32 {
+    pub(super) fn and(&mut self, a: u32, b: Option<u32>) -> u32 {
         match b {
             Some(b) => {
                 let tb = self.g.t_bool();
@@ -1948,7 +1948,7 @@ impl<'a> Tr<'a> {
     /// The high dword of a 48-bit address held in the low 16 bits of `word`, sign-extended from
     /// bit 47 as the hardware does: a driver may place its device addresses in the upper half
     /// (RADV: `0xffff_8000_0000_0000` and up). Bits above 16 of `word` (a stride) are dropped.
-    fn sext48_hi(&mut self, word: u32) -> u32 {
+    pub(super) fn sext48_hi(&mut self, word: u32) -> u32 {
         let (tb, tu) = (self.g.t_bool(), self.g.t_u32());
         let (mask16, fifteen, ones) = (self.g.k(0xffff), self.g.k(15), self.g.k(0xffff_0000));
         let hi = self.g.op(Op::BitwiseAnd, tu, &[word, mask16]);
@@ -2708,6 +2708,7 @@ impl<'a> Tr<'a> {
             Enc::Mimg if c.inst.instr.name().starts_with("image_store") => self.image_store(c),
             Enc::Mimg if c.inst.instr.name().starts_with("image_atomic") => self.image_atomic(c),
             Enc::Mimg if c.inst.instr.name() == "image_get_resinfo" => self.image_resinfo(c),
+            Enc::Mimg if c.inst.instr.name().starts_with("image_bvh") => self.image_bvh(c),
             Enc::Mimg => self.image_sample(c),
             Enc::Ds => self.ds(c),
             _ => Ok(None),
@@ -2828,7 +2829,7 @@ impl<'a> Tr<'a> {
     }
 
     /// The result `new` of a vector instruction: the old value in the lanes that are off.
-    fn lane_result(&mut self, c: &Ctx<Gen>, j: usize, new: u32) -> Opd<Gen> {
+    pub(super) fn lane_result(&mut self, c: &Ctx<Gen>, j: usize, new: u32) -> Opd<Gen> {
         let Some(act) = c.active else {
             return Opd::V(new);
         };

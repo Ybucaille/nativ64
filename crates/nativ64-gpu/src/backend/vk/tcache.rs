@@ -239,6 +239,7 @@ impl KeyBuilder {
         k.bytes(TRANSLATOR.as_bytes());
         k.bytes(entry.as_bytes());
         k.0.extend(FORMAT.to_le_bytes());
+        k.num(u64::from(crate::shader::spirv::emit::title_rt()));
         k
     }
     fn bytes(&mut self, b: &[u8]) -> &mut Self {

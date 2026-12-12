@@ -206,6 +206,19 @@ compared. Its indirect jumps are of two kinds only: 13 compute programs use the 
 vertex programs open with `s_swappc_b64 s[4:5], s[4:5]`, the call to the fetch routine (Inputs
 and outputs). No jump table.
 
+**Title ray tracing off (default).** Nothing builds the title's acceleration structures, so the
+node test reads no memory and every ray misses: a box node names no child, any other node is the
+triangle miss. The ray passes run, end on their first node and write their own "nothing hit"
+(unshadowed) values. `NATIV64_TITLE_RT=1` compiles the node test below instead; the translation
+cache keys on it.
+
+**Ray node test.** `image_bvh_intersect_ray` / `image_bvh64_intersect_ray` are computed in
+SPIR-V (`spirv/emit/bvh.rs`) on the node the program built in its own memory: box nodes of
+16 or 32-bit floats, watertight triangle test, all ones for kinds 6 and 7. A host
+acceleration structure cannot be built from that layout, so no ray query is used. Refused:
+16-bit operands, box growing, the triangle-id return mode, or a descriptor whose flag words
+are not constants.
+
 ## IR
 
 SSA over 32-bit register dwords, one function per program:
@@ -291,6 +304,10 @@ boolean per invocation.
    lanes outside the mask would not change, so each lane can decide alone **[independent]**. A
    branch on a scalar non-mask value is uniform: same in every invocation. A scalar value
    defined in a region some lanes skip and used after the join would diverge: error.
+   **Lockstep.** A wave32 program refused only for reading a mask word under lane-wise flow
+   (a traversal that keeps masks on its stack as numbers) takes every branch wave-wide instead:
+   every invocation runs every scalar instruction, as the console's scalar unit does. It needs
+   a compute group of 32 on a subgroup of 32.
 3. **Guards.** Each vector instruction is guarded by `active` (EXEC's bit). A path-sensitive
    pass removes guards it proves true (after `s_and_saveexec` + `s_cbranch_execz`, the usual
    if-pattern). What stays: ALU writes `v = active ? new : old` (`OpSelect`); stores, atomics,

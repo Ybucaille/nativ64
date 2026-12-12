@@ -11384,6 +11384,146 @@ pub(crate) mod stage {
         cs_blob(&lines, &c)
     }
 
+    /// One ray against hand-built nodes in title memory, addressed with the 64-bit form on a
+    /// descriptor of base 0: the four dwords of each test are the hardware's.
+    #[test]
+    fn dispatch_intersects_rays_with_bvh_box_and_triangle_nodes() {
+        const NONE: u32 = u32::MAX;
+        let mut lines = CS_BUFFER.to_vec();
+        lines.extend([
+            "s_mov_b32 s3, s1",
+            "s_lshr_b64 s[8:9], s[2:3], 3",
+            "s_mov_b32 s4, 0",
+            "s_brev_b32 s5, 1",
+            "s_mov_b32 s6, -1",
+            "s_mov_b32 s7, 0x890003ff",
+            "s_mov_b32 s10, s2",
+            "s_mov_b32 s11, s3",
+            "v_mov_b32 v3, 0x42c80000",
+            "v_mov_b32 v4, 0.25",
+            "v_mov_b32 v5, 0.25",
+            "v_mov_b32 v6, -1.0",
+            "v_mov_b32 v7, 0",
+            "v_mov_b32 v8, 0",
+            "v_mov_b32 v9, 1.0",
+            "v_mov_b32 v10, 0x7f800000",
+            "v_mov_b32 v11, 0x7f800000",
+            "v_mov_b32 v12, 1.0",
+            "v_mov_b32 v1, s8",
+            "v_add_nc_u32 v1, 5, v1",
+            "v_mov_b32 v2, s9",
+            "image_bvh64_intersect_ray v[20:23], [v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12], s[4:7]",
+            "buffer_store_dwordx4 v[20:23], off, s[12:15], 0",
+            "v_mov_b32 v1, s8",
+            "v_add_nc_u32 v1, 20, v1",
+            "v_mov_b32 v2, s9",
+            "image_bvh64_intersect_ray v[20:23], [v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12], s[4:7]",
+            "buffer_store_dwordx4 v[20:23], off, s[12:15], 0 offset:16",
+            "v_mov_b32 v1, s8",
+            "v_add_nc_u32 v1, 24, v1",
+            "v_mov_b32 v2, s9",
+            "image_bvh64_intersect_ray v[20:23], [v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12], s[4:7]",
+            "buffer_store_dwordx4 v[20:23], off, s[12:15], 0 offset:32",
+            "v_mov_b32 v1, s8",
+            "v_add_nc_u32 v1, 30, v1",
+            "v_mov_b32 v2, s9",
+            "image_bvh64_intersect_ray v[20:23], [v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12], s[4:7]",
+            "buffer_store_dwordx4 v[20:23], off, s[12:15], 0 offset:48",
+            "s_mov_b32 s5, 0",
+            "v_mov_b32 v1, s8",
+            "v_add_nc_u32 v1, 5, v1",
+            "v_mov_b32 v2, s9",
+            "image_bvh64_intersect_ray v[20:23], [v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12], s[4:7]",
+            "buffer_store_dwordx4 v[20:23], off, s[12:15], 0 offset:64",
+            "v_mov_b32 v3, 0x40600000",
+            "v_mov_b32 v1, s8",
+            "v_add_nc_u32 v1, 5, v1",
+            "v_mov_b32 v2, s9",
+            "image_bvh64_intersect_ray v[20:23], [v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12], s[4:7]",
+            "buffer_store_dwordx4 v[20:23], off, s[12:15], 0 offset:80",
+            "v_mov_b32 v4, 2.0",
+            "v_mov_b32 v5, 2.0",
+            "v_mov_b32 v1, s8",
+            "v_add_nc_u32 v1, 24, v1",
+            "v_mov_b32 v2, s9",
+            "image_bvh64_intersect_ray v[20:23], [v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12], s[4:7]",
+            "buffer_store_dwordx4 v[20:23], off, s[12:15], 0 offset:96",
+        ]);
+        let mut c = CsSpec::new(3 << 1, [1, 1, 1]);
+        c.constants = Some(3);
+        let translate = |on: bool| {
+            crate::shader::spirv::emit::TEST_TITLE_RT.set(Some(on));
+            let t = translate_full(&cs_blob(&lines, &c), None);
+            crate::shader::spirv::emit::TEST_TITLE_RT.set(None);
+            t
+        };
+        let (t, off) = (translate(true), translate(false));
+        let Some(g) = device() else { return };
+        let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        // the boxes: z 5..6, z 2..3, one the ray passes, and one with no child
+        let boxes: [[f32; 6]; 4] = [
+            [0.0, 0.0, 5.0, 1.0, 1.0, 6.0],
+            [0.0, 0.0, 2.0, 1.0, 1.0, 3.0],
+            [5.0, 0.0, 0.0, 6.0, 1.0, 6.0],
+            [0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        ];
+        let mut node = vec![0u32; 64];
+        for at in [0, 32] {
+            node[at..at + 4].copy_from_slice(&[0x10, 0x18, 0x20, NONE]);
+        }
+        let half = |x: f32| match x as u32 {
+            0 => 0u32,
+            1 => 0x3c00,
+            2 => 0x4000,
+            3 => 0x4200,
+            5 => 0x4500,
+            _ => 0x4600,
+        };
+        for (n, v) in boxes.iter().flatten().enumerate() {
+            node[4 + n] = v.to_bits();
+            node[36 + n / 2] |= half(*v) << (16 * (n % 2));
+        }
+        // triangle node: vertices (0,0,0) (1,0,0) (0,1,0) (1,1,0), I on vertex 1, J on 2
+        let vertices: [f32; 12] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0];
+        for (n, v) in vertices.iter().enumerate() {
+            node[48 + n] = v.to_bits();
+        }
+        node[63] = 9;
+
+        let (missed, _) = g
+            .run_stage(&off.words, [1, 1, 1], &[], &[(2, node.clone())], &[], 64)
+            .unwrap();
+        let (out, _) = g
+            .run_stage(&t.words, [1, 1, 1], &[], &[(2, node)], &[], 64)
+            .unwrap();
+        let f = f32::to_bits;
+        let want: [(&str, [u32; 4]); 7] = [
+            ("box32 sorted", [0x18, 0x10, NONE, NONE]),
+            ("box16 sorted", [0x18, 0x10, NONE, NONE]),
+            ("triangle hit", [f(-1.0), f(-1.0), f(-0.25), f(-0.25)]),
+            ("instance", [NONE; 4]),
+            ("box32 unsorted", [0x10, 0x18, NONE, NONE]),
+            ("short extent", [NONE, 0x18, NONE, NONE]),
+            ("triangle miss", [f(f32::INFINITY), f(1.0), 0, 0]),
+        ];
+        for (k, (what, w)) in want.iter().enumerate() {
+            assert_eq!(&out[4 * k..4 * k + 4], w, "{what}");
+        }
+
+        // with the title's ray tracing off every ray misses, whatever the nodes hold
+        let miss = [f(f32::INFINITY), f(1.0), 0, 0];
+        for (k, (what, _)) in want.iter().enumerate() {
+            // a box node names no child; a triangle or instance node is the triangle miss
+            let w = if what.starts_with("box") || *what == "short extent" {
+                [NONE; 4]
+            } else {
+                miss
+            };
+            assert_eq!(&missed[4 * k..4 * k + 4], &w, "off: {what}");
+        }
+    }
+
     #[test]
     fn lds_32_bit_masked_and_out_of_bounds_atomics_validate() {
         for wide in [false, true] {

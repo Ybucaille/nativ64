@@ -1070,11 +1070,7 @@ pub fn refuse_wave(
             op: format!("ds_swizzle_b32 across quads needs subgroups of at least 32 lanes, got {subgroup_size}"),
         }));
     }
-    if st
-        .masks
-        .lanes
-        .values()
-        .any(|u| *u == structure::LaneUse::Rank)
+    if st.masks.needs_console_wave()
         && (host_composed || subgroup_size != if func.wave32 { 32 } else { 64 })
     {
         return Err(SpirvError::Unsupported(spirv::Unsupported {
@@ -1154,11 +1150,16 @@ pub fn refuse_stage_wave(
         StageData::Mesh(m) => u32::from(m.group_lanes) % 64 != 0,
         _ => false,
     };
-    if st
-        .masks
-        .lanes
-        .values()
-        .any(|u| *u == structure::LaneUse::Rank)
+    // lockstep: one wave per group, so that the group's barriers sit in uniform flow
+    if st.masks.lockstep
+        && !matches!(&rec.data, StageData::Compute(c) if c.group.iter().product::<u32>() == 32)
+    {
+        return Err(SpirvError::Unsupported(spirv::Unsupported {
+            chunk: 7,
+            op: "wave-wide control flow needs a compute group of one wave".to_string(),
+        }));
+    }
+    if st.masks.needs_console_wave()
         && !matches!(&rec.data, StageData::Compute(c) if c.group.iter().product::<u32>() % if func.wave32 { 32 } else { 64 } == 0)
     {
         // The stage declares its local size as (X*Y*Z, 1, 1) and rebuilds the logical thread

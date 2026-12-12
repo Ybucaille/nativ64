@@ -244,6 +244,10 @@ fn lane_equal_values(f: &Func, s: &Structured) -> Vec<bool> {
 /// Start optimistically so constant-initialized scalar loop counters can be proved by
 /// induction. Remove varying values and the regions their branches control to a fixpoint.
 pub fn workgroup_flow(f: &Func, s: &Structured) -> Vec<bool> {
+    // lockstep: the group is one wave and one subgroup, and it takes every branch together
+    if s.masks.lockstep {
+        return vec![true; f.blocks.len()];
+    }
     workgroup_uniform(f, s).0
 }
 

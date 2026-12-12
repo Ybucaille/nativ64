@@ -261,6 +261,9 @@ pub struct Masks {
     pub exec_class: HashMap<Val, uniform::ExecClass>,
     /// The program has an `s_wqm`: its EXEC may hold helper lanes.
     pub has_wqm: bool,
+    /// Every branch is taken by the whole wave (`lockstep_masks`): no lane leaves the others,
+    /// so mask words can be rebuilt anywhere.
+    pub lockstep: bool,
 }
 
 impl Masks {
@@ -271,6 +274,11 @@ impl Masks {
             _ => None,
         }
         .unwrap_or(uniform::ExecClass::Unknown)
+    }
+
+    /// The program needs one console wave per host subgroup and whole waves per group.
+    pub fn needs_console_wave(&self) -> bool {
+        self.lockstep || self.lanes.values().any(|u| *u == LaneUse::Rank)
     }
 
     pub fn is_mask(&self, v: Val) -> bool {
@@ -320,11 +328,31 @@ pub fn type_masks(f: &Func) -> Masks {
         let m = type_masks_numeric(f, &seeds);
         let more = m.slot_masks.clone();
         if more == seeds {
-            return m;
+            return lockstep_masks(f, m);
         }
         seeds = more;
     }
-    type_masks_numeric(f, &HashSet::default())
+    lockstep_masks(f, type_masks_numeric(f, &HashSet::default()))
+}
+
+/// A wave32 program whose lane-wise lowering refuses a mask read is typed again as one that
+/// runs in lockstep: every branch is wave-wide (`structure`), so every invocation runs every
+/// scalar instruction, as the console's one scalar unit does, and the vector instructions keep
+/// their EXEC guard. The stage gate then asks for one console wave per host subgroup and group
+/// (`Masks::needs_console_wave`). Kept only when nothing is left crossing lanes.
+fn lockstep_masks(f: &Func, m: Masks) -> Masks {
+    if !f.wave32 || m.cross_lane.is_empty() {
+        return m;
+    }
+    let mut all = m.clone();
+    all.lockstep = true;
+    all.cross_lane.clear();
+    classify_lanes(f, &mut all);
+    if all.cross_lane.is_empty() {
+        all
+    } else {
+        m
+    }
 }
 
 /// `type_masks_with`, then again with the scalar selects of 0 / -1 on a plain scalar compare
@@ -577,21 +605,29 @@ fn type_masks_with(f: &Func, seeds: &HashSet<Val>, numeric: &HashSet<usize>) -> 
     (m.slots, m.slot_masks) = uniform::slot_vgprs(f, &m, &spans);
     let sections = wave::sections(f, &spans, &m.slots);
     m.uniform_vals = uniform::uniform_vals(f, &m, &sections);
-    m.lanes = uniform::lane_uses(f, &m, &m.slots);
+    classify_lanes(f, &mut m);
+    m
+}
+
+/// Fills `m.lanes` and `m.cross_lane`.
+fn classify_lanes(f: &Func, m: &mut Masks) {
+    let spans = wave::spans(f);
+    let sections = wave::sections(f, &spans, &m.slots);
+    m.lanes = uniform::lane_uses(f, m, &m.slots);
     // a whole-wave section the simulation understands replaces what the instructions in it
     // were taken for one by one
     m.lanes.extend(sections);
     for blk in &f.blocks {
         for inst in &blk.insts {
-            if !f.wave32 && uniform::incoherent_mask_read(f, &m, inst) {
+            if !f.wave32 && uniform::incoherent_mask_read(f, m, inst) {
                 m.cross_lane.push(CrossLane {
                     at: inst.instr.at,
                     name: format!("{} (incoherent wave64 mask pair)", inst.instr.name()),
                 });
-            } else if let Some(name) = cross_lane_use(&m, inst) {
+            } else if let Some(name) = cross_lane_use(m, inst) {
                 m.cross_lane.push(CrossLane {
                     at: inst.instr.at,
-                    name: uniform::mask_use_refusal(f, &m, inst).unwrap_or(name),
+                    name: uniform::mask_use_refusal(f, m, inst).unwrap_or(name),
                 });
             }
         }
@@ -613,7 +649,7 @@ fn type_masks_with(f: &Func, seeds: &HashSet<Val>, numeric: &HashSet<usize>) -> 
                     words
                 };
                 if tested.iter().any(|s| m.is_mask_src(s))
-                    && !uniform::coherent_mask_words(f, &m, &tested)
+                    && !uniform::coherent_mask_words(f, m, &tested)
                 {
                     m.cross_lane.push(CrossLane {
                         at: blk.at,
@@ -623,7 +659,6 @@ fn type_masks_with(f: &Func, seeds: &HashSet<Val>, numeric: &HashSet<usize>) -> 
             }
         }
     }
-    m
 }
 
 /// Fills `m.uniform`. Definitions dominate uses, so one pass in reverse post-order suffices;
@@ -2647,8 +2682,8 @@ pub fn structure_with(f: &Func, allow_cross_lane: bool) -> Result<Structured, St
         })
         .collect();
     divergent_scalar(f, &masks, &mut branches)?;
-    if masks.lanes.values().any(|u| *u == LaneUse::Rank) {
-        // Rank needs every EXEC bit, including lanes a scalar VCC branch would otherwise
+    if masks.needs_console_wave() {
+        // Lockstep, and Rank needs every EXEC bit, including lanes a scalar VCC branch would otherwise
         // skip in the lane-wise lowering. The launch gate makes one subgroup one wave.
         for branch in &mut branches {
             if let Some(BranchKind::Lane(t)) = branch {
