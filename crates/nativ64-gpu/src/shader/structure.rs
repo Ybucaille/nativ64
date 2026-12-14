@@ -1162,10 +1162,10 @@ fn wide_blocker(
                                     }
                                     _ => true,
                                 }))
-                            // the first lane of a mask made of the lanes' own bits: the console
-                            // wave's mask is exchanged by every invocation of the workgroup
+                            // the first lane, or a rank, in a mask made of the lanes' own bits:
+                            // the extra invocations add no bit to the console wave's mask
                             || (elect_ok
-                                && *u == LaneUse::ExecFirst
+                                && matches!(u, LaneUse::ExecFirst | LaneUse::ExecMbcnt { .. })
                                 && i.srcs[0].iter().all(|w| match w {
                                     Src::Val(v) => own_bit(f, s, region, *v, &mut Vec::new()),
                                     _ => true,
@@ -1247,6 +1247,18 @@ fn own_bit(f: &Func, s: &Structured, region: &[BlockId], v: Val, seen: &mut Vec<
                 return true;
             }
             let i = &f.blocks[block].insts[index];
+            // A compare writes `EXEC && result`: its mask and EXEC bits are the console's
+            // wherever the EXEC it ran under was.
+            if i.instr.name().starts_with("v_cmp") {
+                return i
+                    .imps
+                    .iter()
+                    .filter(|(r, _)| matches!(r, Reg::ExecLo | Reg::ExecHi))
+                    .all(|(_, a)| match a {
+                        Src::Val(a) => own_bit(f, s, region, *a, seen),
+                        _ => true,
+                    });
+            }
             if is_vector(&i.instr) {
                 // A compare writes the invocation's own bit (0 where EXEC leaves it out, the
                 // guard of a vector instruction), so its mask is made of the lanes' own bits

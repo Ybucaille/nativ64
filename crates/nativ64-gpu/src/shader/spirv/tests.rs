@@ -10140,11 +10140,14 @@ pub(crate) mod stage {
         // the mask was fixed before the region: every invocation counts its own bit
         let t = io::translate_stage_on(&region(&[]), &[], None, 64, Host::default()).unwrap();
         validate(&t.words);
-        // rebuilt inside the region, each invocation's bit is its own compare under its own
-        // EXEC bit: still the console's mask
+        // a mask rebuilt by a compare inside the region is `EXEC && result`: the invocations
+        // the quads add have EXEC clear and add no bit
         let p = region(&["[w64] v_cmp_eq_u32 vcc, 0, v0"]);
-        let t = io::translate_stage_on(&p, &[], None, 64, Host::default()).unwrap();
-        validate(&t.words);
+        validate(
+            &io::translate_stage_on(&p, &[], None, 64, Host::default())
+                .unwrap()
+                .words,
+        );
     }
 
     #[test]
@@ -10498,9 +10501,8 @@ pub(crate) mod stage {
             "[w64] s_and_saveexec_b64 s[16:17], s[20:21]",
             "s_cbranch_execz 3",
             SAMPLE_2D,
-            "[w64] v_cmp_eq_u32 vcc, 0, v0",
             "[w64] s_mov_b64 exec, s[16:17]",
-            "[w64] s_bcnt1_i32_b64 s20, vcc",
+            "[w64] s_bcnt1_i32_b64 s20, exec",
             "ds_write_b32 v1, v2",
             "[w64] s_mov_b64 exec, s[10:11]",
         ]);
@@ -10529,6 +10531,26 @@ pub(crate) mod stage {
             let want = if lane < 20 { 11 } else { 7 };
             assert_eq!(*got, want, "lane {lane}");
         }
+    }
+
+    #[test]
+    fn a_rank_after_a_compare_keeps_a_derivative_branch_subgroup_wide() {
+        use crate::shader::spirv::Host;
+        // the mask is `EXEC && compare` inside the region: every invocation holds its own
+        // console bit, so the ones the quads add are not counted
+        let lines = [
+            "[w64] v_cmp_eq_u32 vcc, 0, v0",
+            "[w64] s_and_saveexec_b64 s[10:11], vcc",
+            "s_cbranch_execz 6",
+            SAMPLE_2D,
+            "[w64] v_cmpx_gt_u32 8, v0",
+            "[w64] s_and_b64 s[0:1], s[10:11], exec",
+            "[w64] v_mbcnt_lo_u32_b32 v9, s0, 0",
+            "[w64] s_mov_b64 exec, s[10:11]",
+        ];
+        let p = cs_implicit_sample([4, 4, 1], &lines);
+        let t = io::translate_stage_on(&p, &[], None, 64, Host::default()).unwrap();
+        validate(&t.words);
     }
 
     #[test]
