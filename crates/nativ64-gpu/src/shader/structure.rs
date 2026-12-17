@@ -618,6 +618,66 @@ fn type_masks_with(f: &Func, seeds: &HashSet<Val>, numeric: &HashSet<usize>) -> 
     m
 }
 
+/// The values something reads: an instruction (explicitly or implicitly, EXEC included), a
+/// branch condition, or a phi whose own value is read. Every instruction that depends on EXEC
+/// lists it among its implicit reads, so an EXEC value outside this set is never observed.
+fn observed_vals(f: &Func) -> HashSet<Val> {
+    let mut seen = HashSet::default();
+    let mut work: Vec<Val> = Vec::new();
+    let read = |s: &Src, work: &mut Vec<Val>| {
+        if let Src::Val(v) = s {
+            work.push(*v);
+        }
+    };
+    for blk in &f.blocks {
+        for inst in &blk.insts {
+            inst.srcs.iter().flatten().for_each(|s| read(s, &mut work));
+            inst.imps.iter().for_each(|(_, s)| read(s, &mut work));
+        }
+        if let Term::Branch { cond, .. } = &blk.term {
+            cond.iter().for_each(|(_, s)| read(s, &mut work));
+        }
+    }
+    let phi_of: HashMap<Val, (BlockId, usize)> = f
+        .blocks
+        .iter()
+        .enumerate()
+        .flat_map(|(b, blk)| {
+            blk.phis
+                .iter()
+                .enumerate()
+                .map(move |(k, p)| (p.dst, (b, k)))
+        })
+        .collect();
+    while let Some(v) = work.pop() {
+        if !seen.insert(v) {
+            continue;
+        }
+        if let Some(&(b, k)) = phi_of.get(&v) {
+            for (_, s) in &f.blocks[b].phis[k].args {
+                if let Src::Val(a) = s {
+                    work.push(*a);
+                }
+            }
+        }
+    }
+    seen
+}
+
+/// A scalar write of EXEC (and SCC) that nothing reads before EXEC is written again: its
+/// mask selects no lane for any instruction, so whether its two words form one wave64 mask
+/// does not matter. The compiler emits one where an empty `if` and an empty `else` both
+/// jump to the join that restores a saved EXEC, then reloads an outer one before any vector
+/// work: on that path the restored pair was never written.
+fn unobserved_exec_write(inst: &Inst, observed: &HashSet<Val>) -> bool {
+    inst.instr.name().starts_with("s_")
+        && inst.dsts.iter().any(|(r, _)| is_exec(*r))
+        && inst
+            .dsts
+            .iter()
+            .all(|&(r, v)| (is_exec(r) || r == Reg::Scc) && !observed.contains(&v))
+}
+
 /// Fills `m.lanes` and `m.cross_lane`.
 fn classify_lanes(f: &Func, m: &mut Masks) {
     let spans = wave::spans(f);
@@ -626,9 +686,13 @@ fn classify_lanes(f: &Func, m: &mut Masks) {
     // a whole-wave section the simulation understands replaces what the instructions in it
     // were taken for one by one
     m.lanes.extend(sections);
+    let observed = observed_vals(f);
     for blk in &f.blocks {
         for inst in &blk.insts {
-            if !f.wave32 && uniform::incoherent_mask_read(f, m, inst) {
+            if !f.wave32
+                && !unobserved_exec_write(inst, &observed)
+                && uniform::incoherent_mask_read(f, m, inst)
+            {
                 m.cross_lane.push(CrossLane {
                     at: inst.instr.at,
                     name: format!("{} (incoherent wave64 mask pair)", inst.instr.name()),

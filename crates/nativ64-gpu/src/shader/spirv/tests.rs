@@ -5088,8 +5088,12 @@ fn mask_ops_in_wave32_and_wave64() {
             (bits(0b110, 0), &[(EXEC, 0), (SCC, 0)][..]),
         ],
     );
-    assert!(first_cross_lane(&["[w64] s_and_b64 exec, exec, s[0:1]"])
-        .contains("incoherent wave64 mask pair"));
+    // (the vector move reads that EXEC: one nothing reads is not refused)
+    assert!(first_cross_lane(&[
+        "[w64] s_and_b64 exec, exec, s[0:1]",
+        "[w64] v_mov_b32 v1, s8"
+    ])
+    .contains("incoherent wave64 mask pair"));
     let cmp = "[w64] v_cmp_lt_f32 vcc, v0, v1";
     check(
         &[cmp, "[w64] s_and_b64 s[2:3], exec, vcc"],

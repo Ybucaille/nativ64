@@ -203,6 +203,35 @@ fn a_loop_with_two_entries_gets_a_dispatch_header() {
 }
 
 #[test]
+fn exec_write_nothing_reads_needs_no_mask_pair() {
+    // v_cmp_lt_f32 vcc, v0, v1 ; s_mov_b32 s3, vcc_hi ; s_mov_b32 s2, s8 ;
+    // s_mov_b64 s[4:5], exec ; s_mov_b64 exec, s[2:3] ; s_mov_b64 exec, s[4:5] ;
+    // v_mov_b32 v0, 0 ; s_endpgm: s[2:3] pairs a mask word with a scalar, but the EXEC it
+    // makes is replaced before any instruction reads it
+    let head = [0x7c020300, 0xbe83036b, 0xbe820308, 0xbe84047e, 0xbefe0402];
+    let tail = [0x7e000280, 0xbf810000];
+    let f = func(&[&head[..], &[0xbefe0404], &tail].concat());
+    let m = type_masks(&f);
+    assert!(m.cross_lane.is_empty(), "{:?}", m.cross_lane);
+    assert!(structure(&f).is_ok());
+    // without the restore the vector move runs under that EXEC: still refused
+    let f = func(&[&head[..], &tail].concat());
+    let m = type_masks(&f);
+    let named: Vec<_> = m
+        .cross_lane
+        .iter()
+        .map(|c| (c.at, c.name.as_str()))
+        .collect();
+    assert_eq!(
+        named,
+        [
+            (16, "s_mov_b64 (incoherent wave64 mask pair)"),
+            (20, "v_mov_b32 (incoherent wave64 mask pair)")
+        ]
+    );
+}
+
+#[test]
 fn cross_lane_use_names_the_instruction() {
     // v_cmp_lt_f32 vcc ; s_bcnt1_i32_b64 s0, vcc ; v_readlane_b32 s1, v0, s8 ; s_endpgm
     // (the count of a mask is a ballot and the readlane of a lane-wise value at a lane a
