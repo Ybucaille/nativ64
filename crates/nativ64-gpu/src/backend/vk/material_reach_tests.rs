@@ -219,6 +219,31 @@ fn caps_cycles_and_unknown_nodes_are_reported() {
 }
 
 #[test]
+fn the_inputs_of_an_evaluation_change_with_what_it_reads() {
+    let recipes = std::sync::Arc::new(window_recipes());
+    let heaps = [Heap::new(HEAP, SLOTS)];
+    let key = |a: &RootArgs| {
+        let mut key = Vec::new();
+        inputs(
+            &recipes,
+            &Draw {
+                args: a,
+                heaps: &heaps,
+            },
+            &mut key,
+        );
+        key
+    };
+    let a = args(0);
+    let mut other = args(0);
+    // a constant the recipe does not read
+    other.constants.get_mut(&4).unwrap()[0] ^= 1;
+    assert_eq!(key(&a), key(&other));
+    other.constants.get_mut(&4).unwrap()[1] += 32;
+    assert_ne!(key(&a), key(&other));
+}
+
+#[test]
 fn candidates_are_those_of_the_execute_then_those_of_the_last_frames() {
     let mut plan = Plan::default();
     let execute = |plan: &mut Plan, of: &[u32], frame| {

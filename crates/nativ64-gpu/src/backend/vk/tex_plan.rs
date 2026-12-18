@@ -389,6 +389,36 @@ impl<W: World> Eval<'_, W> {
     }
 }
 
+/// What an evaluation of `recipes` reads of the draw: two draws with the same key reach the
+/// same views (the title's memory does not change under the scan of an execute).
+fn inputs(recipes: &Arc<Recipes>, draw: &Draw, key: &mut Vec<u64>) {
+    key.clear();
+    key.push(Arc::as_ptr(recipes) as u64);
+    key.push(draw.heaps.first().map_or(0, |h| h.start()));
+    let table = |d: &Descriptor, key: &mut Vec<u64>| {
+        if let Descriptor::Table { param, .. } = d {
+            key.push(draw.args.tables.get(param).copied().unwrap_or(0));
+        }
+    };
+    for node in &recipes.nodes {
+        match node {
+            Node::RootConstant { param, dword } => {
+                let v = draw.args.constants.get(param);
+                let v = v.and_then(|c| c.get(*dword as usize));
+                key.push(v.map_or(u64::MAX, |&v| u64::from(v)));
+            }
+            Node::Load { buffer, .. } => match buffer {
+                Buffer::View(d) => table(d, key),
+                Buffer::Root { param } => {
+                    key.push(draw.args.views.get(param).copied().unwrap_or(0));
+                }
+            },
+            _ => {}
+        }
+    }
+    recipes.images.iter().for_each(|d| table(d, key));
+}
+
 /// The views `recipes` reach in the state of `draw`. Values that could be proved are kept when
 /// others cannot.
 pub(super) fn evaluate<W: World>(
@@ -529,6 +559,10 @@ pub(super) struct Plan {
     /// Ranges the GPU wrote up to the draw being read, and those of this execute alone.
     written: Written,
     own: Written,
+    /// The reasons of each evaluation of the execute, by its `inputs`: draws that share a
+    /// material are evaluated once. A write between two of them is not seen (`GpuWritten`).
+    memo: HashMap<Vec<u64>, Reasons>,
+    key: Vec<u64>,
     /// By registry index, the last frame a draw had it as a candidate.
     recent: HashMap<u32, u64>,
     /// Counted since the last line of `take_line`.
@@ -550,6 +584,7 @@ impl Plan {
     /// Starts an execute; `before` are the ranges the GPU wrote in the one before.
     pub(super) fn begin(&mut self, before: impl Iterator<Item = (u64, u64)>) {
         self.execute = Execute::default();
+        self.memo.clear();
         self.executes += 1;
         self.budget = PLAN_CAP;
         self.written = std::mem::take(&mut self.own);
@@ -638,7 +673,13 @@ impl Plan {
                 continue;
             };
             let draw = Draw { args, heaps };
+            inputs(r, &draw, &mut self.key);
+            if let Some(&known) = self.memo.get(&self.key) {
+                why.join(known);
+                continue;
+            }
             let reach = evaluate(r, &draw, &Title, &self.written, &mut self.budget);
+            self.memo.insert(self.key.clone(), reach.why);
             why.join(reach.why);
             for &(_, i) in &reach.views {
                 if self.execute.candidates.insert(i) {

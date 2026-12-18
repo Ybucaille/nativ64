@@ -435,6 +435,9 @@ pub struct VkBackend<'g> {
     /// `extra_budget`, evict like those a table names, and one that finds no room is not
     /// remembered as a failure of the submission.
     pub(super) candidate: bool,
+    /// What is left of the eviction order of one `fill_candidates` pass: it is built once, not
+    /// for every candidate that finds no room.
+    pub(super) victims: Option<std::vec::IntoIter<super::textures::Victim>>,
     /// The submission in which an image found no room (nothing left to evict): no other image
     /// is made in it, so that a wanted set larger than the budget costs one failure, not one
     /// eviction scan per image.
@@ -669,6 +672,7 @@ impl<'g> VkBackend<'g> {
             sanitizer: None,
             extra_full: false,
             candidate: false,
+            victims: None,
             full_at: None,
             full_size: u64::MAX,
             #[cfg(test)]
@@ -1254,12 +1258,17 @@ impl<'g> VkBackend<'g> {
                 let _t = super::profile::exec_timer(super::profile::Exec::EvictNs);
                 // out of device memory: host-owned images not used by this submission are
                 // freed (they upload again when next made), oldest first
-                for victim in self.eviction_order() {
+                let kept = self.victims.take().filter(|_| self.candidate);
+                let mut victims = kept.unwrap_or_else(|| self.eviction_order().into_iter());
+                for victim in victims.by_ref() {
                     self.evict(victim);
                     mem = self.allocate_image_memory(d, &req, limit);
                     if mem.is_some() {
                         break;
                     }
+                }
+                if self.candidate {
+                    self.victims = Some(victims);
                 }
             }
             // a draw or dispatch cannot do without what it writes: over the budget of the

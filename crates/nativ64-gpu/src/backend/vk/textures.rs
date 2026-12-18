@@ -2035,25 +2035,38 @@ impl<'g> VkBackend<'g> {
         let t = std::time::Instant::now();
         let (now, frame) = (self.tex.submission, self.frames);
         let candidates = std::mem::take(&mut self.tex.candidates);
-        // the resident ones first, so that making one never evicts another
+        // The resident ones first, so that making one never evicts another. What was uploaded
+        // or written by the GPU earlier in this frame is left alone: there is one pass per
+        // execute, and `fill_extras` looks at the heap's textures once a frame as well.
+        let mut todo = Vec::new();
         for &i in &candidates {
             let t = match self.tex.entries.get(i as usize) {
-                Some(&(Entry::Texture { res, .. } | Entry::Storage { res, .. })) => {
+                Some(&Entry::Texture { res, .. }) => self.images.get_mut(&res),
+                Some(&Entry::Storage { res, .. }) => {
+                    storage.push(res);
                     self.images.get_mut(&res)
                 }
                 Some(Entry::Placed { key, .. }) => self.placed.get_mut(key),
-                _ => None,
+                _ => continue,
             };
-            if let Some(Some(t)) = t {
-                (t.touched, t.frame) = (now, frame);
+            let Some(Some(t)) = t else {
+                todo.push(i);
+                continue;
+            };
+            let fresh = t.frame == frame
+                && now - t.touched < FRAME_SUBMISSIONS
+                && (t.uploads > 0 || t.gpu_owned);
+            if !fresh {
+                todo.push(i);
             }
+            (t.touched, t.frame) = (now, frame);
         }
         let mut uploaded = false;
         let mut done = HashSet::default();
         let mut done_placed = HashSet::default();
         let mut missing: Vec<ResourceDesc> = Vec::new();
         self.candidate = true;
-        for &i in &candidates {
+        for &i in &todo {
             match self.tex.entries.get(i as usize) {
                 Some(&(Entry::Texture { res, .. } | Entry::Storage { res, .. }))
                     if done.insert(res) =>
@@ -2066,9 +2079,6 @@ impl<'g> VkBackend<'g> {
                         if self.tex.source_set.insert(res) {
                             self.tex.sources.push(res);
                         }
-                    }
-                    if matches!(self.tex.entries[i as usize], Entry::Storage { .. }) {
-                        storage.push(res);
                     }
                     if !has && !self.has_twin(res) {
                         if let Some((desc, _)) = info_of_checked(res as *mut _) {
@@ -2093,6 +2103,7 @@ impl<'g> VkBackend<'g> {
             }
         }
         self.candidate = false;
+        self.victims = None;
         self.tex.candidates = candidates;
         let bytes: u64 = missing
             .iter()
@@ -4344,6 +4355,14 @@ pub(super) mod tests {
         b.tex.ring.end_submission(&g);
         assert_eq!(b.tex.missing, (0, 0));
         assert!(b.images[&large].as_ref().is_some_and(|t| t.uploads == 1));
+        // a later execute of the frame leaves it alone
+        let seen = b.images[&large].as_ref().unwrap().seen;
+        g.submit_once(|d, cb| {
+            b.tex.submission += 1;
+            assert!(!b.fill_candidates(d, cb, &mut Vec::new()));
+        })
+        .unwrap();
+        assert_eq!(b.images[&large].as_ref().unwrap().seen, seen);
         assert!(all.iter().any(|r| !b.images.contains_key(r)));
     }
 
