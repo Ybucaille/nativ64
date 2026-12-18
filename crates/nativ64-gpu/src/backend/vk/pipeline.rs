@@ -2038,7 +2038,7 @@ pub struct HeapReads {
     /// parameter, slot in the table (the used row's table dword / 8: slots are 32 bytes) and
     /// whether it is an array (a stride), whose length is not known.
     pub views: Vec<(u32, u32, bool)>,
-    /// For the shadow texture plan alone, empty without it: the unordered access views of
+    /// For the texture plan alone, empty without it: the unordered access views of
     /// `views` as `(root parameter, slot in the table)`, and each stage's recipes.
     pub(super) uavs: Vec<(u32, u32)>,
     pub(super) stages: Vec<super::tex_plan::StagePlan>,
@@ -2056,7 +2056,7 @@ pub fn heap_reads(pd: &PipelineData) -> HeapReads {
             continue;
         };
         out.whole |= r.layout.iter().any(|l| l.root_type == 5);
-        if super::tex_plan::shadow() {
+        if super::tex_plan::enabled() {
             let rows: Vec<_> = r
                 .layout
                 .iter()
@@ -2257,7 +2257,7 @@ pub fn is_strip(t: vk::PrimitiveTopology) -> bool {
     )
 }
 
-fn parse_stage(bytes: &[u8], what: &str) -> Result<ParsedShader, String> {
+pub(super) fn parse_stage(bytes: &[u8], what: &str) -> Result<ParsedShader, String> {
     parse(bytes).map_err(|e| format!("the {what} blob: {e}"))
 }
 

@@ -219,6 +219,24 @@ fn caps_cycles_and_unknown_nodes_are_reported() {
 }
 
 #[test]
+fn candidates_are_those_of_the_execute_then_those_of_the_last_frames() {
+    let mut plan = Plan::default();
+    let execute = |plan: &mut Plan, of: &[u32], frame| {
+        plan.begin(std::iter::empty());
+        plan.execute.candidates = of.iter().copied().collect();
+        plan.execute.ordered = of.to_vec();
+        plan.candidates(frame, 1)
+    };
+    assert_eq!(execute(&mut plan, &[7, 3], 1), [7, 3]);
+    assert_eq!(execute(&mut plan, &[9, 3], 2), [9, 3, 7]);
+    plan.forget(9);
+    // the latest frame first, the forgotten one gone
+    assert_eq!(execute(&mut plan, &[], 2), [3, 7]);
+    // frames older than `keep` are dropped
+    assert!(execute(&mut plan, &[], 4).is_empty());
+}
+
+#[test]
 fn written_ranges_merge_and_live_one_more_execute() {
     let mut w = Written::default();
     for (start, len) in [(10, 10), (30, 10), (20, 10), (0, 0), (50, 1)] {

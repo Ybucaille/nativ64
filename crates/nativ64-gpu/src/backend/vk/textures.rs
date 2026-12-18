@@ -170,8 +170,15 @@ pub(super) struct TexState {
     pub(super) wanted: super::residency::Wanted,
     /// The heaps a shader of the submission can index anywhere (`residency::Scan::whole`).
     pub(super) whole: Vec<super::residency::Heap>,
-    /// `NATIV64_TEX_PLAN=shadow`: what the recipes of the draws find (observing only).
+    /// `NATIV64_TEX_PLAN`: what the recipes of the draws find.
     pub(super) plan: Option<Box<super::tex_plan::Plan>>,
+    /// `NATIV64_TEX_PLAN=cpu`: the registry indices the draws of the execute, then those of
+    /// the last frames, can read through the heap (`Plan::candidates`).
+    pub(super) candidates: Vec<u32>,
+    /// The candidates of the last execute that have no image, and their bytes.
+    pub(super) missing: (u64, u64),
+    /// Time in `fill_candidates`, uploads included, since the last memory line.
+    pub(super) candidate_time: std::time::Duration,
     /// By registry index, the last frame whose submission had a shader sample it, as the GPU
     /// reported (`feedback.rs`): what the whole-heap shaders reached, joined to `wanted` while
     /// recent (`VkBackend::want_sampled`).
@@ -701,6 +708,16 @@ fn srv_layers(w: &[u32; 10]) -> Option<(vk::ImageViewType, u32, u32)> {
 }
 
 /// `items` deduplicated, those with a root mark first, each group in key order.
+/// Takes the unmarked entries of `items` (predictions) whose key no marked one has.
+fn take_predictions<K: Eq + std::hash::Hash + Copy>(items: &mut Vec<(K, bool)>) -> Vec<(K, bool)> {
+    let roots: HashSet<K> = items.iter().filter(|i| i.1).map(|i| i.0).collect();
+    let (keep, out) = std::mem::take(items)
+        .into_iter()
+        .partition(|i| roots.contains(&i.0));
+    *items = keep;
+    out
+}
+
 fn roots_first<K: Ord + Copy>(mut items: Vec<(K, bool)>) -> Vec<K> {
     // `false < true`: sort the unmarked after the marked, and keep one entry per key
     items.sort_unstable_by_key(|&(k, root)| (k, !root));
@@ -1451,7 +1468,7 @@ impl<'g> VkBackend<'g> {
         }
         let ok = made.is_some();
         // no room in this submission: made again when a later one reads it
-        if ok || self.full_at != Some(submission) {
+        if ok || (self.full_at != Some(submission) && !self.candidate) {
             self.placed.insert(key, made);
         }
         ok
@@ -2003,6 +2020,109 @@ impl<'g> VkBackend<'g> {
         uploaded
     }
 
+    /// Gives each candidate of the texture plan its image and uploads it, in their order and
+    /// before `fill_extras`: they evict what no draw of the frame names, never one another, and
+    /// fill at most `extra_budget`, so that what the recording makes (targets, copies) keeps
+    /// room. Each texture is visited once; `missing` counts those left without an image. The
+    /// unordered access views go to `storage`, as those the tables name. True when a copy was
+    /// recorded.
+    pub(super) fn fill_candidates(
+        &mut self,
+        d: &Device,
+        cb: vk::CommandBuffer,
+        storage: &mut Vec<usize>,
+    ) -> bool {
+        let t = std::time::Instant::now();
+        let (now, frame) = (self.tex.submission, self.frames);
+        let candidates = std::mem::take(&mut self.tex.candidates);
+        // the resident ones first, so that making one never evicts another
+        for &i in &candidates {
+            let t = match self.tex.entries.get(i as usize) {
+                Some(&(Entry::Texture { res, .. } | Entry::Storage { res, .. })) => {
+                    self.images.get_mut(&res)
+                }
+                Some(Entry::Placed { key, .. }) => self.placed.get_mut(key),
+                _ => None,
+            };
+            if let Some(Some(t)) = t {
+                (t.touched, t.frame) = (now, frame);
+            }
+        }
+        let mut uploaded = false;
+        let mut done = HashSet::default();
+        let mut done_placed = HashSet::default();
+        let mut missing: Vec<ResourceDesc> = Vec::new();
+        self.candidate = true;
+        for &i in &candidates {
+            match self.tex.entries.get(i as usize) {
+                Some(&(Entry::Texture { res, .. } | Entry::Storage { res, .. }))
+                    if done.insert(res) =>
+                {
+                    let had = matches!(self.images.get(&res), Some(Some(_)));
+                    uploaded |= self.host_upload(d, cb, res);
+                    let has = matches!(self.images.get(&res), Some(Some(_)));
+                    if has && !had {
+                        self.tex.rewrite_res(res);
+                        if self.tex.source_set.insert(res) {
+                            self.tex.sources.push(res);
+                        }
+                    }
+                    if matches!(self.tex.entries[i as usize], Entry::Storage { .. }) {
+                        storage.push(res);
+                    }
+                    if !has && !self.has_twin(res) {
+                        if let Some((desc, _)) = info_of_checked(res as *mut _) {
+                            missing.push(desc);
+                        }
+                    }
+                }
+                Some(&Entry::Placed { key, .. }) if done_placed.insert(key) => {
+                    let had = matches!(self.placed.get(&key), Some(Some(_)));
+                    uploaded |= self.placed_upload(d, cb, key);
+                    let has = matches!(self.placed.get(&key), Some(Some(_)));
+                    if has && !had {
+                        if let Some(v) = self.tex.by_placed.get(&key) {
+                            self.tex.rewrite.extend(v.iter().copied());
+                        }
+                    }
+                    if !has {
+                        missing.push(placed_desc(&key.1));
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.candidate = false;
+        self.tex.candidates = candidates;
+        let bytes: u64 = missing
+            .iter()
+            .filter_map(|d| crate::texture::Layout::new(d).ok())
+            .map(|l| l.size)
+            .sum();
+        let count = (missing.len() as u64, bytes);
+        if count != self.tex.missing && count.0 != 0 && !self.tex.more {
+            let shown: Vec<String> = missing
+                .iter()
+                .take(6)
+                .map(|d| {
+                    format!(
+                        "{}x{}x{} format {}",
+                        d.width, d.height, d.depth_or_array_size, d.format
+                    )
+                })
+                .collect();
+            eprintln!(
+                "nativ64-gpu: tex-plan: {} candidates without an image, {:.1} MiB: {}",
+                count.0,
+                count.1 as f64 / f64::from(1 << 20),
+                shown.join(", ")
+            );
+        }
+        self.tex.missing = count;
+        self.tex.candidate_time += t.elapsed();
+        uploaded
+    }
+
     /// The `fill_extras` round of a sync pass when `guess` (what the whole-heap shaders may
     /// read is made without their report): once a frame, and in the next passes of the same
     /// sync while the staging cap leaves some of its uploads for later.
@@ -2135,6 +2255,9 @@ impl<'g> VkBackend<'g> {
         }
         let mut invalidated = false;
         for (index, v) in changed {
+            if let Some(plan) = self.tex.plan.as_mut() {
+                plan.forget(index);
+            }
             // The scan precedes this registry update, even on the first upload pass.
             invalidated |= self.tex.sampled.remove(&index).is_some();
             self.tex.forget(index);
@@ -2176,6 +2299,16 @@ impl<'g> VkBackend<'g> {
         }
         // what the tables read goes before what the GPU only reported, so that a prediction
         // never takes the room a certain read needs
+        // With candidates (`NATIV64_TEX_PLAN=cpu`) those go between the two, so the
+        // predictions of the feedback are uploaded after them.
+        let later: (Vec<_>, Vec<_>) = if self.tex.candidates.is_empty() {
+            Default::default()
+        } else {
+            (
+                take_predictions(&mut resources),
+                take_predictions(&mut placed),
+            )
+        };
         let resources = roots_first(resources);
         let placed = roots_first(placed);
         // The images this submission reads are not evicted to make room for one another: a
@@ -2204,6 +2337,15 @@ impl<'g> VkBackend<'g> {
             uploaded |= self.placed_upload(d, cb, key);
         }
         profile::stop(Phase::PlacedUp, tp);
+        if !self.tex.candidates.is_empty() {
+            uploaded |= self.fill_candidates(d, cb, &mut storage);
+            for res in roots_first(later.0) {
+                uploaded |= self.host_upload(d, cb, res);
+            }
+            for key in roots_first(later.1) {
+                uploaded |= self.placed_upload(d, cb, key);
+            }
+        }
         if uploaded {
             global_barrier(d, cb);
         }
@@ -2247,8 +2389,12 @@ impl<'g> VkBackend<'g> {
             .chain(fresh.iter().copied())
             .map(|i| i as usize)
             .collect();
-        for at in 0..self.tex.wanted.indices.len() {
-            let i = self.tex.wanted.indices[at] as usize;
+        let roots = self.tex.wanted.indices.len();
+        for at in 0..roots + self.tex.candidates.len() {
+            let i = match at.checked_sub(roots) {
+                None => self.tex.wanted.indices[at],
+                Some(at) => self.tex.candidates[at],
+            } as usize;
             if i < end && !again.contains(&i) {
                 let view = self.view_of(i);
                 let storage = matches!(self.tex.entries[i], Entry::Storage { .. })
@@ -4135,6 +4281,86 @@ pub(super) mod tests {
             "the need when larger than double"
         );
         assert_eq!(b.stats.drawn, 15);
+    }
+
+    #[test]
+    fn candidates_of_the_texture_plan_get_images_before_the_rest_of_the_heap() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        // a large texture the smallest-first fill never reaches, and many small ones
+        let big = desc(512, 512, 1, 28, 0, 0);
+        let large = resource_at(tiled_memory(&big, |_, _, _, _| vec![1, 2, 3, 255]), big);
+        let all: Vec<usize> = (0..8).map(|i| flat([i, 1, 0, 255])).collect();
+        let t = table();
+        for (k, &res) in all.iter().chain([&large]).enumerate() {
+            srv(res, None, t + 0x20 * k as u64);
+        }
+        let indices: Vec<u32> = (0..9)
+            .map(|k| {
+                // SAFETY: a slot of the table above.
+                unsafe { crate::d3d12::descriptor::registry_index_at(t + 0x20 * k) }.unwrap()
+            })
+            .collect();
+        // an empty submission classifies the entries
+        let pipe = sampling_pipeline(SAMPLING());
+        let target = texture(16, 8, 28, TARGET);
+        b.execute(&[textured_draw(pipe, rtv(target), table())]);
+        let twin = texture(512, 512, 28, 0);
+        g.submit_once(|d, cb| {
+            b.tex.submission += 1;
+            assert!(b.image(d, cb, twin).is_some());
+        })
+        .unwrap();
+        let size = b.images[&twin].as_ref().unwrap().size;
+        let base = b.image_live;
+        // no room at all: the candidate is counted, and nothing marks the submission full
+        b.budget = Some(base);
+        b.frames += 1;
+        g.submit_once(|d, cb| {
+            b.tex.submission += 1;
+            b.tex.candidates = vec![indices[8]];
+            // `twin` is of this submission: it is not evicted for the candidate
+            assert!(b.image(d, cb, twin).is_some());
+            let mut storage = Vec::new();
+            b.fill_candidates(d, cb, &mut storage);
+        })
+        .unwrap();
+        assert_eq!(b.tex.missing.0, 1);
+        assert!(b.tex.missing.1 >= 512 * 512 * 4);
+        assert!(!b.images.get(&large).is_some_and(Option::is_some));
+        assert_ne!(b.full_at, Some(b.tex.submission));
+        // room under seven eighths for it and two small ones
+        b.budget = Some((base + size + 2 * 4096) * 8 / 7 + 8);
+        b.frames += 1;
+        g.submit_once(|d, cb| {
+            b.tex.submission += 1;
+            b.tex.wanted.clear();
+            let mut storage = Vec::new();
+            assert!(b.fill_candidates(d, cb, &mut storage));
+            b.fill_extras(d, cb, &indices, false);
+        })
+        .unwrap();
+        b.tex.ring.end_submission(&g);
+        assert_eq!(b.tex.missing, (0, 0));
+        assert!(b.images[&large].as_ref().is_some_and(|t| t.uploads == 1));
+        assert!(all.iter().any(|r| !b.images.contains_key(r)));
+    }
+
+    #[test]
+    fn the_texture_plan_changes_no_program_and_no_key() {
+        use super::super::tex_plan::{Mode, FORCED};
+        let blob = SAMPLING();
+        let host = crate::shader::spirv::Host::default();
+        let of = |mode| {
+            FORCED.set(Some(mode));
+            let parsed = super::super::pipeline::parse_stage(&blob, "pixel").unwrap();
+            let t = crate::shader::io::translate_stage_on(&parsed, &[], None, 64, host).unwrap();
+            let key = super::super::tcache::stage_key(&blob, 64, host);
+            FORCED.set(None);
+            (key, t.words)
+        };
+        assert_eq!(of(Mode::Off), of(Mode::Cpu));
     }
 
     /// The texture of `rgba` on 8 x 8 texels.

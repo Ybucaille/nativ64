@@ -1,7 +1,11 @@
-//! Texture planning from the CPU, observing only (`NATIV64_TEX_PLAN=shadow`): what each draw
-//! of an execute could read according to its stages' recipes (`recipe.rs`), reported against
-//! what the root tables reach and, with sampling feedback, against what the GPU sampled.
-//! Nothing here changes which textures are made.
+//! Texture planning from the CPU: what each draw of an execute could read according to its
+//! stages' recipes (`recipe.rs`).
+//!
+//! `NATIV64_TEX_PLAN=shadow` only reports it, against what the root tables reach and, with
+//! sampling feedback, against what the GPU sampled. `NATIV64_TEX_PLAN=cpu` also gives those
+//! views (the candidates) their images before the rest of the heap gets any
+//! (`VkBackend::fill_candidates`): the ones of the execute first, then those of the draws of
+//! the last frames. No program and no translation key depends on either mode.
 //!
 //! `residency::scan` calls [`Plan::draw`] for every draw, before it drops the tables it has
 //! already read: two draws with the same tables can differ in a root constant. The recipes are
@@ -30,10 +34,40 @@ const VALUES: usize = 256;
 /// Bytes of a view slot.
 const SLOT: u64 = 32;
 
-/// `NATIV64_TEX_PLAN=shadow`.
-pub(super) fn shadow() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("NATIV64_TEX_PLAN").is_ok_and(|v| v == "shadow"))
+/// What `NATIV64_TEX_PLAN` asks for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Mode {
+    Off,
+    Shadow,
+    Cpu,
+}
+
+fn mode_from(v: Option<&str>) -> Mode {
+    match v {
+        Some("shadow") => Mode::Shadow,
+        Some("cpu") => Mode::Cpu,
+        _ => Mode::Off,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The mode of the calling thread's test, over the environment's.
+    pub(super) static FORCED: std::cell::Cell<Option<Mode>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn mode() -> Mode {
+    #[cfg(test)]
+    if let Some(m) = FORCED.get() {
+        return m;
+    }
+    static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| mode_from(std::env::var("NATIV64_TEX_PLAN").ok().as_deref()))
+}
+
+/// The draws are planned (`shadow` or `cpu`).
+pub(super) fn enabled() -> bool {
+    mode() != Mode::Off
 }
 
 /// The title's memory and descriptors as the evaluator sees them.
@@ -452,9 +486,11 @@ pub(super) fn stage_plan(name: &str, blob: &[u8], rows: &[(u32, u32, u32)]) -> S
     let heap = rows.iter().any(|r| r.0 == 5);
     if heap && !window {
         super::material_reach::request(hash, name, blob);
-        log_once(format!(
-            "tex-plan: no recipe for the {name} program {hash:016x}"
-        ));
+        if mode() == Mode::Shadow {
+            log_once(format!(
+                "tex-plan: no recipe for the {name} program {hash:016x}"
+            ));
+        }
     }
     StagePlan {
         hash,
@@ -478,6 +514,8 @@ struct Execute {
     /// Draws evaluated to a complete result.
     complete: u64,
     candidates: BTreeSet<u32>,
+    /// The same, in the order the draws reached them.
+    ordered: Vec<u32>,
     /// `(slot, registry index)` sets the window's recipe found.
     window: BTreeSet<Vec<(u64, u32)>>,
 }
@@ -491,6 +529,21 @@ pub(super) struct Plan {
     /// Ranges the GPU wrote up to the draw being read, and those of this execute alone.
     written: Written,
     own: Written,
+    /// By registry index, the last frame a draw had it as a candidate.
+    recent: HashMap<u32, u64>,
+    /// Counted since the last line of `take_line`.
+    totals: Totals,
+}
+
+/// What the plan did since the last memory line.
+#[derive(Default)]
+struct Totals {
+    heap_draws: u64,
+    complete: u64,
+    without: u64,
+    programs_without: HashSet<u64>,
+    cpu: std::time::Duration,
+    frame: u64,
 }
 
 impl Plan {
@@ -509,6 +562,52 @@ impl Plan {
     pub(super) fn write(&mut self, start: u64, len: u64) {
         self.written.add(start, len);
         self.own.add(start, len);
+    }
+
+    /// The candidates of the execute in the order the draws reached them, then those of the
+    /// draws of the last `keep` frames that this execute does not name (the latest frame
+    /// first).
+    pub(super) fn candidates(&mut self, frame: u64, keep: u64) -> Vec<u32> {
+        self.recent.retain(|_, f| *f + keep >= frame);
+        let mut out = self.execute.ordered.clone();
+        let mut older: Vec<(u64, u32)> = self
+            .recent
+            .iter()
+            .filter(|(i, _)| !self.execute.candidates.contains(i))
+            .map(|(&i, &f)| (u64::MAX - f, i))
+            .collect();
+        older.sort_unstable();
+        out.extend(older.into_iter().map(|(_, i)| i));
+        for &i in &self.execute.ordered {
+            self.recent.insert(i, frame);
+        }
+        out
+    }
+
+    /// Registry index `i` names another view now.
+    pub(super) fn forget(&mut self, i: u32) {
+        self.recent.remove(&i);
+    }
+
+    /// Time spent evaluating the draws.
+    pub(super) fn spent(&mut self, t: std::time::Duration) {
+        self.totals.cpu += t;
+    }
+
+    /// The counts since the last call, `frame` being the current one.
+    pub(super) fn take_line(&mut self, frame: u64) -> String {
+        let t = std::mem::take(&mut self.totals);
+        self.totals.frame = frame;
+        let frames = frame.saturating_sub(t.frame).max(1);
+        format!(
+            "plan heap draws {} complete {} without recipe yet {} ({} programs), plan eval {:.2} \
+             ms/frame",
+            t.heap_draws,
+            t.complete,
+            t.without,
+            t.programs_without.len(),
+            t.cpu.as_secs_f64() * 1e3 / frames as f64
+        )
     }
 
     /// One draw or dispatch with the root arguments it reads. `uavs` are the `(root
@@ -534,15 +633,18 @@ impl Plan {
                     without = true;
                     why.add(Unknown::NoRecipe);
                     self.execute.programs_without.insert(s.hash);
+                    self.totals.programs_without.insert(s.hash);
                 }
                 continue;
             };
             let draw = Draw { args, heaps };
             let reach = evaluate(r, &draw, &Title, &self.written, &mut self.budget);
             why.join(reach.why);
-            self.execute
-                .candidates
-                .extend(reach.views.iter().map(|v| v.1));
+            for &(_, i) in &reach.views {
+                if self.execute.candidates.insert(i) {
+                    self.execute.ordered.push(i);
+                }
+            }
             if s.window && self.execute.window.len() < 4 {
                 self.execute.window.insert(reach.views);
             }
@@ -550,6 +652,9 @@ impl Plan {
         self.execute.heap_draws += u64::from(heap);
         self.execute.without += u64::from(without);
         self.execute.complete += u64::from(heap && why.is_empty());
+        self.totals.heap_draws += u64::from(heap);
+        self.totals.without += u64::from(without);
+        self.totals.complete += u64::from(heap && why.is_empty());
         for u in why.iter() {
             *self.execute.why.entry(u).or_default() += 1;
         }

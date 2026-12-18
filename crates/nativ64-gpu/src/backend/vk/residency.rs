@@ -201,7 +201,9 @@ pub(super) fn scan(
                     false => (&args, signature),
                 };
                 if let Some(p) = plan.as_deref_mut() {
+                    let t = std::time::Instant::now();
                     p.draw(a, &heaps, &r.uavs, &r.stages);
+                    p.spent(t.elapsed());
                 }
                 s.draw(a, pipeline, sig, &heaps, &r);
                 continue;
@@ -244,7 +246,7 @@ pub(super) fn scan(
     s.finish(wanted)
 }
 
-/// The buffer a copy command of the stream writes, for the shadow plan.
+/// The buffer a copy command of the stream writes, for the texture plan.
 fn note_copy(plan: &mut Plan, c: &Command) {
     let (dst, range) = match *c {
         Command::CopyBufferRegion {

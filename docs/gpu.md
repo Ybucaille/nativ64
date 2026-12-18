@@ -877,6 +877,14 @@ its pixel-shader writes have not been validated on screen. Unset or `=0`, live r
 the once-per-frame fill of textures those shaders may read, with no shader feedback marks
 or buffer. Any other value enables the option. Frame replay keeps the eager fill.
 
+`NATIV64_TEX_PLAN=cpu` (opt-in) orders the images by what the draws can read through the heap,
+as far as the CPU can tell (`backend/vk/tex_plan.rs`, recipes from `material_reach.rs`): after
+what the root tables name, the views of the draws of the execute, then those of the last frame,
+get their images under 7/8 of the budget, before the once-per-frame fill, which is unchanged
+and never evicts them. A program whose recipe is not ready yet, or whose reads cannot be traced,
+is left to that fill. No shader and no translation key depends on it. The `NATIV64_MEM_REPORT`
+line counts the candidates, those without an image and the CPU time. `=shadow` only reports.
+
 ### Asynchronous queue
 
 Problem: `ExecuteCommandLists` replayed on the title's thread and returned once the GPU was idle,

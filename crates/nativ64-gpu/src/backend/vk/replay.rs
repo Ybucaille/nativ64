@@ -431,6 +431,10 @@ pub struct VkBackend<'g> {
     pub(super) sanitizer: Option<std::result::Result<super::sanitize::Sanitizer<'g>, String>>,
     /// An image found no room in this round of extras.
     pub(super) extra_full: bool,
+    /// The images being made are for the candidates of the texture plan: they stay under
+    /// `extra_budget`, evict like those a table names, and one that finds no room is not
+    /// remembered as a failure of the submission.
+    pub(super) candidate: bool,
     /// The submission in which an image found no room (nothing left to evict): no other image
     /// is made in it, so that a wanted set larger than the budget costs one failure, not one
     /// eviction scan per image.
@@ -664,6 +668,7 @@ impl<'g> VkBackend<'g> {
             compositor: None,
             sanitizer: None,
             extra_full: false,
+            candidate: false,
             full_at: None,
             full_size: u64::MAX,
             #[cfg(test)]
@@ -719,7 +724,7 @@ impl<'g> VkBackend<'g> {
         let changed = self.draw.mem.changed().to_vec();
         self.drop_placed_over(&changed);
         super::watch::gpu_writes(&self.gpu_written);
-        if super::tex_plan::shadow() {
+        if super::tex_plan::enabled() {
             let plan = self.tex.plan.get_or_insert_with(Default::default);
             plan.begin(self.gpu_written.iter().map(|w| {
                 let len = w.pitch * w.rows.saturating_sub(1) + w.len;
@@ -755,6 +760,12 @@ impl<'g> VkBackend<'g> {
             );
             self.tex.wanted = scan.wanted;
             self.tex.whole = scan.whole;
+            if super::tex_plan::mode() == super::tex_plan::Mode::Cpu {
+                let frame = self.frames;
+                if let Some(plan) = self.tex.plan.as_mut() {
+                    self.tex.candidates = plan.candidates(frame, super::textures::KEEP);
+                }
+            }
             let lazy = if self.tex.whole.is_empty() {
                 Vec::new()
             } else {
@@ -947,7 +958,8 @@ impl<'g> VkBackend<'g> {
                         sampled = Some(indices);
                     }
                 }
-                if let Some(plan) = self.tex.plan.as_ref().filter(|_| draws > 0) {
+                let shadow = super::tex_plan::mode() == super::tex_plan::Mode::Shadow;
+                if let Some(plan) = self.tex.plan.as_ref().filter(|_| shadow && draws > 0) {
                     let roots = &self.tex.wanted.indices[..self.tex.wanted.roots()];
                     plan.report(roots, sampled.as_deref());
                 }
@@ -1229,10 +1241,10 @@ impl<'g> VkBackend<'g> {
             if self.budget.is_none() {
                 (self.alloc_budget, self.hard_budget) = (u64::MAX, u64::MAX);
             }
-            let limit = if self.extra && super::restore::replay_mode() {
+            let limit = if (self.extra || self.candidate) && super::restore::replay_mode() {
                 // a replay has all its textures in its first round: the device is the limit
                 self.hard_budget
-            } else if self.extra {
+            } else if self.extra || self.candidate {
                 extra_budget(self.alloc_budget)
             } else {
                 self.alloc_budget
@@ -1252,13 +1264,23 @@ impl<'g> VkBackend<'g> {
             }
             // a draw or dispatch cannot do without what it writes: over the budget of the
             // textures, while the device has room
-            if mem.is_none() && !self.extra && written && self.hard_budget > limit {
+            if mem.is_none()
+                && !self.extra
+                && !self.candidate
+                && written
+                && self.hard_budget > limit
+            {
                 mem = self.allocate_image_memory(d, &req, self.hard_budget);
             }
             let Some(memory) = mem else {
                 if self.extra {
                     log_once(format!("no room for an extra image: {desc:?}"));
                     self.extra_full = true;
+                    d.destroy_image(image, None);
+                    return None;
+                }
+                if self.candidate {
+                    // counted by `fill_candidates`; what the recording makes may still fit
                     d.destroy_image(image, None);
                     return None;
                 }
@@ -1504,6 +1526,10 @@ impl<'g> VkBackend<'g> {
         let addresses = keys.iter().map(|k| k.0).collect::<HashSet<_>>().len();
         let s = &self.stats;
         let now = std::time::Instant::now();
+        let line_frames = self
+            .frames
+            .saturating_sub(self.line_prev.map_or(0, |p| p.1))
+            .max(1);
         let (fps, avg_ms) = match self.line_prev {
             Some((t, f, n, ns)) => {
                 let secs = now.duration_since(t).as_secs_f64().max(1e-6);
@@ -1517,6 +1543,21 @@ impl<'g> VkBackend<'g> {
             None => (0.0, 0.0),
         };
         self.line_prev = Some((now, self.frames, s.draw_submits, s.draw_submit_ns));
+        let frame = self.frames;
+        let plan = match self.tex.plan.as_mut() {
+            Some(p) if super::tex_plan::mode() == super::tex_plan::Mode::Cpu => {
+                let spent = std::mem::take(&mut self.tex.candidate_time);
+                format!(
+                    "; {}, candidates {} without image {} ({} MiB), candidate sync {:.2} ms/frame",
+                    p.take_line(frame),
+                    self.tex.candidates.len(),
+                    self.tex.missing.0,
+                    self.tex.missing.1 >> 20,
+                    spent.as_secs_f64() * 1e3 / line_frames as f64
+                )
+            }
+            _ => String::new(),
+        };
         let feedback = format!(
             "feedback reported {} (last {}), recent {}, reported without a view {}, lazily made {}, pixel modules with \
              marks early {} late {} (discard {} depth {} write {}); {fps:.1} fps, draw submission {avg_ms:.2} ms since the \
@@ -1537,7 +1578,7 @@ impl<'g> VkBackend<'g> {
              released {}, evictions {}, wanted {}, placed keys {} over {} addresses; \
              mesh seen {} replayed {} skipped {} ({}); draws skipped {} ({}); dispatches skipped {} ({}); \
              {feedback}; \
-             indirect sanitized {} candidates, scratch peak {} KiB; {ours}; {absent}; {host}",
+             indirect sanitized {} candidates, scratch peak {} KiB; {ours}; {absent}; {host}{plan}",
             self.frames,
             s.images,
             s.image_bytes >> 20,
