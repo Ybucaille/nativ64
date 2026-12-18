@@ -675,6 +675,45 @@ pub(super) fn srv_mips(w: &[u32; 10]) -> (u32, u32) {
     (w[4], w[5])
 }
 
+fn default_srv_type(rd: &ResourceDesc) -> vk::ImageViewType {
+    if rd.dimension == TEXTURE3D {
+        vk::ImageViewType::TYPE_3D
+    } else if rd.depth_or_array_size > 1 {
+        vk::ImageViewType::TYPE_2D_ARRAY
+    } else {
+        vk::ImageViewType::TYPE_2D
+    }
+}
+
+/// View type, first layer and layer count, even before an image is resident.
+fn srv_layers(w: &[u32; 10]) -> Option<(vk::ImageViewType, u32, u32)> {
+    use vk::ImageViewType as Ty;
+    Some(match w[1] {
+        // 1D views are 2D views of the one-row image (`image_dim`).
+        2 | 4 => (Ty::TYPE_2D, 0, 1),
+        3 | 5 => (Ty::TYPE_2D_ARRAY, w[6], w[7]),
+        8 => (Ty::TYPE_3D, 0, 1),
+        9 => (Ty::CUBE, 0, 6),
+        10 => (Ty::CUBE_ARRAY, w[6], w[7].saturating_mul(6)),
+        _ => return None,
+    })
+}
+
+impl Entry {
+    fn missing_srv_type(&self) -> Option<vk::ImageViewType> {
+        match self {
+            Entry::Texture { desc: Some(w), .. } | Entry::Placed { desc: Some(w), .. } => {
+                Some(srv_layers(w)?.0)
+            }
+            Entry::Texture { res, .. } => {
+                Some(default_srv_type(&info_of_checked(*res as *mut _)?.0))
+            }
+            Entry::Placed { key, .. } => Some(default_srv_type(&placed_desc(&key.1))),
+            _ => None,
+        }
+    }
+}
+
 /// A sampled view with what picks its binding and the holes beside it.
 #[derive(Clone, Copy)]
 struct Sampled {
@@ -701,13 +740,7 @@ fn texture_view(gpu: &Gpu, t: &mut TitleImage, desc: Option<[u32; 10]>) -> Optio
     // (type, dxgi format, mapping, first mip, mips, first layer, layers)
     let (ty, dxgi, mapping, mip, mips, first, layers) = match desc {
         None => (
-            if volume {
-                vk::ImageViewType::TYPE_3D
-            } else if all_layers > 1 {
-                vk::ImageViewType::TYPE_2D_ARRAY
-            } else {
-                vk::ImageViewType::TYPE_2D
-            },
+            default_srv_type(&t.desc),
             0,
             DEFAULT_MAPPING,
             0,
@@ -716,20 +749,10 @@ fn texture_view(gpu: &Gpu, t: &mut TitleImage, desc: Option<[u32; 10]>) -> Optio
             all_layers,
         ),
         Some(w) => {
-            let (ty, first, layers) = match w[1] {
-                // 1D views are 2D views of the one-row image (`image_dim`)
-                2 => (vk::ImageViewType::TYPE_2D, 0, 1),
-                3 => (vk::ImageViewType::TYPE_2D_ARRAY, w[6], w[7]),
-                4 => (vk::ImageViewType::TYPE_2D, 0, 1),
-                5 => (vk::ImageViewType::TYPE_2D_ARRAY, w[6], w[7]),
-                8 => (vk::ImageViewType::TYPE_3D, 0, 1),
-                9 => (vk::ImageViewType::CUBE, 0, 6),
-                10 => (vk::ImageViewType::CUBE_ARRAY, w[6], w[7].saturating_mul(6)),
-                d => {
-                    log_once(format!("no texture view for view dimension {d}"));
-                    return None;
-                }
-            };
+            let (ty, first, layers) = srv_layers(&w).or_else(|| {
+                log_once(format!("no texture view for view dimension {}", w[1]));
+                None
+            })?;
             let is_line = matches!(w[1], 2 | 3);
             if (ty == vk::ImageViewType::TYPE_3D) != volume || is_line != line {
                 log_once(format!("a view of dimension {} of {:?}", w[1], t.desc));
@@ -2220,6 +2243,13 @@ impl<'g> VkBackend<'g> {
             let (float, uint) = match sampled {
                 Some(s) if s.uint => (self.sampled_hole(d, cb, false, s.ty), Some(s.view)),
                 Some(s) => (Some(s.view), self.sampled_hole(d, cb, true, s.ty)),
+                None if !guess => {
+                    let ty = self.tex.entries[i]
+                        .missing_srv_type()
+                        .unwrap_or(vk::ImageViewType::TYPE_2D);
+                    let float = self.sampled_hole(d, cb, false, ty);
+                    (float, self.sampled_hole(d, cb, true, ty))
+                }
                 None => (None, None),
             };
             if let Some(v) = float.or(hole) {
@@ -2498,6 +2528,28 @@ pub(super) mod tests {
             layout,
             flags,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn missing_srv_types_match_array_cube_and_volume_views() {
+        use vk::ImageViewType as Ty;
+        let mut rd = desc(512, 512, 10, 98, 0, 0);
+        rd.depth_or_array_size = 32;
+        assert_eq!(default_srv_type(&rd), Ty::TYPE_2D_ARRAY);
+        rd.dimension = TEXTURE3D;
+        assert_eq!(default_srv_type(&rd), Ty::TYPE_3D);
+        for (dim, ty) in [
+            (4, Ty::TYPE_2D),
+            (5, Ty::TYPE_2D_ARRAY),
+            (9, Ty::CUBE),
+            (10, Ty::CUBE_ARRAY),
+        ] {
+            let entry = Entry::Texture {
+                res: 0,
+                desc: Some([98, dim, DEFAULT_MAPPING, 0, 2, 1, 0, 1, 0, 0]),
+            };
+            assert_eq!(entry.missing_srv_type(), Some(ty));
         }
     }
 
