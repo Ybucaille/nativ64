@@ -1668,6 +1668,8 @@ pub(in crate::shader::spirv) struct Res {
     decoders: [Option<u32>; 2],
     /// The shared typed-load site functions, by `d16`.
     sites: [Option<u32>; 2],
+    /// The shared function that records a sampled registry index in the feedback buffer.
+    mark: Option<u32>,
 }
 
 impl Res {
@@ -1721,6 +1723,7 @@ impl Res {
             tmp_storage: None,
             decoders: [None; 2],
             sites: [None; 2],
+            mark: None,
         }
     }
 }
@@ -1967,6 +1970,31 @@ impl<'a> Tr<'a> {
             return;
         }
         self.st().marked = true;
+        let f = match self.res().mark {
+            Some(f) => f,
+            None => {
+                let tu = self.g.t_u32();
+                let f = self
+                    .shared_function(tu, &[tu], |t, ids| {
+                        // the entry block's root pointer does not dominate this function
+                        let entry_root = t.st().res.root;
+                        let root = t.root_pointer();
+                        t.st().res.root = Some(root);
+                        t.mark_body(ids[0]);
+                        t.st().res.root = entry_root;
+                        Ok(ids[0])
+                    })
+                    .expect("a feedback mark cannot fail");
+                self.res().mark = Some(f);
+                f
+            }
+        };
+        let tu = self.g.t_u32();
+        self.g.op(Op::FunctionCall, tu, &[f, index]);
+    }
+
+    /// The body of the shared mark function, for the registry index `index`.
+    fn mark_body(&mut self, index: u32) {
         let vt = self.view_table();
         let at = self.add_k64(vt, FEEDBACK_SLOT);
         let t = self.t64();
