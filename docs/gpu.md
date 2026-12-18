@@ -142,13 +142,14 @@ separate limits, not total process or device memory measurements.
   host-owned images (not GPU written) used neither by the current submission nor earlier in
   the current frame (or not for 256 submissions, when nothing is presented) are destroyed,
   least recently used first (placed images included); they are made and uploaded again at next
-  use. A texture that still finds no room reads zero; an image the GPU writes may pass the
-  budget up to `device_budget`. With [lazy residency enabled](#texture-residency-opt-in), what
+  use. An image the GPU writes may pass the budget up to `device_budget`.
+  With [lazy residency enabled](#texture-residency-opt-in), what
   a shader that indexes the whole heap samples is reported by the GPU (`feedback.rs`: the
-  shader records the registry indices it samples, the host reads them after the submission);
-  those sampled in the last `KEEP` (4) frames are wanted
-  like the textures of a root table, so they are made within the budget and evicted least
-  recently used. A texture not resident when first sampled reads the grey hole for that frame.
+  shader records the registry indices it samples and the host reads them after the submission).
+  On the next submission with whole-heap access, indices from this frame and the previous
+  one join the root table requests. Older host images stay cached until space is needed.
+  A missing sampled view uses a placeholder of the requested type (opaque grey for float,
+  zero for unsigned) until an upload succeeds.
   A replay, which sees one frame, or a live run without the opt-in makes what such a shader
   could read once a frame in the room left under 7/8 of the budget, 32 MiB of uploads a round
   (`fill_extras`); it

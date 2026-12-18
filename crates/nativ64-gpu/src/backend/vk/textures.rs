@@ -240,10 +240,9 @@ pub(super) const UPLOAD_CAP: u64 = 64 << 20;
 /// A round of `fill_extras` makes no further image once it staged this much: what only a
 /// whole-heap shader could read comes in over several frames instead of stalling one.
 const EXTRA_UPLOAD: u64 = 32 << 20;
-/// Frames a texture a whole-heap shader sampled stays wanted after the last frame that
-/// sampled it: the shader may skip it for a few frames (a cut, a fade) and the texture would
-/// otherwise be made and uploaded again each time it comes back.
-pub(super) const KEEP: u64 = 4;
+/// Predict from the current and previous frame. Older images stay cached until
+/// pressure, without repeated uploads, hash checks or protection from eviction.
+pub(super) const KEEP: u64 = 1;
 /// What a sampled hole reads: neutral grey, opaque.
 const NEUTRAL: [f32; 4] = [128.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0, 1.0];
 
@@ -3982,18 +3981,14 @@ pub(super) mod tests {
         // room for one of them
         b.budget = Some(b.image_live);
         // the shader reads the other one from now on: `a` was sampled last in frame 1
-        for frame in 2..=1 + KEEP {
-            b.frames = frame;
-            b.execute(&[heap_draw(pipe, handle, h2)]);
-            assert!(b.images[&a].is_some(), "frame {frame}: still wanted");
-            assert!(
-                !matches!(b.images.get(&c), Some(Some(_))),
-                "frame {frame}: no room"
-            );
-        }
+        b.frames = 2;
+        b.execute(&[heap_draw(pipe, handle, h2)]);
+        assert!(b.images[&a].is_some());
+        assert!(!matches!(b.images.get(&c), Some(Some(_))));
         assert!(all_grey(&b.read_back(target).unwrap()));
         assert_eq!(b.stats.evictions, 0);
-        b.frames = 2 + KEEP;
+        // The new report must displace the old prediction on the very next frame.
+        b.frames = 3;
         b.execute(&[heap_draw(pipe, handle, h2)]);
         assert!(all_pixels(
             &b.read_back(target).unwrap(),
