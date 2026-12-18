@@ -219,6 +219,28 @@ fn status_mib(key: &str) -> u64 {
         >> 10
 }
 
+/// The skip reasons of the memory line: every reason with its count, none left out.
+fn skip_reasons(reasons: &[(&str, u64)]) -> String {
+    reasons
+        .iter()
+        .map(|(why, n)| format!("{why} {n}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(test)]
+mod skip_reason_tests {
+    use super::skip_reasons;
+
+    #[test]
+    fn every_reason_is_printed_even_when_zero() {
+        assert_eq!(
+            skip_reasons(&[("pipeline", 0), ("compiling", 12)]),
+            "pipeline 0 compiling 12"
+        );
+    }
+}
+
 /// The host memory of the process, for the memory line: anonymous and shared (memfd) resident
 /// sizes, the pool's pages held by the title against what its file really holds, and what
 /// returning the allocator's free pages to the system gave back (`malloc_trim`).
@@ -1498,7 +1520,7 @@ impl<'g> VkBackend<'g> {
         format!(
             "nativ64-gpu: frame {}: images {} ({} MiB), placed {} ({} MiB), arena {} KiB, \
              released {}, evictions {}, wanted {}, placed keys {} over {} addresses; \
-             mesh seen {} replayed {} skipped {} (pipeline {} memory {} target {} state {}); \
+             mesh seen {} replayed {} skipped {} ({}); draws skipped {} ({}); dispatches skipped {} ({}); \
              {feedback}; \
              indirect sanitized {} candidates, scratch peak {} KiB; {ours}; {absent}; {host}",
             self.frames,
@@ -1515,10 +1537,28 @@ impl<'g> VkBackend<'g> {
             s.mesh_dispatches,
             s.mesh_replayed,
             s.mesh_skips.total(),
-            s.mesh_skips.pipeline,
-            s.mesh_skips.memory,
-            s.mesh_skips.target,
-            s.mesh_skips.state,
+            skip_reasons(&[
+                ("pipeline", s.mesh_skips.pipeline),
+                ("memory", s.mesh_skips.memory),
+                ("target", s.mesh_skips.target),
+                ("state", s.mesh_skips.state),
+                ("compiling", s.mesh_skips.compiling),
+            ]),
+            s.draw_skips.total(),
+            skip_reasons(&[
+                ("pipeline", s.draw_skips.pipeline),
+                ("memory", s.draw_skips.memory),
+                ("target", s.draw_skips.target),
+                ("state", s.draw_skips.state),
+                ("compiling", s.draw_skips.compiling),
+            ]),
+            s.dispatch_skips.total(),
+            skip_reasons(&[
+                ("pipeline", s.dispatch_skips.pipeline),
+                ("memory", s.dispatch_skips.memory),
+                ("state", s.dispatch_skips.state),
+                ("compiling", s.dispatch_skips.compiling),
+            ]),
             s.indirect_sanitized,
             s.indirect_scratch_peak >> 10,
         )
