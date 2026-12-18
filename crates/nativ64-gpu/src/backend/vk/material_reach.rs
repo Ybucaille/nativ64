@@ -491,21 +491,70 @@ mod tests {
         found
     }
 
+    fn field(k: u32) -> Recipes {
+        sample(vec![
+            0xbe890380, // s9 = 0
+            0xf4080004,
+            0xfa000a80,                    // s_load_dwordx4 s[0:3], s[8:9], 0xa80
+            0x810a000e | ((128 + k) << 8), // s_add_i32 s10, s14, k
+            0xf4200100,
+            0x14000000, // s_buffer_load_dword s4, s[0:3], s10
+            0x8f0a8504, // s_lshl_b32 s10, s4, 5
+        ])
+    }
+
     #[test]
     fn material_index_stays_a_view_load_for_the_draw_write_check() {
         for k in FIELDS {
-            let r = sample(vec![
-                0xbe890380, // s9 = 0
-                0xf4080004,
-                0xfa000a80,                    // s_load_dwordx4 s[0:3], s[8:9], 0xa80
-                0x810a000e | ((128 + k) << 8), // s_add_i32 s10, s14, k
-                0xf4200100,
-                0x14000000, // s_buffer_load_dword s4, s[0:3], s10
-                0x8f0a8504, // s_lshl_b32 s10, s4, 5
-            ]);
+            let r = field(k);
             assert!(r.unknown.is_empty(), "{r:?}");
             assert_eq!(fields(&r), BTreeSet::from([k]), "{r:?}");
         }
+    }
+
+    #[test]
+    fn gpu_written_index_makes_the_same_recipe_incomplete() {
+        use super::super::{
+            residency::Heap,
+            rootblock::RootArgs,
+            tex_plan::{evaluate, Draw, World, Written},
+        };
+
+        const HEAP: u64 = 0x10000;
+        const BUFFER: u64 = 0x50000;
+        struct Memory;
+        impl World for Memory {
+            fn buffer(&self, slot: u64) -> Result<(u64, u64), Unknown> {
+                assert_eq!(slot, HEAP + 0xa80);
+                Ok((BUFFER, 128))
+            }
+            fn dword(&self, address: u64) -> Option<u32> {
+                assert_eq!(address, BUFFER + 64 + 16);
+                Some(7)
+            }
+            fn view(&self, slot: u64) -> Result<u32, Unknown> {
+                assert_eq!(slot, HEAP + 32 * 7);
+                Ok(99)
+            }
+        }
+
+        let r = field(16);
+        let mut args = RootArgs::default();
+        args.tables.insert(0, HEAP);
+        args.constants.insert(4, vec![0, 64]);
+        let heaps = [Heap::new(HEAP, 256)];
+        let draw = Draw {
+            args: &args,
+            heaps: &heaps,
+        };
+        let mut writes = Written::default();
+        let mut budget = 100;
+        let stable = evaluate(&r, &draw, &Memory, &writes, &mut budget);
+        assert!(stable.why.is_empty());
+        assert_eq!(stable.views, [(HEAP + 32 * 7, 99)]);
+        writes.add(BUFFER + 64 + 16, 4);
+        let changed = evaluate(&r, &draw, &Memory, &writes, &mut budget);
+        assert!(changed.why.has(Unknown::GpuWritten));
     }
 
     #[test]
