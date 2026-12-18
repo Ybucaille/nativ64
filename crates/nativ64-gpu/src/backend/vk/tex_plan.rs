@@ -451,6 +451,7 @@ pub(super) fn stage_plan(name: &str, blob: &[u8], rows: &[(u32, u32, u32)]) -> S
     let window = name == "pixel" && hash == WINDOW_BLOB && window_layout(rows);
     let heap = rows.iter().any(|r| r.0 == 5);
     if heap && !window {
+        super::material_reach::request(hash, name, blob);
         log_once(format!(
             "tex-plan: no recipe for the {name} program {hash:016x}"
         ));
@@ -524,7 +525,11 @@ impl Plan {
         let (mut heap, mut without) = (false, false);
         for s in stages {
             heap |= s.heap;
-            let Some(r) = &s.recipes else {
+            let found = s
+                .recipes
+                .clone()
+                .or_else(|| super::material_reach::ready(s.hash));
+            let Some(r) = &found else {
                 if s.heap {
                     without = true;
                     why.add(Unknown::NoRecipe);

@@ -25,6 +25,7 @@ mod imgheap;
 mod indirect;
 mod inspect;
 mod instance;
+mod material_reach;
 mod memory;
 mod mesh;
 #[cfg(test)]

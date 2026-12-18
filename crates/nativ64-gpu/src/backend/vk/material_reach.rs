@@ -11,6 +11,7 @@ use crate::shader::{
     ir::{self, EntryRegs, Func, Inst, Reg, Src, Val, ValDef},
     native::{RootLayout, UsedResource},
 };
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 
 pub(super) fn recipes(blob: &[u8], stage: &str) -> Recipes {
     let unavailable = || Recipes {
@@ -41,6 +42,49 @@ pub(super) fn recipes(blob: &[u8], stage: &str) -> Recipes {
         0
     };
     Trace::new(&f, &rec.layout, first).images(&rec.used)
+}
+
+/// The recipes by blob hash: `None` while the worker has not published them.
+static READY: Mutex<Option<std::collections::HashMap<u64, Option<Arc<Recipes>>>>> =
+    Mutex::new(None);
+static QUEUE: OnceLock<mpsc::Sender<(u64, String, Vec<u8>)>> = OnceLock::new();
+
+/// Asks for the recipes of a program, once per blob hash. Never waits: the analysis runs on a
+/// worker thread, whether or not the program's translation came from the cache.
+pub(super) fn request(hash: u64, stage: &str, blob: &[u8]) {
+    {
+        let mut ready = READY.lock().unwrap();
+        if ready.get_or_insert_default().insert(hash, None).is_some() {
+            return;
+        }
+    }
+    let queue = QUEUE.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<(u64, String, Vec<u8>)>();
+        let spawned = std::thread::Builder::new()
+            .name("recipes".into())
+            .spawn(move || {
+                while let Ok((hash, stage, blob)) = rx.recv() {
+                    let done = Arc::new(recipes(&blob, &stage));
+                    READY
+                        .lock()
+                        .unwrap()
+                        .get_or_insert_default()
+                        .insert(hash, Some(done));
+                }
+            });
+        if spawned.is_err() {
+            eprintln!("nativ64-gpu: tex-plan: no thread for the recipes");
+        }
+        tx
+    });
+    // A failed send leaves the program without recipes, as before.
+    let _ = queue.send((hash, stage.to_string(), blob.to_vec()));
+}
+
+/// The recipes of the program `hash` once the worker has published them. Read at every draw:
+/// a missing answer is not kept anywhere.
+pub(super) fn ready(hash: u64) -> Option<Arc<Recipes>> {
+    READY.lock().unwrap().as_ref()?.get(&hash)?.clone()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -557,6 +601,23 @@ mod tests {
         assert_eq!(up(either), 0xffff);
         assert_eq!(up(or), 0xffff);
         assert_eq!(upper_bound(&r.nodes, sum, 1), u32::MAX, "depth cap");
+    }
+
+    #[test]
+    fn the_worker_publishes_after_the_request_and_not_before() {
+        let hash = 0x918_0000_0000_0001;
+        assert!(ready(hash).is_none());
+        request(hash, "pixel", b"not a program");
+        request(hash, "pixel", b"not a program");
+        let start = std::time::Instant::now();
+        let r = loop {
+            if let Some(r) = ready(hash) {
+                break r;
+            }
+            assert!(start.elapsed().as_secs() < 10, "never published");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert_eq!(r.unknown, [Unknown::NoRecipe]);
     }
 
     #[test]
