@@ -1970,6 +1970,10 @@ impl<'a> Tr<'a> {
             return;
         }
         self.st().marked = true;
+        if crate::backend::vk::feedback::mark_form() == 2 {
+            self.mark_body(index);
+            return;
+        }
         let f = match self.res().mark {
             Some(f) => f,
             None => {
@@ -2018,7 +2022,11 @@ impl<'a> Tr<'a> {
                 let p = t.g.t_ptr(StorageClass::PhysicalStorageBuffer, tu);
                 let ptr = t.g.op(Op::ConvertUToPtr, p, &[mark]);
                 let (scope, relaxed) = (t.g.k(1), t.g.k(0));
-                let seen = t.g.op(Op::AtomicLoad, tu, &[ptr, scope, relaxed]);
+                let seen = if crate::backend::vk::feedback::mark_form() == 3 {
+                    t.g.op(Op::Load, tu, &[ptr, 2, 4])
+                } else {
+                    t.g.op(Op::AtomicLoad, tu, &[ptr, scope, relaxed])
+                };
                 let fresh = t.g.op(Op::INotEqual, tb, &[seen, stamp]);
                 t.guarded(Some(fresh), |t| {
                     let old = t.bda_atomic_u32(Op::AtomicExchange, mark, stamp);

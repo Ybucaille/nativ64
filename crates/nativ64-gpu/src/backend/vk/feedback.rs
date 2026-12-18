@@ -26,6 +26,25 @@ pub(crate) fn lazy_tex() -> bool {
     cfg!(test) || *ON.get_or_init(|| lazy_from(std::env::var_os("NATIV64_LAZY_TEX")))
 }
 
+/// The form of the marks of a feedback run, for comparing them: 1 one shared function (the
+/// default), 2 the sequence inlined at each site, 3 the shared function with a plain read
+/// in place of the atomic one. `NATIV64_MARK_FORM=inline|plain`.
+pub(crate) fn mark_form() -> u8 {
+    static F: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *F.get_or_init(|| match std::env::var("NATIV64_MARK_FORM").as_deref() {
+        Ok("inline") => 2,
+        Ok("plain") => 3,
+        _ => 1,
+    })
+}
+
+/// With `NATIV64_REPLAY_FEEDBACK=1` a replay gets a feedback buffer too, so that the marks
+/// run on the GPU and their cost can be timed (nothing reads the list back).
+pub(crate) fn replay_feedback() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| lazy_from(std::env::var_os("NATIV64_REPLAY_FEEDBACK")))
+}
+
 /// The opt-in rule: set and not `0`.
 fn lazy_from(v: Option<std::ffi::OsString>) -> bool {
     v.is_some_and(|v| v != "0")
