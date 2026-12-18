@@ -54,10 +54,13 @@ static QUEUE: OnceLock<mpsc::Sender<(u64, String, Vec<u8>)>> = OnceLock::new();
 /// (`NATIV64_RECIPES_SYNC=1` analyses on the spot, for replays).
 pub(super) fn request(hash: u64, stage: &str, blob: &[u8]) {
     {
+        // A second pipeline with the same blob must not erase what the first one published.
         let mut ready = READY.lock().unwrap();
-        if ready.get_or_insert_default().insert(hash, None).is_some() {
+        let ready = ready.get_or_insert_default();
+        if ready.contains_key(&hash) {
             return;
         }
+        ready.insert(hash, None);
     }
     // Replays measure the recipes: there the analysis is done before the draw returns.
     if std::env::var_os("NATIV64_RECIPES_SYNC").is_some() {
@@ -809,6 +812,9 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         };
         assert_eq!(r.unknown, [Unknown::NoRecipe]);
+        // a later pipeline with the same blob asks again: the answer stays
+        request(hash, "pixel", b"not a program");
+        assert!(ready(hash).is_some());
     }
 
     #[test]
