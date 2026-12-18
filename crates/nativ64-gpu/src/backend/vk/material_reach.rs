@@ -437,13 +437,29 @@ impl<'a> Trace<'a> {
     fn offset(&mut self, delta: Option<NodeId>, id: NodeId, mut imm: i64) -> Option<NodeId> {
         let mut variable = None;
         for term in delta.into_iter().chain([id]) {
-            match self.out.nodes[term as usize] {
-                Node::Const(x) => imm += i64::from(x),
-                _ if variable.is_none() => variable = Some(term),
-                _ => {
+            if let Node::Const(x) = self.out.nodes[term as usize] {
+                imm += i64::from(x);
+            } else if let Some(x) = variable {
+                // Both terms vary. Prove the whole sum before emitting either Add.
+                let max = i64::from(self.upper(x)) + i64::from(self.upper(term)) + imm;
+                if imm < 0 || max > i64::from(u32::MAX) {
                     self.fail(Unknown::Overflow);
                     return None;
                 }
+                // Independent unions would pair offsets from different paths.
+                let single = |n| singleton(&self.out.nodes, n, 8);
+                if !single(x) || !single(term) {
+                    self.fail(Unknown::Limit);
+                    return None;
+                }
+                let sum = self.out.node(Node::Add(x, term));
+                if imm == 0 {
+                    return Some(sum);
+                }
+                let k = self.out.node(Node::Const(imm as u32));
+                return Some(self.out.node(Node::Add(sum, k)));
+            } else {
+                variable = Some(term);
             }
         }
         match variable {
@@ -458,6 +474,33 @@ impl<'a> Trace<'a> {
                 None
             }
         }
+    }
+}
+
+// At most one value per draw, including the slot of any intermediate view.
+fn singleton(nodes: &[Node], id: NodeId, depth: usize) -> bool {
+    let Some(depth) = depth.checked_sub(1) else {
+        return false;
+    };
+    let one = |n| singleton(nodes, n, depth);
+    match nodes[id as usize] {
+        Node::Const(_) | Node::RootConstant { .. } => true,
+        Node::Load { buffer, offset } => {
+            one(offset)
+                && match buffer {
+                    Buffer::Root { .. } => true,
+                    Buffer::View(
+                        Descriptor::Heap { offset } | Descriptor::Table { offset, .. },
+                    ) => one(offset),
+                }
+        }
+        Node::Add(x, y)
+        | Node::Mul(x, y)
+        | Node::Shl(x, y)
+        | Node::Shr(x, y)
+        | Node::And(x, y)
+        | Node::Or(x, y) => one(x) && one(y),
+        Node::Union(_) | Node::Unknown(_) => false,
     }
 }
 
@@ -612,6 +655,39 @@ mod tests {
         assert_eq!(up(either), 0xffff);
         assert_eq!(up(or), 0xffff);
         assert_eq!(upper_bound(&r.nodes, sum, 1), u32::MAX, "depth cap");
+    }
+
+    #[test]
+    fn smem_proves_both_variable_terms_and_the_immediate() {
+        let r = sample(vec![
+            0x870bc00d, // s11 = s13 & 64
+            0x800f0b0f, // s15 = heap + s11
+            0x870aa00e, // s10 = s14 & 32
+        ]);
+        assert!(r.unknown.is_empty(), "{r:?}");
+        let [Descriptor::Heap { offset }] = r.images[..] else {
+            panic!("{r:?}")
+        };
+        assert!(matches!(r.nodes[offset as usize], Node::Add(..)));
+        assert_eq!(upper_bound(&r.nodes, offset, 8), 96);
+
+        let code = 0xbf810000u32.to_le_bytes();
+        let f = ir::build(&code, 0, true, &EntryRegs::new()).unwrap();
+        let mut t = Trace::new(&f, &[], 0);
+        let x = t.out.node(Node::RootConstant { param: 0, dword: 0 });
+        let mask = t.out.node(Node::Const(31));
+        let y = t.out.node(Node::And(x, mask));
+        let room = i64::from(u32::MAX) - 62;
+        let sum = t.offset(Some(y), y, room).unwrap();
+        assert_eq!(t.upper(sum), u32::MAX);
+        assert!(t.out.unknown.is_empty());
+        assert_eq!(t.offset(Some(y), y, room + 1), None);
+        assert_eq!(t.offset(Some(x), y, 0), None);
+        assert_eq!(t.offset(Some(y), y, -1), None);
+        assert_eq!(t.out.unknown, [Unknown::Overflow]);
+        let either = t.out.node(Node::Union(vec![y, mask]));
+        assert_eq!(t.offset(Some(y), either, 0), None);
+        assert!(t.out.unknown.contains(&Unknown::Limit));
     }
 
     #[test]
