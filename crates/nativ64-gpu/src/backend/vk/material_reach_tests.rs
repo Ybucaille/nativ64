@@ -226,6 +226,7 @@ fn the_inputs_of_an_evaluation_change_with_what_it_reads() {
         let mut key = Vec::new();
         inputs(
             &recipes,
+            &Reads::of(&recipes),
             &Draw {
                 args: a,
                 heaps: &heaps,
@@ -275,4 +276,174 @@ fn written_ranges_merge_and_live_one_more_execute() {
     assert!(plan.written.overlaps(100, 4) && plan.written.overlaps(200, 4));
     plan.begin(std::iter::empty());
     assert!(!plan.written.overlaps(100, 4));
+}
+
+/// `heap[i]` for every `i` below a count read at the first dword of the window's table.
+fn counted(f: &mut Fake, count: u32, written: &Written) -> Reach {
+    for i in 0..16u32 {
+        f.views.insert(HEAP + 32 * u64::from(i), 2000 + i);
+    }
+    f.memory.insert(BUFFER, count);
+    let mut r = Recipes::default();
+    let at = r.node(Node::Const(WINDOW_TABLE));
+    let zero = r.node(Node::Const(0));
+    let count = r.node(Node::Load {
+        buffer: Buffer::View(Descriptor::Table {
+            param: 0,
+            offset: at,
+        }),
+        offset: zero,
+    });
+    let i = r.node(Node::Bound { count, max: 8 });
+    let five = r.node(Node::Const(5));
+    let offset = r.node(Node::Shl(i, five));
+    r.images.push(Descriptor::Heap { offset });
+    let a = args(0);
+    let heaps = [Heap::new(HEAP, SLOTS)];
+    let draw = Draw {
+        args: &a,
+        heaps: &heaps,
+    };
+    evaluate(&r, &draw, f, written, &mut { PLAN_CAP })
+}
+
+#[test]
+fn a_bound_follows_the_count_read() {
+    let mut f = fake();
+    let r = counted(&mut f, 3, &Written::default());
+    assert_eq!(indices(&r), [2000, 2001, 2002]);
+    assert!(r.why.is_empty(), "{:?}", r.why);
+    let r = counted(&mut f, 8, &Written::default());
+    assert_eq!(indices(&r).len(), 8);
+    assert!(r.why.is_empty(), "{:?}", r.why);
+    // a loop that runs its body at least once
+    let r = counted(&mut f, 0, &Written::default());
+    assert_eq!(indices(&r), [2000]);
+}
+
+#[test]
+fn a_bound_over_the_cap_keeps_the_cap_and_says_so() {
+    let mut f = fake();
+    let r = counted(&mut f, 9, &Written::default());
+    assert_eq!(indices(&r).len(), 8);
+    assert!(r.why.has(Unknown::Limit));
+}
+
+#[test]
+fn a_bound_over_a_gpu_written_count_is_not_complete() {
+    let mut f = fake();
+    let mut w = Written::default();
+    w.add(BUFFER, 4);
+    let r = counted(&mut f, 2, &w);
+    assert_eq!(indices(&r), [2000, 2001]);
+    assert!(r.why.has(Unknown::GpuWritten));
+}
+
+#[test]
+fn a_bound_over_a_count_that_cannot_be_read_gives_no_value() {
+    let mut f = fake();
+    for i in 0..16u32 {
+        f.views.insert(HEAP + 32 * u64::from(i), 2000 + i);
+    }
+    f.memory.remove(&BUFFER);
+    let r = counted_unreadable(&f);
+    assert!(r.views.is_empty());
+    assert!(r.why.has(Unknown::Unreadable));
+}
+
+fn counted_unreadable(f: &Fake) -> Reach {
+    let mut r = Recipes::default();
+    let at = r.node(Node::Const(WINDOW_TABLE));
+    let zero = r.node(Node::Const(0));
+    let count = r.node(Node::Load {
+        buffer: Buffer::View(Descriptor::Table {
+            param: 0,
+            offset: at,
+        }),
+        offset: zero,
+    });
+    let i = r.node(Node::Bound { count, max: 8 });
+    let five = r.node(Node::Const(5));
+    let offset = r.node(Node::Shl(i, five));
+    r.images.push(Descriptor::Heap { offset });
+    let a = args(0);
+    let heaps = [Heap::new(HEAP, SLOTS)];
+    let draw = Draw {
+        args: &a,
+        heaps: &heaps,
+    };
+    evaluate(&r, &draw, f, &Written::default(), &mut { PLAN_CAP })
+}
+
+#[test]
+fn only_plans_candidates_like_cpu() {
+    assert_eq!(mode_from(Some("only")), Mode::Only);
+    assert!(Mode::Only.candidates() && Mode::Cpu.candidates());
+    assert!(!Mode::Shadow.candidates() && !Mode::Off.candidates());
+}
+
+#[test]
+fn only_a_slot_nothing_bounds_asks_for_the_heap() {
+    let mut r = Recipes::default();
+    let offset = r.node(Node::Const(0));
+    r.images.push(Descriptor::Table { param: 1, offset });
+    assert!(!anywhere(&r), "a table's ranges are scanned already");
+    r.images.push(Descriptor::Heap { offset });
+    assert!(anywhere(&r));
+    let mut r = Recipes::default();
+    r.unknown.push(Unknown::Dependency);
+    assert!(anywhere(&r), "an access without an expression");
+}
+
+#[test]
+fn reads_without_an_image_are_counted_once_per_stage_draw() {
+    let mut plan = Plan::default();
+    plan.begin(std::iter::empty());
+    plan.execute.groups = vec![(vec![1, 2], 3), (vec![4], 5)];
+    plan.synced(|i| i != 2);
+    assert_eq!(plan.totals.reads_without_image, 3);
+    plan.begin(std::iter::empty());
+    plan.execute.whole = true;
+    plan.execute.groups = vec![(vec![4], 5)];
+    plan.synced(|_| true);
+    assert_eq!((plan.totals.reads_without_image, plan.totals.whole), (3, 1));
+    assert_eq!(plan.totals.executes, 2);
+}
+
+#[test]
+fn nodes_no_image_depends_on_are_not_evaluated() {
+    let f = fake();
+    let a = args(0);
+    let heaps = [Heap::new(HEAP, SLOTS)];
+    let draw = Draw {
+        args: &a,
+        heaps: &heaps,
+    };
+    let mut recipes = window_recipes();
+    let clean = evaluate(&recipes, &draw, &f, &Written::default(), &mut { PLAN_CAP });
+    // a load that nothing uses, and an unknown that nothing reads
+    let at = recipes.node(Node::Const(WINDOW_TABLE));
+    let zero = recipes.node(Node::Const(0));
+    recipes.node(Node::Load {
+        buffer: Buffer::View(Descriptor::Table {
+            param: 0,
+            offset: at,
+        }),
+        offset: zero,
+    });
+    recipes.node(Node::Unknown(Unknown::Dependency));
+    let (mut with, mut without) = (PLAN_CAP, PLAN_CAP);
+    let r = evaluate(&recipes, &draw, &f, &Written::default(), &mut with);
+    evaluate(
+        &window_recipes(),
+        &draw,
+        &f,
+        &Written::default(),
+        &mut without,
+    );
+    assert_eq!(r, clean);
+    assert!(r.why.is_empty());
+    assert_eq!(with, without, "the unused load spent nothing");
+    let live = live_nodes(&recipes);
+    assert!(!live[live.len() - 1] && !live[live.len() - 2]);
 }

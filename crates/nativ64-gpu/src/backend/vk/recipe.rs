@@ -91,6 +91,13 @@ pub(super) enum Node {
     Or(NodeId, NodeId),
     /// Any of these (the arms of a phi or a select).
     Union(Vec<NodeId>),
+    /// The counter of a loop that runs `count` times (a do-while: its body runs once at
+    /// least): every value from 0 up to `count - 1`, for each value `count` can take. Counts
+    /// above `max` give the values below `max` and `Unknown::Limit`, since the loop may go on.
+    Bound {
+        count: NodeId,
+        max: u32,
+    },
     Unknown(Unknown),
 }
 

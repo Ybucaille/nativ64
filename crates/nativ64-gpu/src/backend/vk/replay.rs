@@ -764,10 +764,15 @@ impl<'g> VkBackend<'g> {
             );
             self.tex.wanted = scan.wanted;
             self.tex.whole = scan.whole;
-            if super::tex_plan::mode() == super::tex_plan::Mode::Cpu {
+            if super::tex_plan::mode().candidates() {
                 let frame = self.frames;
                 if let Some(plan) = self.tex.plan.as_mut() {
                     self.tex.candidates = plan.candidates(frame, super::textures::KEEP);
+                    if super::tex_plan::mode() == super::tex_plan::Mode::Only
+                        && !plan.needs_extras()
+                    {
+                        self.tex.whole.clear();
+                    }
                 }
             }
             let lazy = if self.tex.whole.is_empty() {
@@ -962,10 +967,19 @@ impl<'g> VkBackend<'g> {
                         sampled = Some(indices);
                     }
                 }
-                let shadow = super::tex_plan::mode() == super::tex_plan::Mode::Shadow;
-                if let Some(plan) = self.tex.plan.as_ref().filter(|_| shadow && draws > 0) {
-                    let roots = &self.tex.wanted.indices[..self.tex.wanted.roots()];
-                    plan.report(roots, sampled.as_deref());
+                let mode = super::tex_plan::mode();
+                if draws > 0 && mode == super::tex_plan::Mode::Shadow {
+                    let resident = self.residents();
+                    if let Some(plan) = self.tex.plan.as_mut() {
+                        let roots = &self.tex.wanted.indices[..self.tex.wanted.roots()];
+                        plan.report(roots, sampled.as_deref(), &resident);
+                    }
+                }
+                if draws > 0 && mode.candidates() {
+                    if let Some(mut plan) = self.tex.plan.take() {
+                        plan.synced(|i| !self.lacks_image(i));
+                        self.tex.plan = Some(plan);
+                    }
                 }
             }
         }
@@ -1554,15 +1568,20 @@ impl<'g> VkBackend<'g> {
         self.line_prev = Some((now, self.frames, s.draw_submits, s.draw_submit_ns));
         let frame = self.frames;
         let plan = match self.tex.plan.as_mut() {
-            Some(p) if super::tex_plan::mode() == super::tex_plan::Mode::Cpu => {
+            Some(p) if super::tex_plan::mode().candidates() => {
                 let spent = std::mem::take(&mut self.tex.candidate_time);
+                let scan = std::mem::take(&mut self.tex.candidate_scan);
+                let todo = std::mem::take(&mut self.tex.candidate_todo);
                 format!(
-                    "; {}, candidates {} without image {} ({} MiB), candidate sync {:.2} ms/frame",
+                    "; {}, candidates {} without image {} ({} MiB), candidate sync {:.2} ms/frame \
+                     (visit {:.2}, {} to make or upload per frame)",
                     p.take_line(frame),
                     self.tex.candidates.len(),
                     self.tex.missing.0,
                     self.tex.missing.1 >> 20,
-                    spent.as_secs_f64() * 1e3 / line_frames as f64
+                    spent.as_secs_f64() * 1e3 / line_frames as f64,
+                    scan.as_secs_f64() * 1e3 / line_frames as f64,
+                    todo / line_frames.max(1),
                 )
             }
             _ => String::new(),

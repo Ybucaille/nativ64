@@ -5,7 +5,12 @@
 //! sampling feedback, against what the GPU sampled. `NATIV64_TEX_PLAN=cpu` also gives those
 //! views (the candidates) their images before the rest of the heap gets any
 //! (`VkBackend::fill_candidates`): the ones of the execute first, then those of the draws of
-//! the last frames. No program and no translation key depends on either mode.
+//! the last frames. `NATIV64_TEX_PLAN=only` also makes no extra image (`fill_extras`) for the
+//! heap of an execute whose draws are all planned: a draw whose result is incomplete asks for
+//! them only when it can read the heap at any slot (no recipe, an image access without an
+//! expression, or a heap offset the recipe does not settle); one that indexes a table it binds
+//! is bounded by the table's ranges, which the root scan makes resident already. No program
+//! and no translation key depends on either mode.
 //!
 //! `residency::scan` calls [`Plan::draw`] for every draw, before it drops the tables it has
 //! already read: two draws with the same tables can differ in a root constant. The recipes are
@@ -21,7 +26,7 @@ use super::recipe::{Buffer, Descriptor, Node, NodeId, Recipes, Unknown};
 use super::residency::Heap;
 use super::rootblock::RootArgs;
 use crate::d3d12::descriptor::{self, View};
-use crate::d3d12::resource::info_of_checked;
+use crate::d3d12::resource::{info_of_checked, ResourceDesc};
 use crate::fx::{HashMap, HashSet};
 use nativ64::api_ms_win_core_memory as table;
 use std::collections::{BTreeMap, BTreeSet};
@@ -40,12 +45,22 @@ pub(super) enum Mode {
     Off,
     Shadow,
     Cpu,
+    /// `cpu`, and a heap whose draws are all planned is not filled with extras.
+    Only,
+}
+
+impl Mode {
+    /// The candidates of the draws get their images first.
+    pub(super) fn candidates(self) -> bool {
+        matches!(self, Mode::Cpu | Mode::Only)
+    }
 }
 
 fn mode_from(v: Option<&str>) -> Mode {
     match v {
         Some("shadow") => Mode::Shadow,
         Some("cpu") => Mode::Cpu,
+        Some("only") => Mode::Only,
         _ => Mode::Off,
     }
 }
@@ -383,46 +398,147 @@ impl<W: World> Eval<'_, W> {
                     s.values.into_iter().for_each(|v| out.push(v));
                 }
             }
+            Node::Bound { count, max } => {
+                let count = self.get(*count);
+                out.why.join(count.why);
+                for n in count.values {
+                    for k in 0..n.clamp(1, *max) {
+                        out.push(k);
+                    }
+                    if n > *max {
+                        out.why.add(Unknown::Limit);
+                    }
+                }
+            }
             Node::Unknown(u) => out.why.add(*u),
         }
         out
     }
 }
 
+/// What a recipe reads of a draw, each once: the root constants, the tables and the root
+/// descriptors. Found once per recipe, so that keying a draw does not walk its nodes.
+#[derive(Default)]
+pub(super) struct Reads {
+    constants: Vec<(u32, u32)>,
+    tables: Vec<u32>,
+    views: Vec<u32>,
+    /// The nodes the images' offsets depend on: the others are never evaluated.
+    live: Vec<bool>,
+}
+
+/// The nodes `recipes.images` depend on, by id.
+fn live_nodes(recipes: &Recipes) -> Vec<bool> {
+    let mut live = vec![false; recipes.nodes.len()];
+    let mut todo: Vec<NodeId> = recipes
+        .images
+        .iter()
+        .map(|d| match d {
+            Descriptor::Table { offset, .. } | Descriptor::Heap { offset } => *offset,
+        })
+        .collect();
+    while let Some(id) = todo.pop() {
+        let Some(seen) = live.get_mut(id as usize) else {
+            continue;
+        };
+        if std::mem::replace(seen, true) {
+            continue;
+        }
+        match &recipes.nodes[id as usize] {
+            Node::Load { buffer, offset } => {
+                todo.push(*offset);
+                if let Buffer::View(
+                    Descriptor::Table { offset, .. } | Descriptor::Heap { offset },
+                ) = buffer
+                {
+                    todo.push(*offset);
+                }
+            }
+            Node::Add(a, b)
+            | Node::Mul(a, b)
+            | Node::Shl(a, b)
+            | Node::Shr(a, b)
+            | Node::And(a, b)
+            | Node::Or(a, b) => todo.extend([*a, *b]),
+            Node::Union(of) => todo.extend(of.iter().copied()),
+            Node::Bound { count, .. } => todo.push(*count),
+            Node::Const(_) | Node::RootConstant { .. } | Node::Unknown(_) => {}
+        }
+    }
+    live
+}
+
+impl Reads {
+    pub(super) fn of(recipes: &Recipes) -> Reads {
+        let mut r = Reads {
+            live: live_nodes(recipes),
+            ..Reads::default()
+        };
+        let table = |d: &Descriptor, r: &mut Reads| {
+            if let Descriptor::Table { param, .. } = d {
+                if !r.tables.contains(param) {
+                    r.tables.push(*param);
+                }
+            }
+        };
+        for node in &recipes.nodes {
+            match node {
+                Node::RootConstant { param, dword } => {
+                    if !r.constants.contains(&(*param, *dword)) {
+                        r.constants.push((*param, *dword));
+                    }
+                }
+                Node::Load {
+                    buffer: Buffer::View(d),
+                    ..
+                } => table(d, &mut r),
+                Node::Load {
+                    buffer: Buffer::Root { param },
+                    ..
+                } if !r.views.contains(param) => r.views.push(*param),
+                _ => {}
+            }
+        }
+        recipes.images.iter().for_each(|d| table(d, &mut r));
+        r
+    }
+}
+
 /// What an evaluation of `recipes` reads of the draw: two draws with the same key reach the
 /// same views (the title's memory does not change under the scan of an execute).
-fn inputs(recipes: &Arc<Recipes>, draw: &Draw, key: &mut Vec<u64>) {
+fn inputs(recipes: &Arc<Recipes>, reads: &Reads, draw: &Draw, key: &mut Vec<u64>) {
     key.clear();
     key.push(Arc::as_ptr(recipes) as u64);
     key.push(draw.heaps.first().map_or(0, |h| h.start()));
-    let table = |d: &Descriptor, key: &mut Vec<u64>| {
-        if let Descriptor::Table { param, .. } = d {
-            key.push(draw.args.tables.get(param).copied().unwrap_or(0));
-        }
-    };
-    for node in &recipes.nodes {
-        match node {
-            Node::RootConstant { param, dword } => {
-                let v = draw.args.constants.get(param);
-                let v = v.and_then(|c| c.get(*dword as usize));
-                key.push(v.map_or(u64::MAX, |&v| u64::from(v)));
-            }
-            Node::Load { buffer, .. } => match buffer {
-                Buffer::View(d) => table(d, key),
-                Buffer::Root { param } => {
-                    key.push(draw.args.views.get(param).copied().unwrap_or(0));
-                }
-            },
-            _ => {}
-        }
+    for (param, dword) in &reads.constants {
+        let v = draw.args.constants.get(param);
+        let v = v.and_then(|c| c.get(*dword as usize));
+        key.push(v.map_or(u64::MAX, |&v| u64::from(v)));
     }
-    recipes.images.iter().for_each(|d| table(d, key));
+    for param in &reads.tables {
+        key.push(draw.args.tables.get(param).copied().unwrap_or(0));
+    }
+    for param in &reads.views {
+        key.push(draw.args.views.get(param).copied().unwrap_or(0));
+    }
 }
 
 /// The views `recipes` reach in the state of `draw`. Values that could be proved are kept when
 /// others cannot.
 pub(super) fn evaluate<W: World>(
     recipes: &Recipes,
+    draw: &Draw,
+    world: &W,
+    written: &Written,
+    budget: &mut u64,
+) -> Reach {
+    evaluate_live(recipes, &live_nodes(recipes), draw, world, written, budget)
+}
+
+/// `evaluate` over the nodes `live` marks (`live_nodes`).
+fn evaluate_live<W: World>(
+    recipes: &Recipes,
+    live: &[bool],
     draw: &Draw,
     world: &W,
     written: &Written,
@@ -435,8 +551,8 @@ pub(super) fn evaluate<W: World>(
         budget,
         nodes: Vec::with_capacity(recipes.nodes.len()),
     };
-    for node in &recipes.nodes {
-        let set = e.node(node);
+    for (node, &live) in recipes.nodes.iter().zip(live) {
+        let set = if live { e.node(node) } else { Set::default() };
         e.nodes.push(set);
     }
     let mut out = Reach::default();
@@ -497,6 +613,17 @@ pub(super) fn window_layout(rows: &[(u32, u32, u32)]) -> bool {
     has(3, 0, 1) && has(0, WINDOW_OFFSET.0, 2) && rows.iter().any(|r| r.0 == 5)
 }
 
+/// Whether an incomplete result of `recipes` may stand for a slot of the heap nothing bounds:
+/// an image access without an expression, or a heap offset (a table's slots are bounded by
+/// its declared ranges, which the root scan reads).
+fn anywhere(recipes: &Recipes) -> bool {
+    !recipes.unknown.is_empty()
+        || recipes
+            .images
+            .iter()
+            .any(|d| matches!(d, Descriptor::Heap { .. }))
+}
+
 /// What a stage of a pipeline brings to the plan.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct StagePlan {
@@ -548,6 +675,19 @@ struct Execute {
     ordered: Vec<u32>,
     /// `(slot, registry index)` sets the window's recipe found.
     window: BTreeSet<Vec<(u64, u32)>>,
+    /// Some draw can read the heap at a slot nothing proves (see the module's doc).
+    whole: bool,
+    /// The views of each complete evaluation that reaches some, and the stage-draws that
+    /// used it.
+    groups: Vec<(Vec<u32>, u64)>,
+}
+
+/// What an evaluation of one stage found: kept for the draws that share its inputs.
+#[derive(Clone, Copy)]
+struct Found {
+    why: Reasons,
+    whole: bool,
+    group: Option<usize>,
 }
 
 /// The shadow plan of the backend.
@@ -561,12 +701,24 @@ pub(super) struct Plan {
     own: Written,
     /// The reasons of each evaluation of the execute, by its `inputs`: draws that share a
     /// material are evaluated once. A write between two of them is not seen (`GpuWritten`).
-    memo: HashMap<Vec<u64>, Reasons>,
+    memo: HashMap<Vec<u64>, Found>,
     key: Vec<u64>,
+    /// What each recipe reads of a draw, by the address of its `Arc` (kept alive here).
+    reads: HashMap<usize, (Arc<Recipes>, Arc<Reads>)>,
     /// By registry index, the last frame a draw had it as a candidate.
     recent: HashMap<u32, u64>,
     /// Counted since the last line of `take_line`.
     totals: Totals,
+    /// The textures (key and bytes) the root tables, the candidates and the resident GPU
+    /// written ones reached in all the executes of the run (`report`).
+    union: Union,
+}
+
+#[derive(Default)]
+struct Union {
+    roots: HashMap<(u64, u64), u64>,
+    candidates: HashMap<(u64, u64), u64>,
+    written: HashMap<(u64, u64), u64>,
 }
 
 /// What the plan did since the last memory line.
@@ -578,6 +730,19 @@ struct Totals {
     programs_without: HashSet<u64>,
     cpu: std::time::Duration,
     frame: u64,
+    executes: u64,
+    /// Executes that ask for the heap's extras (`Execute::whole`).
+    whole: u64,
+    /// Stage-draws with a complete result that reaches views, and those with one of them
+    /// without an image.
+    reads: u64,
+    reads_without_image: u64,
+    /// Evaluations made, evaluations found by their inputs, the loads and operations the
+    /// first cost and the time they took.
+    evals: u64,
+    hits: u64,
+    units: u64,
+    eval_time: std::time::Duration,
 }
 
 impl Plan {
@@ -590,6 +755,24 @@ impl Plan {
         self.written = std::mem::take(&mut self.own);
         for (start, len) in before {
             self.written.add(start, len);
+        }
+    }
+
+    /// The execute's draws can read the heap at a slot nothing proves: its extras are needed
+    /// (`NATIV64_TEX_PLAN=only`).
+    pub(super) fn needs_extras(&self) -> bool {
+        self.execute.whole
+    }
+
+    /// The execute is synced: counts its stage-draws that read a view without an image
+    /// (`has_image` says whether a registry index has one, or needs none).
+    pub(super) fn synced(&mut self, has_image: impl Fn(u32) -> bool) {
+        self.totals.executes += 1;
+        self.totals.whole += u64::from(self.execute.whole);
+        for (views, draws) in &self.execute.groups {
+            if !views.iter().all(|&i| has_image(i)) {
+                self.totals.reads_without_image += draws;
+            }
         }
     }
 
@@ -635,13 +818,23 @@ impl Plan {
         self.totals.frame = frame;
         let frames = frame.saturating_sub(t.frame).max(1);
         format!(
-            "plan heap draws {} complete {} without recipe yet {} ({} programs), plan eval {:.2} \
-             ms/frame",
+            "plan heap draws {} complete {} without recipe yet {} ({} programs), reads of complete \
+             draws {} without image {}, executes {} asking for extras {}, plan eval {:.2} \
+             ms/frame (evaluations {} for {} loads and operations in {:.2} ms, {} found by their \
+             inputs)",
             t.heap_draws,
             t.complete,
             t.without,
             t.programs_without.len(),
-            t.cpu.as_secs_f64() * 1e3 / frames as f64
+            t.reads,
+            t.reads_without_image,
+            t.executes,
+            t.whole,
+            t.cpu.as_secs_f64() * 1e3 / frames as f64,
+            t.evals,
+            t.units,
+            t.eval_time.as_secs_f64() * 1e3 / frames as f64,
+            t.hits,
         )
     }
 
@@ -656,7 +849,7 @@ impl Plan {
     ) {
         self.execute.draws += 1;
         let mut why = Reasons::default();
-        let (mut heap, mut without) = (false, false);
+        let (mut heap, mut without, mut whole) = (false, false, false);
         for s in stages {
             heap |= s.heap;
             let found = s
@@ -666,6 +859,7 @@ impl Plan {
             let Some(r) = &found else {
                 if s.heap {
                     without = true;
+                    whole = true;
                     why.add(Unknown::NoRecipe);
                     self.execute.programs_without.insert(s.hash);
                     self.totals.programs_without.insert(s.hash);
@@ -673,23 +867,59 @@ impl Plan {
                 continue;
             };
             let draw = Draw { args, heaps };
-            inputs(r, &draw, &mut self.key);
-            if let Some(&known) = self.memo.get(&self.key) {
-                why.join(known);
-                continue;
-            }
-            let reach = evaluate(r, &draw, &Title, &self.written, &mut self.budget);
-            self.memo.insert(self.key.clone(), reach.why);
-            why.join(reach.why);
-            for &(_, i) in &reach.views {
-                if self.execute.candidates.insert(i) {
-                    self.execute.ordered.push(i);
+            let reads = Arc::clone(
+                &self
+                    .reads
+                    .entry(Arc::as_ptr(r) as usize)
+                    .or_insert_with(|| (Arc::clone(r), Arc::new(Reads::of(r))))
+                    .1,
+            );
+            inputs(r, &reads, &draw, &mut self.key);
+            let found = if let Some(&known) = self.memo.get(&self.key) {
+                self.totals.hits += 1;
+                known
+            } else {
+                let (t, before) = (std::time::Instant::now(), self.budget);
+                let reach = evaluate_live(
+                    r,
+                    &reads.live,
+                    &draw,
+                    &Title,
+                    &self.written,
+                    &mut self.budget,
+                );
+                self.totals.evals += 1;
+                self.totals.units += before - self.budget;
+                self.totals.eval_time += t.elapsed();
+                let group = (reach.why.is_empty() && !reach.views.is_empty()).then(|| {
+                    let views = reach.views.iter().map(|v| v.1).collect();
+                    self.execute.groups.push((views, 0));
+                    self.execute.groups.len() - 1
+                });
+                for &(_, i) in &reach.views {
+                    if self.execute.candidates.insert(i) {
+                        self.execute.ordered.push(i);
+                    }
                 }
-            }
-            if s.window && self.execute.window.len() < 4 {
-                self.execute.window.insert(reach.views);
+                let found = Found {
+                    why: reach.why,
+                    whole: !reach.why.is_empty() && anywhere(r),
+                    group,
+                };
+                if s.window && self.execute.window.len() < 4 {
+                    self.execute.window.insert(reach.views);
+                }
+                self.memo.insert(self.key.clone(), found);
+                found
+            };
+            why.join(found.why);
+            whole |= found.whole;
+            if let Some(g) = found.group {
+                self.execute.groups[g].1 += 1;
+                self.totals.reads += 1;
             }
         }
+        self.execute.whole |= whole;
         self.execute.heap_draws += u64::from(heap);
         self.execute.without += u64::from(without);
         self.execute.complete += u64::from(heap && why.is_empty());
@@ -718,7 +948,8 @@ impl Plan {
 
     /// The report of the execute: what the recipes found against `roots` (what the root
     /// tables reach) and `sampled` (what the GPU reported, None without feedback).
-    pub(super) fn report(&self, roots: &[u32], sampled: Option<&[u32]>) {
+    pub(super) fn report(&mut self, roots: &[u32], sampled: Option<&[u32]>, resident: &[Resident]) {
+        self.note_union(roots, resident);
         let x = &self.execute;
         if x.draws == 0 {
             return;
@@ -736,6 +967,24 @@ impl Plan {
             why.join(", "),
             images(x.candidates.iter().copied()),
             images(roots.iter().copied()),
+        );
+        eprintln!(
+            "tex-plan: execute {n}: union since the start: roots {}; candidates {}; written \
+             resident {}; all three {}; resident now {} images {:.1} MiB, placed {} {:.1} MiB",
+            sizes(self.union.roots.iter()),
+            sizes(self.union.candidates.iter()),
+            sizes(self.union.written.iter()),
+            sizes(
+                self.union
+                    .roots
+                    .iter()
+                    .chain(&self.union.candidates)
+                    .chain(&self.union.written)
+            ),
+            resident.iter().filter(|r| !r.placed).count(),
+            mib(resident.iter().filter(|r| !r.placed).map(|r| r.bytes).sum()),
+            resident.iter().filter(|r| r.placed).count(),
+            mib(resident.iter().filter(|r| r.placed).map(|r| r.bytes).sum()),
         );
         for views in &x.window {
             let list: Vec<String> = views
@@ -780,6 +1029,45 @@ impl Plan {
     }
 }
 
+/// A texture with an image now.
+pub(super) struct Resident {
+    pub(super) key: (u64, u64),
+    pub(super) bytes: u64,
+    pub(super) placed: bool,
+    /// The GPU can write it (a target, a copy, an unordered access view).
+    pub(super) written: bool,
+}
+
+fn mib(bytes: u64) -> f64 {
+    bytes as f64 / f64::from(1 << 20)
+}
+
+/// "`images` images, `MiB` MiB" of textures, each once.
+fn sizes<'a>(of: impl Iterator<Item = (&'a (u64, u64), &'a u64)>) -> String {
+    let seen: HashMap<_, _> = of.map(|(k, b)| (*k, *b)).collect();
+    format!("{} images {:.1} MiB", seen.len(), mib(seen.values().sum()))
+}
+
+impl Plan {
+    /// Adds the textures of `roots`, the candidates of the execute and what is resident and
+    /// written by the GPU to the union of the run.
+    fn note_union(&mut self, roots: &[u32], resident: &[Resident]) {
+        for &i in roots {
+            if let Some((key, bytes)) = image_of(i) {
+                self.union.roots.insert(key, bytes);
+            }
+        }
+        for &i in &self.execute.candidates {
+            if let Some((key, bytes)) = image_of(i) {
+                self.union.candidates.insert(key, bytes);
+            }
+        }
+        for r in resident.iter().filter(|r| r.written) {
+            self.union.written.insert(r.key, r.bytes);
+        }
+    }
+}
+
 /// "`views` views, `images` images, `MiB` MiB" for registry indices: the textures behind
 /// them, each once (buffers count as views only).
 fn images(indices: impl Iterator<Item = u32>) -> String {
@@ -799,14 +1087,18 @@ fn images(indices: impl Iterator<Item = u32>) -> String {
     )
 }
 
+/// What tells two placed textures at one address apart.
+pub(super) fn shape(desc: &ResourceDesc) -> u64 {
+    desc.width << 32 | u64::from(desc.height) << 8 | u64::from(desc.format)
+}
+
 /// The texture behind registry index `i`: what identifies it and its bytes in title memory.
 fn image_of(i: u32) -> Option<((u64, u64), u64)> {
     let (key, desc) = match descriptor::view_at(i as usize)? {
         View::Placed(false, rd, vd) => {
             let address = u64::from(vd[10]) | u64::from(vd[11]) << 32;
             let desc = super::textures::placed_desc(&rd);
-            let shape = desc.width << 32 | u64::from(desc.height) << 8 | u64::from(desc.format);
-            ((address, shape), desc)
+            ((address, shape(&desc)), desc)
         }
         View::Shader(res, _) | View::Unordered(res, ..) => {
             let (desc, _) = info_of_checked(res as *mut _)?;

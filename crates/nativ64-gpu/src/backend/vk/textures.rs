@@ -179,6 +179,10 @@ pub(super) struct TexState {
     pub(super) missing: (u64, u64),
     /// Time in `fill_candidates`, uploads included, since the last memory line.
     pub(super) candidate_time: std::time::Duration,
+    /// Of it, the visit of the candidates that already have an image, and how many were left
+    /// to make or upload (the same period).
+    pub(super) candidate_scan: std::time::Duration,
+    pub(super) candidate_todo: u64,
     /// By registry index, the last frame whose submission had a shader sample it, as the GPU
     /// reported (`feedback.rs`): what the whole-heap shaders reached, joined to `wanted` while
     /// recent (`VkBackend::want_sampled`).
@@ -2020,6 +2024,49 @@ impl<'g> VkBackend<'g> {
         uploaded
     }
 
+    /// The textures that have an image now (`NATIV64_TEX_PLAN` reports).
+    pub(super) fn residents(&self) -> Vec<super::tex_plan::Resident> {
+        let size = |d: &ResourceDesc| crate::texture::Layout::new(d).map_or(0, |l| l.size);
+        let written = |d: &ResourceDesc| d.flags & super::replay::GPU_WRITABLE != 0;
+        let mut out = Vec::new();
+        for (&res, t) in &self.images {
+            if let (Some(_), Some((desc, _))) = (t, info_of_checked(res as *mut _)) {
+                if desc.dimension != 1 {
+                    out.push(super::tex_plan::Resident {
+                        key: (res as u64, 0),
+                        bytes: size(&desc),
+                        placed: false,
+                        written: written(&desc),
+                    });
+                }
+            }
+        }
+        for (key, t) in &self.placed {
+            if t.is_some() {
+                let desc = placed_desc(&key.1);
+                out.push(super::tex_plan::Resident {
+                    key: (key.0, super::tex_plan::shape(&desc)),
+                    bytes: size(&desc),
+                    placed: true,
+                    written: written(&desc),
+                });
+            }
+        }
+        out
+    }
+
+    /// Whether registry index `i` is a texture without an image (a buffer, a sampler or a
+    /// hole needs none).
+    pub(super) fn lacks_image(&self, i: u32) -> bool {
+        match self.tex.entries.get(i as usize) {
+            Some(&(Entry::Texture { res, .. } | Entry::Storage { res, .. })) => {
+                !matches!(self.images.get(&res), Some(Some(_))) && !self.has_twin(res)
+            }
+            Some(Entry::Placed { key, .. }) => !matches!(self.placed.get(key), Some(Some(_))),
+            _ => false,
+        }
+    }
+
     /// Gives each candidate of the texture plan its image and uploads it, in their order and
     /// before `fill_extras`: they evict what no draw of the frame names, never one another, and
     /// fill at most `extra_budget`, so that what the recording makes (targets, copies) keeps
@@ -2061,6 +2108,8 @@ impl<'g> VkBackend<'g> {
             }
             (t.touched, t.frame) = (now, frame);
         }
+        self.tex.candidate_scan += t.elapsed();
+        self.tex.candidate_todo += todo.len() as u64;
         let mut uploaded = false;
         let mut done = HashSet::default();
         let mut done_placed = HashSet::default();

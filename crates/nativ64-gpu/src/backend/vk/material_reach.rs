@@ -126,9 +126,20 @@ enum Kind {
 }
 type Choices = Vec<(Kind, NodeId)>;
 
+/// The bound of a counted loop.
+#[derive(Clone, Copy)]
+enum Count {
+    Literal(u32),
+    /// Read at run time (a root constant or a load): `Node::Bound`.
+    Value(Val),
+}
+
+/// The most iterations of a loop with a run-time bound that are followed.
+const LOOP_MAX: u32 = 8;
+
 // A single-block do { ...; ++i; } while (i < N). Match SSA edges, including
 // the SCC consumed by the branch. In particular a compare of the old i fails.
-fn counted_loop(block: usize, b: &ir::Block) -> Option<(Val, u32)> {
+fn counted_loop(block: usize, b: &ir::Block) -> Option<(Val, Count)> {
     let ir::Term::Branch {
         op,
         cond,
@@ -161,8 +172,11 @@ fn counted_loop(block: usize, b: &ir::Block) -> Option<(Val, u32)> {
     let Src::Val(i) = arg(add, 0)? else {
         return None;
     };
-    let Src::Const(n @ 1..=8) = arg(cmp, 1)? else {
-        return None;
+    let n = match arg(cmp, 1)? {
+        Src::Const(n @ 1..=8) => Count::Literal(n),
+        // a value computed before the loop (not its own counter)
+        Src::Val(n) if n != i && n != next => Count::Value(n),
+        _ => return None,
     };
     let phi = b.phis.iter().find(|p| p.dst == i)?;
     (cond.as_slice() == [(Reg::Scc, Src::Val(flag))]
@@ -177,13 +191,21 @@ fn counted_loop(block: usize, b: &ir::Block) -> Option<(Val, u32)> {
     .then_some((i, n))
 }
 
+/// What the counter of the loop being unrolled stands for.
+#[derive(Clone, Copy)]
+enum Iteration {
+    At(u32),
+    /// Every value up to the bound (`Node::Bound`).
+    Any(NodeId),
+}
+
 struct Trace<'a> {
     f: &'a Func,
     layout: &'a [RootLayout],
     first: u16,
     // None marks the active DFS path. Only completed results are reusable.
     memo: HashMap<Val, Option<Choices>>,
-    iteration: Option<(Val, u32)>,
+    iteration: Option<(Val, Iteration)>,
     out: Recipes,
 }
 
@@ -264,13 +286,21 @@ impl<'a> Trace<'a> {
         let Some((i, n)) = counted_loop(block, &self.f.blocks[block]) else {
             return self.trace(head, 0);
         };
+        let n = match n {
+            Count::Literal(n) => n,
+            Count::Value(count) => {
+                return self
+                    .bounded_loop(i, count, head)
+                    .unwrap_or_else(|| self.trace(head, 0));
+            }
+        };
         let memo = std::mem::take(&mut self.memo);
         let start = self.out.nodes.len();
         let reasons = std::mem::take(&mut self.out.unknown);
         let mut slots = Vec::new();
         for k in 0..n {
             self.memo.clear();
-            self.iteration = Some((i, k));
+            self.iteration = Some((i, Iteration::At(k)));
             let choices = self.trace(head, 0);
             let [slot @ (Kind::View(_), offset)] = choices[..] else {
                 break;
@@ -291,6 +321,47 @@ impl<'a> Trace<'a> {
         }
         self.out.nodes.truncate(start);
         self.trace(head, 0)
+    }
+
+    // A loop that runs a number of times read at run time: its counter is `Node::Bound` over
+    // that number. The slot must be one single view whatever the iteration, without any other
+    // reason to doubt; else the attempt is discarded.
+    fn bounded_loop(&mut self, i: Val, count: Val, head: Src) -> Option<Choices> {
+        let memo = std::mem::take(&mut self.memo);
+        let start = self.out.nodes.len();
+        let reasons = std::mem::take(&mut self.out.unknown);
+        let found = self.bounded_slot(i, count, head);
+        self.iteration = None;
+        let failed = !self.out.unknown.is_empty();
+        self.out.unknown = reasons;
+        self.memo = memo;
+        match found {
+            Some(slot) if !failed => Some(vec![slot]),
+            _ => {
+                self.out.nodes.truncate(start);
+                None
+            }
+        }
+    }
+
+    fn bounded_slot(&mut self, i: Val, count: Val, head: Src) -> Option<(Kind, NodeId)> {
+        self.memo.clear();
+        let [(Kind::Word, count)] = self.trace(Src::Val(count), 0)[..] else {
+            return None;
+        };
+        if matches!(self.out.nodes[count as usize], Node::Const(_)) {
+            return None;
+        }
+        let bound = self.out.node(Node::Bound {
+            count,
+            max: LOOP_MAX,
+        });
+        self.memo.clear();
+        self.iteration = Some((i, Iteration::Any(bound)));
+        let [slot @ (Kind::View(_), offset)] = self.trace(head, 0)[..] else {
+            return None;
+        };
+        (self.memo.contains_key(&i) && self.upper(offset) < u32::MAX).then_some(slot)
     }
 
     fn argument(&mut self, reg: Reg) -> Choices {
@@ -343,7 +414,10 @@ impl<'a> Trace<'a> {
         let choices = match info.def {
             ValDef::Arg => self.argument(info.reg),
             ValDef::Phi { block, index } => match self.iteration {
-                Some((i, k)) if i == v => vec![(Kind::Word, self.out.node(Node::Const(k)))],
+                Some((i, Iteration::At(k))) if i == v => {
+                    vec![(Kind::Word, self.out.node(Node::Const(k)))]
+                }
+                Some((i, Iteration::Any(bound))) if i == v => vec![(Kind::Word, bound)],
                 Some(_) => self.fail(Unknown::Cycle),
                 None => {
                     let args = &self.f.blocks[block].phis[index].args;
@@ -602,6 +676,9 @@ fn singleton(nodes: &[Node], id: NodeId, depth: usize) -> bool {
         | Node::Shr(x, y)
         | Node::And(x, y)
         | Node::Or(x, y) => one(x) && one(y),
+        // one value per value of the count; paired with another set it stays exact when that
+        // one has a single value, and a superset otherwise
+        Node::Bound { count, .. } => one(count),
         Node::Union(_) | Node::Unknown(_) => false,
     }
 }
@@ -640,6 +717,7 @@ fn upper_bound(nodes: &[Node], id: NodeId, depth: usize) -> u32 {
         },
         Node::Shr(x, n) => up(*x) >> konst(*n).map_or(0, |n| n & 31),
         Node::Union(members) => members.iter().map(|m| up(*m)).max().unwrap_or(0),
+        Node::Bound { max, .. } => max.saturating_sub(1),
         _ => u32::MAX,
     }
 }
@@ -928,11 +1006,44 @@ mod tests {
             assert_eq!(offsets, [0, 32, 64, 96]);
         }
         assert_eq!(run(0xbf0a880b, 0xbf85fff5).images.len(), 8);
-        for cmp in [0xbf0a890b, 0xbf0a0e0b, 0xbf09840b] {
-            // 9, root count, inverted
+        for cmp in [0xbf0a890b, 0xbf09840b] {
+            // 9, inverted
             let r = run(cmp, 0xbf85fff5);
             assert!(r.unknown.contains(&Unknown::Cycle), "{r:?}");
         }
+    }
+
+    #[test]
+    fn loop_bounded_by_a_value_read_at_run_time_gives_one_bounded_slot() {
+        let run = |cmp| {
+            sample_with_tail(
+                vec![
+                    0xbe8b0380, // s11 = 0
+                    0x800a0b0b, // loop: s10 = s11 + s11
+                    0x8f0a840a, // s10 <<= 4
+                ],
+                &[0x800b810b, cmp, 0xbf85fff5], // ++s11; compare; branch to loop
+            )
+        };
+        // s11 < s14, the second dword of the root constants at parameter 4
+        let r = run(0xbf0a0e0b);
+        assert!(r.unknown.is_empty(), "{r:?}");
+        let [Descriptor::Heap { offset }] = r.images[..] else {
+            panic!("{r:?}")
+        };
+        assert_eq!(upper_bound(&r.nodes, offset, 8), 7 * 2 * 16);
+        let bound = r
+            .nodes
+            .iter()
+            .find_map(|n| match *n {
+                Node::Bound { count, max } => Some((r.nodes[count as usize].clone(), max)),
+                _ => None,
+            })
+            .expect("a bound");
+        assert_eq!(bound, (Node::RootConstant { param: 4, dword: 1 }, 8));
+        // a bound that is not a value of the program (s13 is the first constant, s9 nothing)
+        let r = run(0xbf0a090b);
+        assert!(r.unknown.contains(&Unknown::Cycle), "{r:?}");
     }
 
     #[test]
