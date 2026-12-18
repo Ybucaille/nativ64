@@ -4212,6 +4212,39 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_large_texture_without_room_does_not_stop_the_smaller_ones() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let pipe = sampling_pipeline(SAMPLING());
+        let sized = |n: u32, rgba: [u8; 4]| {
+            let d = desc(n as u64, n, 1, 28, 0, 0);
+            resource_at(tiled_memory(&d, |_, _, _, _| rgba.to_vec()), d)
+        };
+        let first = sized(8, [0, 0, 255, 255]);
+        // visited before `small`: the address order of the sync
+        let big = sized(128, [255, 0, 0, 255]);
+        let small = sized(8, [255, 255, 0, 255]);
+        assert!(big < small);
+        let (tf, tb, ts) = (table(), table(), table());
+        srv(first, None, tf + 0x20);
+        srv(big, None, tb + 0x20);
+        srv(small, None, ts + 0x20);
+        let target = texture(16, 8, 28, TARGET);
+        let handle = rtv(target);
+        b.execute(&[textured_draw(pipe, handle, tf)]);
+        // room for one more small texture, not for the large one
+        b.budget = Some(b.image_live + b.images[&first].as_ref().unwrap().size);
+        b.frames += 1;
+        b.execute(&[
+            textured_draw(pipe, handle, tb),
+            textured_draw(pipe, handle, ts),
+        ]);
+        assert!(!matches!(b.images.get(&big), Some(Some(_))));
+        assert!(matches!(b.images.get(&small), Some(Some(_))));
+    }
+
+    #[test]
     fn the_scan_follows_the_ranges_of_a_table() {
         use crate::d3d12::rootsig::{Parameter, Range};
         let t = table();

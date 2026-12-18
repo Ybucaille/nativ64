@@ -413,6 +413,9 @@ pub struct VkBackend<'g> {
     /// is made in it, so that a wanted set larger than the budget costs one failure, not one
     /// eviction scan per image.
     pub(super) full_at: Option<u64>,
+    /// The smallest image `full_at` refused: a smaller one may still fit (no eviction is tried
+    /// for it, nothing was left to evict).
+    pub(super) full_size: u64,
     /// Tests: the most device memory the images may hold (a failing allocation beyond it).
     #[cfg(test)]
     pub(super) budget: Option<u64>,
@@ -640,6 +643,7 @@ impl<'g> VkBackend<'g> {
             sanitizer: None,
             extra_full: false,
             full_at: None,
+            full_size: u64::MAX,
             #[cfg(test)]
             budget: None,
             heap: ImageHeap::default(),
@@ -1173,7 +1177,7 @@ impl<'g> VkBackend<'g> {
             let req = d.get_image_memory_requirements(image);
             let full = self.full_at == Some(self.tex.submission);
             let written = desc.flags & GPU_WRITABLE != 0;
-            if full && !written {
+            if full && !written && req.size >= self.full_size {
                 log_once(format!(
                     "no image, the memory is full this submission: {desc:?}"
                 ));
@@ -1223,6 +1227,11 @@ impl<'g> VkBackend<'g> {
                     return None;
                 }
                 log_once(format!("no memory for an image of {desc:?}"));
+                self.full_size = if full {
+                    self.full_size.min(req.size)
+                } else {
+                    req.size
+                };
                 self.full_at = Some(self.tex.submission);
                 d.destroy_image(image, None);
                 return None;
