@@ -42,6 +42,9 @@ mod pool_sparse_probe;
 mod present;
 mod profile;
 mod readback;
+// the producer and the evaluator are not wired to every variant yet
+#[allow(dead_code)]
+mod recipe;
 mod replay;
 mod replay_select;
 mod residency;
