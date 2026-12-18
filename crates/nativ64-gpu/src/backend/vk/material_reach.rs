@@ -414,3 +414,206 @@ impl<'a> Trace<'a> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    const FIELDS: [u32; 6] = [0, 4, 16, 20, 24, 32];
+
+    // Small GFX10 programs with the window's layout. s10 holds a byte
+    // offset, s6 copies the heap, s[12:15] is the sampler (never an image).
+    fn sample(mut words: Vec<u32>) -> Recipes {
+        words.extend([
+            0xbe86030f, 0xbe870380, // s6 = s15, s7 = 0
+            0xf40c0003, 0x14000000, // s_load_dwordx8 s[0:7], s[6:7], s10
+            0xf0800f08, 0x00600402, // image_sample v[4:7], v[2:3], s[0:7], s[12:15]
+            0xbf810000,
+        ]);
+        let code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let regs = EntryRegs::new().with_sgprs(8..16).with_vgprs(0..8);
+        let f = ir::build(&code, 0, true, &regs).unwrap();
+        let row = |root_type, root_slot, first_user_dword, user_sgprs| RootLayout {
+            root_type,
+            root_slot,
+            first_user_dword,
+            user_sgprs,
+            table_offset: 0,
+            base_register: 0,
+        };
+        let layout = [row(3, 0, 8, 1), row(0, 4, 13, 2), row(5, 0, 15, 1)];
+        Trace::new(&f, &layout, 0).images(&[])
+    }
+
+    // Only count fields actually reaching a heap image, through the right
+    // view and byte address. An unrelated load left in the DAG proves nothing.
+    fn fields(r: &Recipes) -> BTreeSet<u32> {
+        let node = |i: NodeId| &r.nodes[i as usize];
+        let record = Node::RootConstant { param: 4, dword: 1 };
+        let mut found = BTreeSet::new();
+        for &image in &r.images {
+            let Descriptor::Heap { offset } = image else {
+                continue;
+            };
+            let &Node::Shl(index, n) = node(offset) else {
+                continue;
+            };
+            if node(n) != &Node::Const(5) {
+                continue;
+            }
+            let &Node::Load {
+                buffer:
+                    Buffer::View(Descriptor::Table {
+                        param: 0,
+                        offset: view,
+                    }),
+                offset: address,
+            } = node(index)
+            else {
+                continue;
+            };
+            if node(view) != &Node::Const(0xa80) {
+                continue;
+            }
+            if node(address) == &record {
+                found.insert(0);
+            } else if let &Node::Add(x, y) = node(address) {
+                for (a, b) in [(x, y), (y, x)] {
+                    if node(a) == &record {
+                        if let &Node::Const(k) = node(b) {
+                            found.insert(k);
+                        }
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn material_index_stays_a_view_load_for_the_draw_write_check() {
+        for k in FIELDS {
+            let r = sample(vec![
+                0xbe890380, // s9 = 0
+                0xf4080004,
+                0xfa000a80,                    // s_load_dwordx4 s[0:3], s[8:9], 0xa80
+                0x810a000e | ((128 + k) << 8), // s_add_i32 s10, s14, k
+                0xf4200100,
+                0x14000000, // s_buffer_load_dword s4, s[0:3], s10
+                0x8f0a8504, // s_lshl_b32 s10, s4, 5
+            ]);
+            assert!(r.unknown.is_empty(), "{r:?}");
+            assert_eq!(fields(&r), BTreeSet::from([k]), "{r:?}");
+        }
+    }
+
+    #[test]
+    fn both_arms_of_a_phi_and_a_select() {
+        for words in [
+            vec![
+                0xbf06800e, // s_cmp_eq_u32 s14, 0
+                0xbf850002, 0xbe8a0380, 0xbf820001, 0xbe8a03a0, // s10 = 0 or 32
+            ],
+            vec![0xbf06800e, 0x850aa080], // s_cselect_b32 s10, 0, 32
+        ] {
+            let r = sample(words);
+            assert!(r.unknown.is_empty(), "{r:?}");
+            let [Descriptor::Heap { offset }] = r.images.as_slice() else {
+                panic!("{r:?}")
+            };
+            let Node::Union(ids) = &r.nodes[*offset as usize] else {
+                panic!("{r:?}")
+            };
+            let values: BTreeSet<_> = ids
+                .iter()
+                .map(|&id| match r.nodes[id as usize] {
+                    Node::Const(x) => x,
+                    _ => panic!("{r:?}"),
+                })
+                .collect();
+            assert_eq!(values, BTreeSet::from([0, 32]));
+        }
+    }
+
+    #[test]
+    fn loop_keeps_the_entry_value_and_reports_the_back_edge() {
+        // s10 = 0; do { s10 += 1 } while s10 < 4
+        let r = sample(vec![0xbe8a0380, 0x800a810a, 0xbf0a840a, 0xbf85fffd]);
+        assert!(r.unknown.contains(&Unknown::Cycle), "{r:?}");
+        assert_eq!(r.images.len(), 1);
+    }
+
+    #[test]
+    fn unbound_input_cannot_be_a_known_index() {
+        let r = sample(vec![]); // s10 is an argument without a layout entry
+        assert!(r.images.is_empty());
+        assert_eq!(r.unknown, [Unknown::Dependency]);
+    }
+
+    fn corpus() -> impl Iterator<Item = (u64, Vec<u8>)> {
+        let dir = std::env::var_os("NATIV64_SHADER_CORPUS").expect("set NATIV64_SHADER_CORPUS");
+        let mut seen = BTreeSet::new();
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "dxbc"))
+            .filter_map(move |p| {
+                let blob = std::fs::read(p).unwrap();
+                let hash = shader::fnv1a64(&blob);
+                seen.insert(hash).then_some((hash, blob))
+            })
+    }
+
+    #[test]
+    #[ignore = "requires both original pass 6667 blobs in NATIV64_SHADER_CORPUS"]
+    fn pass_6667() {
+        let mut pair = BTreeSet::new();
+        for (hash, blob) in corpus() {
+            let stage = match hash {
+                0x6494_81af_d347_47db => "mesh",
+                0x3847_97cb_3a5c_9472 => "pixel",
+                _ => continue,
+            };
+            let r = recipes(&blob, stage);
+            assert!(!r.unknown.contains(&Unknown::NoRecipe), "{stage}");
+            if stage == "pixel" {
+                assert_eq!(fields(&r), BTreeSet::from(FIELDS), "{r:?}");
+            }
+            eprintln!(
+                "{stage} {hash:016x}: {} images, {:?}",
+                r.images.len(),
+                r.unknown
+            );
+            pair.insert(stage);
+        }
+        assert_eq!(pair, BTreeSet::from(["mesh", "pixel"]));
+    }
+
+    #[test]
+    #[ignore = "requires NATIV64_SHADER_CORPUS"]
+    fn corpus_coverage() {
+        // Static coverage only. Count each reason once per program. The
+        // draw evaluator can still reject a load (e.g. GPU-written memory).
+        let (mut full, mut partial, mut unknown, mut empty) = (0usize, 0usize, 0usize, 0usize);
+        let mut why = BTreeMap::<Unknown, usize>::new();
+        for (_, blob) in corpus() {
+            let stage = shader::parse(&blob)
+                .map(|p| p.kind.name())
+                .unwrap_or_default();
+            let r = recipes(&blob, &stage);
+            match (r.images.is_empty(), r.unknown.is_empty()) {
+                (false, true) => full += 1,
+                (false, false) => partial += 1,
+                (true, false) => unknown += 1,
+                (true, true) => empty += 1,
+            }
+            for reason in r.unknown {
+                *why.entry(reason).or_default() += 1;
+            }
+        }
+        let total = full + partial + unknown + empty;
+        assert!(total > 0, "empty corpus");
+        eprintln!("material_reach programs={total} full={full} partial={partial} unknown={unknown} no_recipe_needed={empty} reasons={why:?}");
+    }
+}
