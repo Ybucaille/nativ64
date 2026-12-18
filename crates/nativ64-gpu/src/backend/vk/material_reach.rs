@@ -123,12 +123,64 @@ enum Kind {
 }
 type Choices = Vec<(Kind, NodeId)>;
 
+// A single-block do { ...; ++i; } while (i < N). Match SSA edges, including
+// the SCC consumed by the branch. In particular a compare of the old i fails.
+fn counted_loop(block: usize, b: &ir::Block) -> Option<(Val, u32)> {
+    let ir::Term::Branch {
+        op,
+        cond,
+        taken,
+        fall,
+    } = &b.term
+    else {
+        return None;
+    };
+    let [.., add, cmp] = b.insts.as_slice() else {
+        return None;
+    };
+    if *taken != block
+        || *fall == block
+        || !matches!(
+            (*op, cmp.instr.name()),
+            ("s_cbranch_scc1", "s_cmp_lt_u32") | ("s_cbranch_scc0", "s_cmp_ge_u32")
+        )
+        || !matches!(add.instr.name(), "s_add_u32" | "s_add_i32")
+    {
+        return None;
+    }
+    let &(Reg::Scc, flag) = cmp.dsts.first()? else {
+        return None;
+    };
+    let &(Reg::S(_), next) = add.dsts.first()? else {
+        return None;
+    };
+    let arg = |inst: &Inst, j: usize| inst.srcs.get(j)?.first().copied();
+    let Src::Val(i) = arg(add, 0)? else {
+        return None;
+    };
+    let Src::Const(n @ 1..=8) = arg(cmp, 1)? else {
+        return None;
+    };
+    let phi = b.phis.iter().find(|p| p.dst == i)?;
+    (cond.as_slice() == [(Reg::Scc, Src::Val(flag))]
+        && arg(cmp, 0)? == Src::Val(next)
+        && arg(add, 1)? == Src::Const(1)
+        && phi.args.len() == 2
+        && phi.args.contains(&(block, Src::Val(next)))
+        && phi
+            .args
+            .iter()
+            .any(|&(p, x)| p != block && x == Src::Const(0)))
+    .then_some((i, n))
+}
+
 struct Trace<'a> {
     f: &'a Func,
     layout: &'a [RootLayout],
     first: u16,
     // None marks the active DFS path. Only completed results are reusable.
     memo: HashMap<Val, Option<Choices>>,
+    iteration: Option<(Val, u32)>,
     out: Recipes,
 }
 
@@ -139,6 +191,7 @@ impl<'a> Trace<'a> {
             layout,
             first,
             memo: HashMap::default(),
+            iteration: None,
             out: Recipes::default(),
         }
     }
@@ -153,7 +206,13 @@ impl<'a> Trace<'a> {
     fn images(mut self, used: &[UsedResource]) -> Recipes {
         // ir::lower_mimg puts the resource last, followed only by an optional
         // sampler. Stores and atomics have an extra operand at the front.
-        for i in self.f.blocks.iter().flat_map(|b| &b.insts) {
+        for (block, i) in self
+            .f
+            .blocks
+            .iter()
+            .enumerate()
+            .flat_map(|(k, b)| b.insts.iter().map(move |i| (k, i)))
+        {
             if i.instr.enc != Enc::Mimg || i.instr.name().starts_with("image_bvh") {
                 continue;
             }
@@ -168,7 +227,7 @@ impl<'a> Trace<'a> {
                 self.fail(Unknown::Dependency);
                 continue;
             };
-            for (kind, offset) in self.trace(head, 0) {
+            for (kind, offset) in self.image_choices(block, head) {
                 let Kind::View(base) = kind else {
                     self.fail(Unknown::Dependency);
                     continue;
@@ -193,6 +252,42 @@ impl<'a> Trace<'a> {
             }
         }
         self.out
+    }
+
+    // Substitute one iteration at a time: even i+i must never mix iterations.
+    // Keep the normal memo intact for uses after the loop. If any iteration
+    // needs another phi or more than one slot, discard the entire attempt.
+    fn image_choices(&mut self, block: usize, head: Src) -> Choices {
+        let Some((i, n)) = counted_loop(block, &self.f.blocks[block]) else {
+            return self.trace(head, 0);
+        };
+        let memo = std::mem::take(&mut self.memo);
+        let start = self.out.nodes.len();
+        let reasons = std::mem::take(&mut self.out.unknown);
+        let mut slots = Vec::new();
+        for k in 0..n {
+            self.memo.clear();
+            self.iteration = Some((i, k));
+            let choices = self.trace(head, 0);
+            let [slot @ (Kind::View(_), offset)] = choices[..] else {
+                break;
+            };
+            if !self.memo.contains_key(&i)
+                || !self.out.unknown.is_empty()
+                || !singleton(&self.out.nodes, offset, 8)
+            {
+                break;
+            }
+            slots.push(slot);
+        }
+        self.iteration = None;
+        self.out.unknown = reasons;
+        self.memo = memo;
+        if slots.len() == n as usize {
+            return slots;
+        }
+        self.out.nodes.truncate(start);
+        self.trace(head, 0)
     }
 
     fn argument(&mut self, reg: Reg) -> Choices {
@@ -244,10 +339,14 @@ impl<'a> Trace<'a> {
         let info = self.f.vals[v.0 as usize];
         let choices = match info.def {
             ValDef::Arg => self.argument(info.reg),
-            ValDef::Phi { block, index } => {
-                let args = &self.f.blocks[block].phis[index].args;
-                self.union(args.iter().map(|&(_, s)| s), depth + 1)
-            }
+            ValDef::Phi { block, index } => match self.iteration {
+                Some((i, k)) if i == v => vec![(Kind::Word, self.out.node(Node::Const(k)))],
+                Some(_) => self.fail(Unknown::Cycle),
+                None => {
+                    let args = &self.f.blocks[block].phis[index].args;
+                    self.union(args.iter().map(|&(_, s)| s), depth + 1)
+                }
+            },
             ValDef::Inst { block, index } => {
                 let i = &self.f.blocks[block].insts[index];
                 let lane = i.dsts.iter().position(|&(_, dst)| dst == v).unwrap();
@@ -551,13 +650,18 @@ mod tests {
 
     // Small GFX10 programs with the window's layout. s10 holds a byte
     // offset, s6 copies the heap, s[12:15] is the sampler (never an image).
-    fn sample(mut words: Vec<u32>) -> Recipes {
+    fn sample(words: Vec<u32>) -> Recipes {
+        sample_with_tail(words, &[])
+    }
+
+    fn sample_with_tail(mut words: Vec<u32>, tail: &[u32]) -> Recipes {
         words.extend([
             0xbe86030f, 0xbe870380, // s6 = s15, s7 = 0
             0xf40c0003, 0x14000000, // s_load_dwordx8 s[0:7], s[6:7], s10
             0xf0800f08, 0x00600402, // image_sample v[4:7], v[2:3], s[0:7], s[12:15]
-            0xbf810000,
         ]);
+        words.extend_from_slice(tail);
+        words.push(0xbf810000);
         let code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
         let regs = EntryRegs::new().with_sgprs(8..16).with_vgprs(0..8);
         let f = ir::build(&code, 0, true, &regs).unwrap();
@@ -786,6 +890,42 @@ mod tests {
                 })
                 .collect();
             assert_eq!(values, BTreeSet::from([0, 32]));
+        }
+    }
+
+    #[test]
+    fn loop_image_keeps_iterations_separate_and_requires_the_exact_guard() {
+        let run = |cmp, branch| {
+            sample_with_tail(
+                vec![
+                    0xbe8b0380, // s11 = 0
+                    0x800a0b0b, // loop: s10 = s11 + s11
+                    0x8f0a840a, // s10 <<= 4
+                ],
+                &[0x800b810b, cmp, branch], // ++s11; compare; branch to loop
+            )
+        };
+        for (cmp, branch) in [(0xbf0a840b, 0xbf85fff5), (0xbf09840b, 0xbf84fff5)] {
+            let r = run(cmp, branch);
+            assert!(r.unknown.is_empty(), "{r:?}");
+            let offsets: Vec<_> = r
+                .images
+                .iter()
+                .map(|d| {
+                    let Descriptor::Heap { offset } = *d else {
+                        panic!("{r:?}")
+                    };
+                    assert!(singleton(&r.nodes, offset, 8));
+                    upper_bound(&r.nodes, offset, 8)
+                })
+                .collect();
+            assert_eq!(offsets, [0, 32, 64, 96]);
+        }
+        assert_eq!(run(0xbf0a880b, 0xbf85fff5).images.len(), 8);
+        for cmp in [0xbf0a890b, 0xbf0a0e0b, 0xbf09840b] {
+            // 9, root count, inverted
+            let r = run(cmp, 0xbf85fff5);
+            assert!(r.unknown.contains(&Unknown::Cycle), "{r:?}");
         }
     }
 
