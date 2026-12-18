@@ -7,8 +7,8 @@
 //! hash of the crate's translation sources, stamped by `build.rs`, plus the cache format), the
 //! entry point, the blobs of every stage (their records carry the user-data and root layout, the
 //! registers and the code), the render target formats, the subgroup size, the host's features
-//! and the dual-source flag. An input missing from the key would be a wrong rendering from a
-//! hit: when unsure, it goes in.
+//! and the dual-source and texture feedback flags. A missing input can make a cache hit
+//! render incorrectly.
 //!
 //! One file per entry in `translations/` beside `pipelines.bin`, written beside itself and
 //! renamed over, by a thread of its own (never the render thread). Nothing is indexed in memory:
@@ -424,11 +424,16 @@ struct KeyBuilder(Vec<u8>);
 
 impl KeyBuilder {
     fn new(entry: &str) -> Self {
+        Self::with_feedback(entry, super::feedback::lazy_tex())
+    }
+    fn with_feedback(entry: &str, feedback: bool) -> Self {
         let mut k = Self(Vec::new());
         k.bytes(TRANSLATOR.as_bytes());
         k.bytes(entry.as_bytes());
         k.0.extend(FORMAT.to_le_bytes());
         k.num(u64::from(crate::shader::spirv::emit::title_rt()));
+        // A hit on an unmarked module would silently disable lazy residency.
+        k.num(u64::from(feedback));
         k
     }
     fn bytes(&mut self, b: &[u8]) -> &mut Self {
@@ -909,6 +914,17 @@ mod tests {
         assert_ne!(base, pair_key(b"blob", b"", &[], 64, 64, h, false));
         // the same inputs hash the same
         assert_eq!(pair, pair_key(b"vs", b"ps", &[28], 64, 64, h, false));
+    }
+
+    #[test]
+    fn texture_feedback_separates_cached_stages_and_pairs() {
+        for entry in ["stage", "pair"] {
+            let marked = KeyBuilder::with_feedback(entry, true).finish();
+            let plain = KeyBuilder::with_feedback(entry, false).finish();
+            assert_ne!(marked, plain);
+            // Unit tests enable feedback irrespective of the environment.
+            assert_eq!(KeyBuilder::new(entry).finish(), marked);
+        }
     }
 
     #[test]
