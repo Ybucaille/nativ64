@@ -50,13 +50,24 @@ static READY: Mutex<Option<std::collections::HashMap<u64, Option<Arc<Recipes>>>>
 static QUEUE: OnceLock<mpsc::Sender<(u64, String, Vec<u8>)>> = OnceLock::new();
 
 /// Asks for the recipes of a program, once per blob hash. Never waits: the analysis runs on a
-/// worker thread, whether or not the program's translation came from the cache.
+/// worker thread, whether or not the program's translation came from the cache
+/// (`NATIV64_RECIPES_SYNC=1` analyses on the spot, for replays).
 pub(super) fn request(hash: u64, stage: &str, blob: &[u8]) {
     {
         let mut ready = READY.lock().unwrap();
         if ready.get_or_insert_default().insert(hash, None).is_some() {
             return;
         }
+    }
+    // Replays measure the recipes: there the analysis is done before the draw returns.
+    if std::env::var_os("NATIV64_RECIPES_SYNC").is_some() {
+        let done = Arc::new(recipes(blob, stage));
+        READY
+            .lock()
+            .unwrap()
+            .get_or_insert_default()
+            .insert(hash, Some(done));
+        return;
     }
     let queue = QUEUE.get_or_init(|| {
         let (tx, rx) = mpsc::channel::<(u64, String, Vec<u8>)>();
@@ -470,7 +481,7 @@ fn upper_bound(nodes: &[Node], id: NodeId, depth: usize) -> u32 {
             u32::MAX.checked_shr(top.leading_zeros()).unwrap_or(0)
         }
         Node::Add(x, y) => up(*x).saturating_add(up(*y)),
-        Node::Mul(x, y) => up(*x).checked_mul(up(*y)).unwrap_or(u32::MAX),
+        Node::Mul(x, y) => up(*x).saturating_mul(up(*y)),
         Node::Shl(x, n) => match konst(*n) {
             Some(n) if n < 32 => {
                 let x = up(*x);
