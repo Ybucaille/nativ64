@@ -2073,6 +2073,33 @@ impl<'g> VkBackend<'g> {
         lazy
     }
 
+    /// The registry indices the shaders reported sampling in the last frames that still have no
+    /// view: their number and the first few (index, kind, descriptor words), for the memory
+    /// line. A glyph or atlas that never shows up is one of these.
+    pub(super) fn sampled_without_view(&self) -> String {
+        let mut missing: Vec<u32> = self
+            .tex
+            .sampled
+            .keys()
+            .copied()
+            .filter(|&i| !self.has_view(i))
+            .collect();
+        missing.sort_unstable();
+        let shown: Vec<String> = missing
+            .iter()
+            .take(6)
+            .map(|&i| match self.tex.entries.get(i as usize) {
+                Some(Entry::Texture { res, desc }) => format!("{i}:texture {res} {desc:x?}"),
+                Some(Entry::Placed { key, desc }) => format!("{i}:placed {key:?} {desc:x?}"),
+                Some(Entry::Storage { res, desc }) => format!("{i}:storage {res} {desc:x?}"),
+                Some(Entry::Sampler(_)) => format!("{i}:sampler"),
+                Some(Entry::Hole) => format!("{i}:hole"),
+                None => format!("{i}:beyond the registry"),
+            })
+            .collect();
+        format!("{} [{}]", missing.len(), shown.join("; "))
+    }
+
     /// Whether the descriptor of registry index `i` holds a view (sampled or storage).
     fn has_view(&self, i: u32) -> bool {
         let i = i as usize;
