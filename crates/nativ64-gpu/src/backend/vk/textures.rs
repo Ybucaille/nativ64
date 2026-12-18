@@ -698,6 +698,15 @@ fn srv_layers(w: &[u32; 10]) -> Option<(vk::ImageViewType, u32, u32)> {
     })
 }
 
+/// `items` deduplicated, those with a root mark first, each group in key order.
+fn roots_first<K: Ord + Copy>(mut items: Vec<(K, bool)>) -> Vec<K> {
+    // `false < true`: sort the unmarked after the marked, and keep one entry per key
+    items.sort_unstable_by_key(|&(k, root)| (k, !root));
+    items.dedup_by_key(|&mut (k, _)| k);
+    items.sort_by_key(|&(k, root)| (!root, k));
+    items.into_iter().map(|(k, _)| k).collect()
+}
+
 impl Entry {
     fn missing_srv_type(&self) -> Option<vk::ImageViewType> {
         match self {
@@ -2123,21 +2132,23 @@ impl<'g> VkBackend<'g> {
         // 2. images and uploads: of what the draws can read
         let mut uploaded = false;
         let (mut resources, mut placed, mut storage) = (Vec::new(), Vec::new(), Vec::new());
-        for &i in &self.tex.wanted.indices {
+        let roots = self.tex.wanted.roots();
+        for (n, &i) in self.tex.wanted.indices.iter().enumerate() {
+            let root = n < roots;
             match self.tex.entries.get(i as usize) {
-                Some(Entry::Texture { res, .. }) => resources.push(*res),
+                Some(Entry::Texture { res, .. }) => resources.push((*res, root)),
                 Some(Entry::Storage { res, .. }) => {
-                    resources.push(*res);
+                    resources.push((*res, root));
                     storage.push(*res);
                 }
-                Some(Entry::Placed { key, .. }) => placed.push(*key),
+                Some(Entry::Placed { key, .. }) => placed.push((*key, root)),
                 _ => {}
             }
         }
-        resources.sort_unstable();
-        resources.dedup();
-        placed.sort_unstable();
-        placed.dedup();
+        // what the tables read goes before what the GPU only reported, so that a prediction
+        // never takes the room a certain read needs
+        let resources = roots_first(resources);
+        let placed = roots_first(placed);
         // The images this submission reads are not evicted to make room for one another: a
         // set larger than the budget would evict, make and upload again the same textures in
         // every pass (least recently used order over a cycle). What finds no room has no image
@@ -4212,6 +4223,23 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn what_the_tables_read_is_made_before_what_the_gpu_reported() {
+        // a prediction that is also a root is a root; each group is in key order
+        let items = vec![
+            (9, false),
+            (3, false),
+            (7, true),
+            (3, true),
+            (9, false),
+            (5, true),
+        ];
+        assert_eq!(roots_first(items), [3, 5, 7, 9]);
+        let items = vec![(9, true), (1, false), (4, false), (2, true)];
+        assert_eq!(roots_first(items), [2, 9, 1, 4]);
+        assert_eq!(roots_first(Vec::<(u8, bool)>::new()), Vec::<u8>::new());
+    }
+
+    #[test]
     fn a_large_texture_without_room_does_not_stop_the_smaller_ones() {
         let _changes = crate::backend::vk::tests::gpu_changes_lock();
         let Some(g) = gpu_or_skip() else { return };
@@ -4223,9 +4251,14 @@ pub(super) mod tests {
         };
         let first = sized(8, [0, 0, 255, 255]);
         // visited before `small`: the address order of the sync
-        let big = sized(128, [255, 0, 0, 255]);
-        let small = sized(8, [255, 255, 0, 255]);
-        assert!(big < small);
+        let (mut big, mut small) = (0, 0);
+        for _ in 0..16 {
+            (big, small) = (sized(128, [255, 0, 0, 255]), sized(8, [255, 255, 0, 255]));
+            if big < small {
+                break;
+            }
+        }
+        assert!(big < small, "memory addresses do not grow");
         let (tf, tb, ts) = (table(), table(), table());
         srv(first, None, tf + 0x20);
         srv(big, None, tb + 0x20);

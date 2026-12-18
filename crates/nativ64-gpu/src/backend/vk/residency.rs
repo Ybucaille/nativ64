@@ -112,6 +112,12 @@ impl Wanted {
         }
     }
 
+    /// How many leading indices come from the scan of the submission's own tables; the rest
+    /// are predictions from GPU feedback.
+    pub(super) fn roots(&self) -> usize {
+        self.roots
+    }
+
     pub(super) fn contains(&self, &i: &u32) -> bool {
         if i >= Self::LIMIT {
             return self.high.contains(&i);
