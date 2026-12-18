@@ -374,16 +374,7 @@ impl<'a> Trace<'a> {
 
     // A masked or scaled index may leave enough room for a second descriptor.
     fn upper(&self, id: NodeId) -> u32 {
-        let c = |n: NodeId| match self.out.nodes[n as usize] {
-            Node::Const(k) => Some(k),
-            _ => None,
-        };
-        match self.out.nodes[id as usize] {
-            Node::And(x, y) => c(x).or_else(|| c(y)).unwrap_or(u32::MAX),
-            Node::Shl(_, n) => u32::MAX << c(n).unwrap_or(0),
-            Node::Shr(_, n) => u32::MAX >> c(n).unwrap_or(0),
-            _ => u32::MAX,
-        }
+        upper_bound(&self.out.nodes, id, 8)
     }
 
     // SMEM adds the signed immediate and zero-extended operands in 64 bits.
@@ -412,6 +403,44 @@ impl<'a> Trace<'a> {
                 None
             }
         }
+    }
+}
+
+/// A value no member of the set `id` exceeds (`u32::MAX` when nothing better is proved).
+/// A shift or product that would lose bits gives `u32::MAX`: those results are flagged
+/// `Overflow` by the evaluator, never relied on here.
+fn upper_bound(nodes: &[Node], id: NodeId, depth: usize) -> u32 {
+    let Some(depth) = depth.checked_sub(1) else {
+        return u32::MAX;
+    };
+    let up = |n: NodeId| upper_bound(nodes, n, depth);
+    let konst = |n: NodeId| match nodes[n as usize] {
+        Node::Const(k) => Some(k),
+        _ => None,
+    };
+    match &nodes[id as usize] {
+        Node::Const(k) => *k,
+        Node::And(x, y) => up(*x).min(up(*y)),
+        Node::Or(x, y) => {
+            let top = up(*x).max(up(*y));
+            u32::MAX.checked_shr(top.leading_zeros()).unwrap_or(0)
+        }
+        Node::Add(x, y) => up(*x).saturating_add(up(*y)),
+        Node::Mul(x, y) => up(*x).checked_mul(up(*y)).unwrap_or(u32::MAX),
+        Node::Shl(x, n) => match konst(*n) {
+            Some(n) if n < 32 => {
+                let x = up(*x);
+                if x.leading_zeros() >= n {
+                    x << n
+                } else {
+                    u32::MAX
+                }
+            }
+            _ => u32::MAX,
+        },
+        Node::Shr(x, n) => up(*x) >> konst(*n).map_or(0, |n| n & 31),
+        Node::Union(members) => members.iter().map(|m| up(*m)).max().unwrap_or(0),
+        _ => u32::MAX,
     }
 }
 
@@ -501,6 +530,33 @@ mod tests {
             0x14000000, // s_buffer_load_dword s4, s[0:3], s10
             0x8f0a8504, // s_lshl_b32 s10, s4, 5
         ])
+    }
+
+    #[test]
+    fn upper_bound_follows_masks_shifts_and_sums() {
+        let mut r = Recipes::default();
+        let load = r.node(Node::Load {
+            buffer: Buffer::Root { param: 0 },
+            offset: 0,
+        });
+        let k = |r: &mut Recipes, v| r.node(Node::Const(v));
+        let (c16, c5, c4, cffff) = (k(&mut r, 16), k(&mut r, 5), k(&mut r, 4), k(&mut r, 0xffff));
+        let hi = r.node(Node::Shr(load, c16));
+        let masked = r.node(Node::And(load, cffff));
+        let scaled = r.node(Node::Shl(masked, c5));
+        let sum = r.node(Node::Add(hi, c4));
+        let wide = r.node(Node::Shl(load, c5));
+        let either = r.node(Node::Union(vec![hi, c4]));
+        let or = r.node(Node::Or(masked, c4));
+        let up = |id| upper_bound(&r.nodes, id, 8);
+        assert_eq!(up(load), u32::MAX);
+        assert_eq!(up(hi), 0xffff);
+        assert_eq!(up(scaled), 0xffff << 5);
+        assert_eq!(up(sum), 0xffff + 4);
+        assert_eq!(up(wide), u32::MAX, "a shift that loses bits proves nothing");
+        assert_eq!(up(either), 0xffff);
+        assert_eq!(up(or), 0xffff);
+        assert_eq!(upper_bound(&r.nodes, sum, 1), u32::MAX, "depth cap");
     }
 
     #[test]
@@ -639,30 +695,138 @@ mod tests {
         assert_eq!(pair, BTreeSet::from(["mesh", "pixel"]));
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+    enum Class {
+        Full,
+        Partial,
+        Unknown,
+        Empty,
+    }
+
+    /// `NATIV64_DRAWN`: files of `<stage> <hash>` lines (the programs a replay really drew),
+    /// separated by `:`, to weigh the coverage by what the title draws.
+    fn drawn_sets() -> Vec<(String, BTreeSet<u64>)> {
+        let Some(paths) = std::env::var_os("NATIV64_DRAWN") else {
+            return Vec::new();
+        };
+        std::env::split_paths(&paths)
+            .map(|path| {
+                let text = std::fs::read_to_string(&path).unwrap();
+                let hashes = text
+                    .lines()
+                    .filter_map(|l| u64::from_str_radix(l.split_whitespace().nth(1)?, 16).ok())
+                    .collect();
+                (path.display().to_string(), hashes)
+            })
+            .collect()
+    }
+
     #[test]
     #[ignore = "requires NATIV64_SHADER_CORPUS"]
     fn corpus_coverage() {
         // Static coverage only. Count each reason once per program. The
         // draw evaluator can still reject a load (e.g. GPU-written memory).
-        let (mut full, mut partial, mut unknown, mut empty) = (0usize, 0usize, 0usize, 0usize);
+        let mut programs = Vec::new();
         let mut why = BTreeMap::<Unknown, usize>::new();
-        for (_, blob) in corpus() {
+        // smallest blob per reason that is the program's only reason
+        let mut example = BTreeMap::<Unknown, (usize, u64, String)>::new();
+        for (hash, blob) in corpus() {
             let stage = shader::parse(&blob)
                 .map(|p| p.kind.name())
                 .unwrap_or_default();
+            let start = std::time::Instant::now();
             let r = recipes(&blob, &stage);
-            match (r.images.is_empty(), r.unknown.is_empty()) {
-                (false, true) => full += 1,
-                (false, false) => partial += 1,
-                (true, false) => unknown += 1,
-                (true, true) => empty += 1,
+            let took = start.elapsed();
+            let class = match (r.images.is_empty(), r.unknown.is_empty()) {
+                (false, true) => Class::Full,
+                (false, false) => Class::Partial,
+                (true, false) => Class::Unknown,
+                (true, true) => Class::Empty,
+            };
+            for reason in &r.unknown {
+                *why.entry(*reason).or_default() += 1;
             }
-            for reason in r.unknown {
-                *why.entry(reason).or_default() += 1;
+            if let [only] = r.unknown[..] {
+                let best = example
+                    .entry(only)
+                    .or_insert((usize::MAX, 0, String::new()));
+                if blob.len() < best.0 {
+                    *best = (blob.len(), hash, stage.to_string());
+                }
             }
+            programs.push((hash, stage.to_string(), class, r.unknown.clone(), took));
         }
-        let total = full + partial + unknown + empty;
+        let count = |class: Class| programs.iter().filter(|p| p.2 == class).count();
+        let total = programs.len();
         assert!(total > 0, "empty corpus");
-        eprintln!("material_reach programs={total} full={full} partial={partial} unknown={unknown} no_recipe_needed={empty} reasons={why:?}");
+        eprintln!(
+            "material_reach programs={total} full={} partial={} unknown={} no_recipe_needed={} reasons={why:?}",
+            count(Class::Full),
+            count(Class::Partial),
+            count(Class::Unknown),
+            count(Class::Empty),
+        );
+        let mut times: Vec<_> = programs.iter().map(|p| p.4).collect();
+        times.sort();
+        let sum: std::time::Duration = times.iter().sum();
+        eprintln!(
+            "material_reach time total={sum:?} p50={:?} p95={:?} p99={:?} max={:?}",
+            times[total / 2],
+            times[total * 95 / 100],
+            times[total * 99 / 100],
+            times[total - 1],
+        );
+        let mut slow: Vec<_> = programs.iter().collect();
+        slow.sort_by_key(|p| std::cmp::Reverse(p.4));
+        for p in slow.iter().take(10) {
+            eprintln!(
+                "material_reach slow {} {:016x} {:?} {:?} {:?}",
+                p.1, p.0, p.4, p.2, p.3
+            );
+        }
+        for (reason, (len, hash, stage)) in &example {
+            eprintln!(
+                "material_reach example {reason:?}: {stage} {hash:016x} ({len} bytes), only reason"
+            );
+        }
+        for (name, drawn) in drawn_sets() {
+            let mut by = BTreeMap::<Class, usize>::new();
+            let mut reasons = BTreeMap::<Unknown, usize>::new();
+            let mut time = std::time::Duration::ZERO;
+            let mut seen = 0;
+            for p in programs.iter().filter(|p| drawn.contains(&p.0)) {
+                seen += 1;
+                *by.entry(p.2).or_default() += 1;
+                time += p.4;
+                for reason in &p.3 {
+                    *reasons.entry(*reason).or_default() += 1;
+                }
+            }
+            eprintln!(
+                "material_reach drawn {name}: listed={} in_corpus={seen} {by:?} reasons={reasons:?} time={time:?}",
+                drawn.len()
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "diagnostic: NATIV64_DUMP_BLOBS=<blob files separated by :>"]
+    fn dump_ir() {
+        let paths = std::env::var_os("NATIV64_DUMP_BLOBS").expect("set NATIV64_DUMP_BLOBS");
+        for path in std::env::split_paths(&paths) {
+            let blob = std::fs::read(&path).unwrap();
+            let p = shader::parse(&blob).unwrap();
+            let rec = p.record().unwrap();
+            let code = io::stage_code(&p, rec);
+            let f = ir::build(
+                &code,
+                gfx10::ENTRY,
+                rec.wave32(),
+                &EntryRegs::from_stage(rec),
+            )
+            .unwrap();
+            eprintln!("=== {}\n{f}", path.display());
+            eprintln!("{:#?}", recipes(&blob, &p.kind.name()));
+        }
     }
 }
