@@ -1471,6 +1471,8 @@ impl<'g> VkBackend<'g> {
             };
             let mut kept = Vec::new();
             for i in indices {
+                // A new resource can now occupy the same address.
+                self.tex.sampled.remove(&i);
                 let entry = view_at(i as usize).map_or(Entry::Hole, |v| self.classify(&v));
                 if let Entry::Texture { res: r, .. } | Entry::Storage { res: r, .. } = &entry {
                     // a live resource at the same address
@@ -2034,9 +2036,9 @@ impl<'g> VkBackend<'g> {
             .copied()
             .filter(|i| !self.tex.wanted.contains(i) && !self.has_view(*i))
             .collect();
-        for &i in self.tex.sampled.keys() {
-            self.tex.wanted.insert(i);
-        }
+        self.tex
+            .wanted
+            .replace_feedback(self.tex.sampled.keys().copied());
         lazy
     }
 
@@ -2071,7 +2073,10 @@ impl<'g> VkBackend<'g> {
                 self.tex.bound3.resize(n, vk::ImageView::null());
             }
         }
+        let mut invalidated = false;
         for (index, v) in changed {
+            // The scan precedes this registry update, even on the first upload pass.
+            invalidated |= self.tex.sampled.remove(&index).is_some();
             self.tex.forget(index);
             let entry = v.as_ref().map_or(Entry::Hole, |v| self.classify(v));
             match &entry {
@@ -2087,6 +2092,11 @@ impl<'g> VkBackend<'g> {
                 _ => {}
             }
             self.tex.entries[index as usize] = entry;
+        }
+        if invalidated && !self.tex.whole.is_empty() {
+            self.tex
+                .wanted
+                .replace_feedback(self.tex.sampled.keys().copied());
         }
         // 2. images and uploads: of what the draws can read
         let mut uploaded = false;
@@ -3856,6 +3866,25 @@ pub(super) mod tests {
         b.execute(&[heap_draw(heap_pipeline(), rtv(target), heap)]);
         assert_eq!(b.tex.sampled[&registry_index(t + 0x20)], 1);
         assert_eq!(b.tex.sampled.len(), 1);
+    }
+
+    #[test]
+    fn a_whole_heap_prediction_cannot_follow_a_recycled_index() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let t = table();
+        let unread = flat([1, 2, 3, 255]);
+        srv(unread, None, t);
+        srv(flat([4, 5, 6, 255]), None, t + 0x20);
+        // Model the previous occupant's report before consuming the new view.
+        let stale = registry_index(t);
+        b.note_sampled(&[stale]);
+        let target = texture(16, 8, 28, TARGET);
+        b.execute(&[heap_draw(heap_pipeline(), rtv(target), heap_at(t, 8))]);
+        assert!(!b.tex.sampled.contains_key(&stale));
+        assert!(!b.tex.wanted.contains(&stale));
+        assert!(!b.images.contains_key(&unread));
     }
 
     #[test]

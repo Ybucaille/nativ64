@@ -81,6 +81,8 @@ pub(super) struct Scanner {
 #[derive(Default)]
 pub(super) struct Wanted {
     pub(super) indices: Vec<u32>,
+    /// Only the suffix after the scan comes from GPU feedback.
+    roots: usize,
     bits: Vec<u64>,
     high: HashSet<u32>,
 }
@@ -90,8 +92,24 @@ impl Wanted {
 
     pub(super) fn clear(&mut self) {
         self.indices.clear();
+        self.roots = 0;
         self.bits.fill(0);
         self.high.clear();
+    }
+
+    /// Rebuild the feedback suffix if a registry change invalidated a prediction
+    /// after the scan. A root table still wants the index, even with its new view.
+    pub(super) fn replace_feedback(&mut self, sampled: impl Iterator<Item = u32>) {
+        for i in self.indices.drain(self.roots..) {
+            if i >= Self::LIMIT {
+                self.high.remove(&i);
+            } else {
+                self.bits[i as usize / 64] &= !(1 << (i % 64));
+            }
+        }
+        for i in sampled {
+            self.insert(i);
+        }
     }
 
     pub(super) fn contains(&self, &i: &u32) -> bool {
@@ -404,6 +422,7 @@ impl Scanner {
                 wanted.insert(index);
             }
         });
+        wanted.roots = wanted.indices.len();
         Scan {
             wanted,
             whole: self.whole,
@@ -415,6 +434,18 @@ impl Scanner {
 mod tests {
     use super::*;
     use crate::d3d12::descriptor::VIEW_TAG;
+
+    #[test]
+    fn replacing_feedback_preserves_root_demand_for_recycled_indices() {
+        let mut wanted = Wanted::default();
+        wanted.insert(9);
+        wanted.roots = wanted.indices.len();
+        wanted.replace_feedback([9, 10, 11, u32::MAX].into_iter());
+        wanted.replace_feedback([11].into_iter());
+        assert_eq!(wanted.indices, [9, 11]);
+        assert!(wanted.contains(&9) && wanted.contains(&11));
+        assert!(!wanted.contains(&10) && !wanted.contains(&u32::MAX));
+    }
 
     #[test]
     fn steady_scans_reuse_storage_and_forget_old_indices() {
