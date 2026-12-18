@@ -433,7 +433,11 @@ impl KeyBuilder {
         k.0.extend(FORMAT.to_le_bytes());
         k.num(u64::from(crate::shader::spirv::emit::title_rt()));
         // A hit on an unmarked module would silently disable lazy residency.
-        k.num(if feedback { u64::from(super::feedback::mark_form()) } else { 0 });
+        k.num(if feedback {
+            u64::from(super::feedback::mark_form())
+        } else {
+            0
+        });
         k
     }
     fn bytes(&mut self, b: &[u8]) -> &mut Self {
