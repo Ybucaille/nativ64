@@ -4038,6 +4038,39 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_texture_made_for_a_report_sees_the_title_write_to_it_afterwards() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let t = table();
+        let d = desc(8, 8, 1, 28, 0, 0);
+        let at = tiled_memory(&d, |_, _, _, _| vec![10, 200, 30, 255]);
+        srv(resource_at(at, d), None, t + 0x20);
+        let heap = heap_at(t, 8);
+        let target = texture(16, 8, 28, TARGET);
+        let list = [heap_draw(heap_pipeline(), rtv(target), heap)];
+        // grey while unknown, then its own
+        b.execute(&list);
+        b.frames += 1;
+        b.execute(&list);
+        assert!(all_pixels(
+            &b.read_back(target).unwrap(),
+            [10, 200, 30, 255]
+        ));
+        // the title rewrites the texels in place (a glyph atlas filled as letters are needed)
+        let next = tiled_memory(&d, |_, _, _, _| vec![250, 10, 20, 255]);
+        let size = Layout::new(&d).unwrap().size as usize;
+        // SAFETY: two committed writable blocks of `size` bytes made above.
+        unsafe { std::ptr::copy_nonoverlapping(next as *const u8, at as *mut u8, size) };
+        b.frames += 1;
+        b.execute(&list);
+        assert!(
+            all_pixels(&b.read_back(target).unwrap(), [250, 10, 20, 255]),
+            "the new texels"
+        );
+    }
+
+    #[test]
     fn a_whole_heap_texture_not_sampled_for_a_while_gives_its_room_to_a_new_one() {
         let _changes = crate::backend::vk::tests::gpu_changes_lock();
         let Some(g) = gpu_or_skip() else { return };
