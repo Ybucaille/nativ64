@@ -719,6 +719,13 @@ impl<'g> VkBackend<'g> {
         let changed = self.draw.mem.changed().to_vec();
         self.drop_placed_over(&changed);
         super::watch::gpu_writes(&self.gpu_written);
+        if super::tex_plan::shadow() {
+            let plan = self.tex.plan.get_or_insert_with(Default::default);
+            plan.begin(self.gpu_written.iter().map(|w| {
+                let len = w.pitch * w.rows.saturating_sub(1) + w.len;
+                (w.address as u64, len as u64)
+            }));
+        }
         self.gpu_written.clear();
         drop(t);
         self.tex.submission += 1;
@@ -744,6 +751,7 @@ impl<'g> VkBackend<'g> {
                 lists,
                 &mut self.tex.reads,
                 std::mem::take(&mut self.tex.wanted),
+                self.tex.plan.as_deref_mut(),
             );
             self.tex.wanted = scan.wanted;
             self.tex.whole = scan.whole;
@@ -918,6 +926,7 @@ impl<'g> VkBackend<'g> {
                 if let Some(t) = self.times.as_mut() {
                     t.collect(&gpu.device);
                 }
+                let mut sampled = None;
                 if feedback {
                     let reported = self
                         .draw
@@ -935,7 +944,12 @@ impl<'g> VkBackend<'g> {
                             ));
                         }
                         self.note_sampled(&indices);
+                        sampled = Some(indices);
                     }
+                }
+                if let Some(plan) = self.tex.plan.as_ref().filter(|_| draws > 0) {
+                    let roots = &self.tex.wanted.indices[..self.tex.wanted.roots()];
+                    plan.report(roots, sampled.as_deref());
                 }
             }
         }

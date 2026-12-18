@@ -42,7 +42,7 @@ mod pool_sparse_probe;
 mod present;
 mod profile;
 mod readback;
-// the producer and the evaluator are not wired to every variant yet
+// no producer builds every node yet
 #[allow(dead_code)]
 mod recipe;
 mod replay;
@@ -59,6 +59,7 @@ mod staging;
 pub(crate) mod subgroup;
 mod swapchain;
 mod tcache;
+mod tex_plan;
 mod textures;
 mod twin;
 mod watch;

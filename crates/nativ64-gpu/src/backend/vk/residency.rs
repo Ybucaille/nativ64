@@ -24,6 +24,7 @@
 use super::log_once;
 use super::pipeline::HeapReads;
 use super::rootblock::RootArgs;
+use super::tex_plan::Plan;
 use crate::d3d12::command::Command;
 use crate::d3d12::descriptor::{registry_index_at, DescriptorHeapData};
 use crate::d3d12::rootobj::RootSignatureData;
@@ -49,6 +50,16 @@ const FALLBACK_SLOTS: u64 = 4096;
 pub(super) struct Heap {
     start: u64,
     end: u64,
+}
+
+impl Heap {
+    pub(super) fn start(&self) -> u64 {
+        self.start
+    }
+
+    pub(super) fn end(&self) -> u64 {
+        self.end
+    }
 }
 
 #[cfg(test)]
@@ -160,6 +171,7 @@ pub(super) fn scan(
     lists: &[Vec<Command>],
     reads: &mut HashMap<u64, HeapReads>,
     wanted: Wanted,
+    mut plan: Option<&mut Plan>,
 ) -> Scan {
     let mut s = Scanner::default();
     for list in lists {
@@ -169,28 +181,36 @@ pub(super) fn scan(
         let mut pipeline = 0usize;
         let mut heaps: Vec<Heap> = Vec::new();
         for c in list {
-            match c {
+            // what a draw or dispatch reads with: its root arguments and signature
+            let drawn = match c {
                 Command::Draw { .. }
                 | Command::DrawIndexed { .. }
                 | Command::DispatchMesh { .. }
-                | Command::DispatchMeshX { .. } => {
-                    let r = reads_of(pipeline, reads);
-                    s.draw(&args, pipeline, signature, &heaps, &r)
-                }
-                Command::Dispatch { .. } => {
-                    let r = reads_of(pipeline, reads);
-                    s.draw(&cargs, pipeline, csignature, &heaps, &r)
-                }
+                | Command::DispatchMeshX { .. } => Some(false),
+                Command::Dispatch { .. } => Some(true),
                 Command::ExecuteIndirect { signature: sig, .. } => {
-                    let r = reads_of(pipeline, reads);
-                    match super::indirect::signature_kind(*sig) {
-                        Some(super::indirect::Kind::Dispatch) => {
-                            s.draw(&cargs, pipeline, csignature, &heaps, &r)
-                        }
-                        Some(_) => s.draw(&args, pipeline, signature, &heaps, &r),
-                        None => {}
-                    }
+                    super::indirect::signature_kind(*sig)
+                        .map(|k| matches!(k, super::indirect::Kind::Dispatch))
                 }
+                _ => None,
+            };
+            if let Some(compute) = drawn {
+                let r = reads_of(pipeline, reads);
+                let (a, sig) = match compute {
+                    true => (&cargs, csignature),
+                    false => (&args, signature),
+                };
+                if let Some(p) = plan.as_deref_mut() {
+                    p.draw(a, &heaps, &r.uavs, &r.stages);
+                }
+                s.draw(a, pipeline, sig, &heaps, &r);
+                continue;
+            }
+            if let Some(p) = plan.as_deref_mut() {
+                note_copy(p, c);
+            }
+            match c {
+                Command::ExecuteIndirect { .. } => {}
                 Command::SetPipeline { pipeline: p } => pipeline = *p,
                 Command::ClearState { pipeline: p } => {
                     pipeline = *p;
@@ -222,6 +242,28 @@ pub(super) fn scan(
         }
     }
     s.finish(wanted)
+}
+
+/// The buffer a copy command of the stream writes, for the shadow plan.
+fn note_copy(plan: &mut Plan, c: &Command) {
+    let (dst, range) = match *c {
+        Command::CopyBufferRegion {
+            dst,
+            dst_offset,
+            len,
+            ..
+        } => (dst, Some((dst_offset, len))),
+        Command::CopyResource { dst, .. } => (dst, None),
+        _ => return,
+    };
+    // SAFETY: a resource the list recorded.
+    let Some((desc, base)) = crate::d3d12::resource::info_of_checked(dst as *mut _) else {
+        return;
+    };
+    if desc.dimension == 1 {
+        let (offset, len) = range.unwrap_or((0, desc.width));
+        plan.write(base.saturating_add(offset), len);
+    }
 }
 
 /// Check the descriptor bytes before reusing a whole-heap snapshot *within* a

@@ -2038,6 +2038,10 @@ pub struct HeapReads {
     /// parameter, slot in the table (the used row's table dword / 8: slots are 32 bytes) and
     /// whether it is an array (a stride), whose length is not known.
     pub views: Vec<(u32, u32, bool)>,
+    /// For the shadow texture plan alone, empty without it: the unordered access views of
+    /// `views` as `(root parameter, slot in the table)`, and each stage's recipes.
+    pub(super) uavs: Vec<(u32, u32)>,
+    pub(super) stages: Vec<super::tex_plan::StagePlan>,
 }
 
 /// The `HeapReads` of the stages of `pd`; what a stage that does not parse reads is not listed
@@ -2052,6 +2056,19 @@ pub fn heap_reads(pd: &PipelineData) -> HeapReads {
             continue;
         };
         out.whole |= r.layout.iter().any(|l| l.root_type == 5);
+        if super::tex_plan::shadow() {
+            let rows: Vec<_> = r
+                .layout
+                .iter()
+                .map(|l| (l.root_type, u32::from(l.root_slot), l.user_sgprs))
+                .collect();
+            if let Some(b) = stage(pd, name) {
+                out.stages.push(super::tex_plan::stage_plan(name, b, &rows));
+            }
+            for u in r.used.iter().filter(|u| u.kind == 3 && u.root_type == 3) {
+                out.uavs.push((u32::from(u.root_slot), u.table_offset / 8));
+            }
+        }
         // shader resource views (kind 0) and unordered access views (kind 3, compute)
         for u in r
             .used

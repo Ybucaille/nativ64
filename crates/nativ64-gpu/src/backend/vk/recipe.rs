@@ -72,9 +72,15 @@ pub(super) enum Buffer {
 pub(super) enum Node {
     Const(u32),
     /// Dword `dword` of the root constants at root parameter `param`.
-    RootConstant { param: u32, dword: u32 },
+    RootConstant {
+        param: u32,
+        dword: u32,
+    },
     /// The dword `offset` bytes into `buffer`.
-    Load { buffer: Buffer, offset: NodeId },
+    Load {
+        buffer: Buffer,
+        offset: NodeId,
+    },
     /// Wrapping, as on the GPU (negative offsets are additions).
     Add(NodeId, NodeId),
     /// `Mul` and `Shl` count lost bits as `Unknown::Overflow`.

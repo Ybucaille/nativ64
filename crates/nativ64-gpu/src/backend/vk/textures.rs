@@ -170,6 +170,8 @@ pub(super) struct TexState {
     pub(super) wanted: super::residency::Wanted,
     /// The heaps a shader of the submission can index anywhere (`residency::Scan::whole`).
     pub(super) whole: Vec<super::residency::Heap>,
+    /// `NATIV64_TEX_PLAN=shadow`: what the recipes of the draws find (observing only).
+    pub(super) plan: Option<Box<super::tex_plan::Plan>>,
     /// By registry index, the last frame whose submission had a shader sample it, as the GPU
     /// reported (`feedback.rs`): what the whole-heap shaders reached, joined to `wanted` while
     /// recent (`VkBackend::want_sampled`).
@@ -3860,7 +3862,7 @@ pub(super) mod tests {
         let mut s = Scanner::default();
         let reads = HeapReads {
             whole: true,
-            views: vec![],
+            ..Default::default()
         };
         s.draw(&Default::default(), 1, 0, &[heap], &reads);
         assert!(s.finish(Default::default()).wanted.indices.is_empty());
