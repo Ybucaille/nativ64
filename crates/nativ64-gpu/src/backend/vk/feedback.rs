@@ -49,6 +49,17 @@ pub struct Feedback<'g> {
     pub address: vk::DeviceAddress,
     /// Words `1 ..= 3 + LIST_CAP` as of the last `end`.
     readback: HostBuf<'g>,
+    /// The stamp of the last execute that began (zero: none yet).
+    stamp: std::cell::Cell<u32>,
+}
+
+/// The stamp after `prev`, never zero, and whether the marks must be cleared first: after
+/// `u32::MAX` the numbers come round again and an old mark could equal the new stamp.
+fn next_stamp(prev: u32) -> (u32, bool) {
+    match prev.checked_add(1) {
+        Some(s) => (s, false),
+        None => (1, true),
+    }
 }
 
 impl<'g> Feedback<'g> {
@@ -108,6 +119,7 @@ impl<'g> Feedback<'g> {
                 memory,
                 address,
                 readback,
+                stamp: std::cell::Cell::new(0),
             };
             let header: [u32; HEADER] = [0, 0, LIST_CAP as u32, marks];
             let bytes: Vec<u8> = header.iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -122,12 +134,30 @@ impl<'g> Feedback<'g> {
         }
     }
 
-    /// Starts an execute: the stamp is set and the list emptied, before any shader runs.
-    pub fn begin(&self, d: &ash::Device, cb: vk::CommandBuffer, stamp: u32) {
+    /// Starts an execute: a stamp of its own is set and the list emptied, before any shader
+    /// runs. Executes of one frame must not share a stamp: an index a shader marked and the
+    /// list had no room for would never be reported again by the next one.
+    pub fn begin(&self, d: &ash::Device, cb: vk::CommandBuffer) -> u32 {
+        let (stamp, wrapped) = next_stamp(self.stamp.get());
+        self.stamp.set(stamp);
+        if wrapped {
+            // SAFETY: `cb` is recording; the buffer lives as long as `self`.
+            unsafe {
+                d.cmd_fill_buffer(
+                    cb,
+                    self.buffer,
+                    4 * (HEADER + LIST_CAP) as u64,
+                    vk::WHOLE_SIZE,
+                    0,
+                )
+            };
+            super::replay::global_barrier(d, cb);
+        }
         let bytes: Vec<u8> = [stamp, 0].iter().flat_map(|w| w.to_le_bytes()).collect();
         // SAFETY: `cb` is recording; the buffer lives as long as `self`.
         unsafe { d.cmd_update_buffer(cb, self.buffer, 0, &bytes) };
         super::replay::global_barrier(d, cb);
+        stamp
     }
 
     /// Ends an execute: what the shaders wrote is copied for the host (made visible to it by
@@ -168,7 +198,15 @@ impl Drop for Feedback<'_> {
 
 #[cfg(test)]
 mod lazy_tests {
-    use super::lazy_from;
+    use super::{lazy_from, next_stamp};
+
+    #[test]
+    fn stamps_count_up_from_one_and_clear_the_marks_when_they_come_round() {
+        assert_eq!(next_stamp(0), (1, false));
+        assert_eq!(next_stamp(1), (2, false));
+        assert_eq!(next_stamp(u32::MAX - 1), (u32::MAX, false));
+        assert_eq!(next_stamp(u32::MAX), (1, true));
+    }
 
     #[test]
     fn lazy_textures_are_off_unless_the_variable_is_set_and_not_zero() {

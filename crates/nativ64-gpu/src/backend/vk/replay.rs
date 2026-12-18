@@ -779,7 +779,6 @@ impl<'g> VkBackend<'g> {
         // the buffer the whole-heap shaders report in, made before the recording starts (it
         // submits once to clear itself); not for a submission with nothing to sample
         let feedback = draws > 0 && self.draw.feedback().is_some();
-        let stamp = (self.frames as u32).wrapping_add(1).max(1);
         let patience = &super::device::PATIENCE_RAN_OUT;
         let waited = patience.load(std::sync::atomic::Ordering::Relaxed);
         let t_submit = std::time::Instant::now();
@@ -800,7 +799,7 @@ impl<'g> VkBackend<'g> {
                 .and_then(Option::as_ref)
                 .filter(|_| feedback)
             {
-                f.begin(d, cb, stamp);
+                f.begin(d, cb);
             }
             for list in lists {
                 self.stats.lists += 1;

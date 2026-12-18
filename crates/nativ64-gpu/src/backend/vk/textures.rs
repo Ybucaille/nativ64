@@ -3924,6 +3924,25 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn executes_of_one_frame_each_report_what_their_shaders_sample() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let t = table();
+        srv(flat([10, 200, 30, 255]), None, t + 0x20);
+        let heap = heap_at(t, 8);
+        let target = texture(16, 8, 28, TARGET);
+        let at = registry_index(t + 0x20);
+        b.execute(&[heap_draw(heap_pipeline(), rtv(target), heap)]);
+        assert_eq!(b.stats.feedback_last, 1);
+        // same frame: the mark of the first execute must not hide the index from the second
+        b.tex.sampled.clear();
+        b.execute(&[heap_draw(heap_pipeline(), rtv(target), heap)]);
+        assert_eq!(b.stats.feedback_last, 1);
+        assert!(b.tex.sampled.contains_key(&at));
+    }
+
+    #[test]
     fn a_whole_heap_draw_falls_back_when_feedback_creation_failed() {
         let _changes = crate::backend::vk::tests::gpu_changes_lock();
         let Some(g) = gpu_or_skip() else { return };
