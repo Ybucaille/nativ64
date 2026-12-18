@@ -1984,7 +1984,13 @@ impl<'a> Tr<'a> {
             let inside = t.g.op(Op::ULessThan, tb, &[index, len]);
             t.guarded(Some(inside), |t| {
                 let mark = t.feedback_word(fb, cap, index);
-                let seen = t.bda_u32(mark);
+                // Other lanes exchange this same word. Even the fast path must
+                // read it atomically, at the same device scope as the exchange.
+                let tu = t.g.t_u32();
+                let p = t.g.t_ptr(StorageClass::PhysicalStorageBuffer, tu);
+                let ptr = t.g.op(Op::ConvertUToPtr, p, &[mark]);
+                let (scope, relaxed) = (t.g.k(1), t.g.k(0));
+                let seen = t.g.op(Op::AtomicLoad, tu, &[ptr, scope, relaxed]);
                 let fresh = t.g.op(Op::INotEqual, tb, &[seen, stamp]);
                 t.guarded(Some(fresh), |t| {
                     let old = t.bda_atomic_u32(Op::AtomicExchange, mark, stamp);
@@ -4951,7 +4957,7 @@ impl<'a> Tr<'a> {
             let texel = self.g.op(Op::CompositeConstruct, tv, &[x; 4]);
             self.guarded(c.active, |t| {
                 let (var, img) = t.atomic_array(dim);
-                let image = t.array_element(var, img, index);
+                let image = t.image_element(var, img, index);
                 t.g.op0(Op::ImageWrite, &[image, coord, texel]);
                 Ok(())
             })?;
@@ -5108,7 +5114,8 @@ impl<'a> Tr<'a> {
         // ImageOperands Lod
         let float = self.g.op(Op::ImageFetch, v4, &[image, coord, 2, lod]);
         let (var, img) = self.texture_array_of(dim, true);
-        let image = self.image_element(var, img, index);
+        // The float fetch already marked this same registry index.
+        let image = self.array_element(var, img, index);
         let vu = self.vec4(Class::Uint);
         let uint = self.g.op(Op::ImageFetch, vu, &[image, coord, 2, lod]);
         let uint = self.g.op(Op::Bitcast, v4, &[uint]);

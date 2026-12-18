@@ -6533,6 +6533,7 @@ pub(crate) mod stage {
         let w = translate(&rooted_ps(&[], &[], 5), None);
         // the marks are there: the early tests are what keeps them cheap
         assert!(count_op(&w, 229) > 0); // OpAtomicExchange
+        assert_eq!(count_op(&w, 227), count_op(&w, 229)); // one OpAtomicLoad per mark
         assert!(has_early_tests(&w));
     }
 
@@ -6540,6 +6541,7 @@ pub(crate) mod stage {
     fn a_pixel_program_that_is_not_whole_heap_keeps_no_early_tests() {
         let w = translate(&rooted_ps(&[], &[], 3), None);
         assert_eq!(count_op(&w, 229), 0);
+        assert_eq!(count_op(&w, 227), 0);
         assert!(!has_early_tests(&w));
     }
 
