@@ -2184,7 +2184,11 @@ impl<'g> VkBackend<'g> {
         }
         // Live, the GPU reports what the whole-heap shaders sample (`want_sampled`); a replay
         // sees one frame and has no later frame to report into, so it makes what they may read.
-        let guess = super::restore::replay_mode() || !super::feedback::lazy_tex();
+        // Feedback creation happens after the first sync. A cached failure
+        // leaves no way to discover missing images on later submissions.
+        let guess = super::restore::replay_mode()
+            || !super::feedback::lazy_tex()
+            || matches!(self.draw.feedback, Some(None));
         self.extras_round(d, cb, guess);
         let _descr = profile::exec_timer(Exec::DescrNs);
         // 3. descriptors: the changed entries (image and sampler), then the image of the
@@ -3917,6 +3921,21 @@ pub(super) mod tests {
         b.execute(&[heap_draw(heap_pipeline(), rtv(target), heap)]);
         assert_eq!(b.tex.sampled[&registry_index(t + 0x20)], 1);
         assert_eq!(b.tex.sampled.len(), 1);
+    }
+
+    #[test]
+    fn a_whole_heap_draw_falls_back_when_feedback_creation_failed() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        b.draw.feedback = Some(None);
+        let t = table();
+        let rgba = [10, 200, 30, 255];
+        srv(flat(rgba), None, t + 0x20);
+        let target = texture(16, 8, 28, TARGET);
+        b.execute(&[heap_draw(heap_pipeline(), rtv(target), heap_at(t, 8))]);
+        assert!(all_pixels(&b.read_back(target).unwrap(), rgba));
+        assert!(b.tex.sampled.is_empty());
     }
 
     #[test]
