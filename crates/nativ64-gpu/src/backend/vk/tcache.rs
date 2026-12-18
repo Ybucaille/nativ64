@@ -760,6 +760,42 @@ fn through(key: Key, translate: impl FnOnce() -> Entry) -> Entry {
 
 // ---- the translations ----
 
+/// `NATIV64_TRANSLATION_LOG=<file>`: appends one line per translation, `<kind> <blob hashes>
+/// <module hashes and word counts>` (`refused` for a refusal), so that two runs (the texture
+/// feedback on and off) can be compared module by module.
+fn log_translation(kind: &str, blobs: &[&[u8]], out: &Result<Vec<&Translated>, &String>) {
+    static FILE: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
+    let Some(file) = FILE.get_or_init(|| {
+        let path = std::env::var_os("NATIV64_TRANSLATION_LOG")?;
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .ok()?;
+        Some(Mutex::new(f))
+    }) else {
+        return;
+    };
+    use std::io::Write;
+    let blobs: Vec<String> = blobs
+        .iter()
+        .map(|b| format!("{:016x}", crate::shader::fnv1a64(b)))
+        .collect();
+    let mods = match out {
+        Ok(v) => v
+            .iter()
+            .map(|t| {
+                let bytes: Vec<u8> = t.words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                format!("{:016x}/{}", crate::shader::fnv1a64(&bytes), t.words.len())
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+        Err(_) => "refused".into(),
+    };
+    let mut f = file.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = writeln!(f, "{kind} {} {mods}", blobs.join(" "));
+}
+
 /// `io::translate_stage_on` of `parsed` (the parse of `blob`), without a link or targets.
 pub(super) fn translate_stage(
     blob: &[u8],
@@ -768,7 +804,7 @@ pub(super) fn translate_stage(
     host: Host,
 ) -> Result<Translated, String> {
     let key = stage_key(blob, subgroup, host);
-    match through(key, || {
+    let got = match through(key, || {
         match io::translate_stage_on(parsed, &[], None, subgroup, host) {
             Ok(t) => Entry::Stages(vec![t]),
             Err(e) => Entry::Refused(e.to_string()),
@@ -780,7 +816,9 @@ pub(super) fn translate_stage(
         Entry::Stages(_) => {
             io::translate_stage_on(parsed, &[], None, subgroup, host).map_err(|e| e.to_string())
         }
-    }
+    };
+    log_translation("stage", &[blob], &got.as_ref().map(|t| vec![t]));
+    got
 }
 
 /// `io::translate_pair_on` of `vs` and `ps` (the parses of the blobs `vs_blob` and `ps_blob`).
@@ -809,7 +847,7 @@ pub(super) fn translate_pair(
         io::translate_pair_sized_on(vs, ps, targets, vs_size, subgroup, host, dual_source)
             .map_err(|e| e.to_string())
     };
-    match through(key, || match fresh() {
+    let got = match through(key, || match fresh() {
         Ok((a, b)) => Entry::Stages(vec![a, b]),
         Err(why) => Entry::Refused(why),
     }) {
@@ -819,7 +857,13 @@ pub(super) fn translate_pair(
         }
         Entry::Refused(why) => Err(why),
         Entry::Stages(_) => fresh(),
-    }
+    };
+    log_translation(
+        "pair",
+        &[vs_blob, ps_blob],
+        &got.as_ref().map(|(a, b)| vec![a, b]),
+    );
+    got
 }
 
 #[cfg(test)]
