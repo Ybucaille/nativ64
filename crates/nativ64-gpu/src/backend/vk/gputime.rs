@@ -17,6 +17,23 @@ const MAX_TIMED: u32 = 16384;
 /// Two per command, and the two of the command buffer.
 const QUERIES: u32 = 2 * MAX_TIMED + 2;
 
+/// `NATIV64_GPU_TIMES_ISOLATE=1`: a full barrier before each timed compute command, so that
+/// its span is the command alone (its execution), not the wait for what came before. Run the
+/// same replay with and without it: the difference is the synchronization bubble.
+fn isolate() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("NATIV64_GPU_TIMES_ISOLATE").as_deref() == Ok("1"))
+}
+
+/// `NATIV64_GPU_TIMES_CALLS=<text>`: every timed command whose program name contains `text`
+/// (a blob hash) is also printed on its own: groups and milliseconds, in submission order.
+fn calls_of() -> Option<&'static str> {
+    static V: OnceLock<Option<String>> = OnceLock::new();
+    V.get_or_init(|| std::env::var("NATIV64_GPU_TIMES_CALLS").ok())
+        .as_deref()
+        .filter(|v| !v.is_empty())
+}
+
 /// How many programs a report lists: None when timing is off.
 fn listed() -> Option<usize> {
     static N: OnceLock<Option<usize>> = OnceLock::new();
@@ -186,6 +203,23 @@ impl GpuTimes {
         }
         self.names.entry(serial).or_insert_with(name);
         self.pending.push(((serial, kind), groups));
+        if isolate() && kind.starts_with("cs") {
+            let all = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+                .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)];
+            // SAFETY: `cb` is recording outside a rendering instance (compute commands end it).
+            unsafe {
+                d.cmd_pipeline_barrier(
+                    cb,
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    vk::DependencyFlags::empty(),
+                    &all,
+                    &[],
+                    &[],
+                )
+            };
+        }
         self.stamp(d, cb, 2 + 2 * i);
         true
     }
@@ -214,6 +248,16 @@ impl GpuTimes {
         self.totals.submissions += 1;
         self.totals.submission_ticks += span(0);
         for (i, (key, groups)) in self.pending.drain(..).enumerate() {
+            if let Some(want) = calls_of() {
+                if let Some(n) = self.names.get(&key.0).filter(|n| n.contains(want)) {
+                    eprintln!(
+                        "nativ64-gputime: call {} {:?} {:.3} ms {n}",
+                        key.1,
+                        groups,
+                        span(2 + 2 * i) as f64 * self.period / 1e6
+                    );
+                }
+            }
             self.totals.add(key, groups, span(2 + 2 * i));
         }
     }

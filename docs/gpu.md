@@ -1063,6 +1063,8 @@ in the title run (pool peak, frame time).
 - `NATIV64_MEM_REPORT=<seconds>` prints the memory line (heap blocks, staging, imports, view
   registry, texture entries, pipelines, image views, host memory) at most once in that period,
   from each submission rather than from presents: scene loads present nothing for minutes.
+- `NATIV64_GPU_TIMES_CALLS=<hash>` also prints each timed command of the programs whose name contains the text: groups and milliseconds.
+- `NATIV64_GPU_TIMES_ISOLATE=1` (with `NATIV64_GPU_TIMES`) adds a full barrier before each timed compute command, so its span is its own execution; the same replay without it gives the span with the wait for the earlier commands, and the difference is the synchronization bubble.
 - `NATIV64_GPU_TIMES=<n>` writes a GPU timestamp before and after each compute dispatch, indirect
   execution (dispatch, draw or mesh, timed as a whole), draw and mesh dispatch (at most 16384 per
   submission) and at each end of the replay's command buffer, and prints every 60 presented
