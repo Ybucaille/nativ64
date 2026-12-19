@@ -15,6 +15,10 @@
 //! - `present`: the previous present's own time; `idle`: the rest, the GPU thread waiting for
 //!   the title or in its own queue code.
 //!
+//! `chunks`, `ovl_rec` and `late` are the counters of `NATIV64_OVERLAP` (`overlap.rs`): the chunks of
+//! the draw command buffer submitted before its last one, the ms of recording done while one was on
+//! the GPU, and the CPU accesses to title memory made while one was (must stay 0).
+//!
 //! `gpu` and `gpu_cmds` are the GPU time of the submissions and of the timed commands
 //! (`gputime.rs`, which times only the window frames and reports its twenty costliest programs
 //! once, at the window's end). `of_*` columns are included in the ones above them. The timing
@@ -54,7 +58,7 @@ pub(super) fn in_window(building: u64) -> bool {
 }
 
 /// The columns, in ms per frame.
-const NAMES: [&str; 22] = [
+const NAMES: [&str; 25] = [
     "gap",
     "begin",
     "prep",
@@ -77,6 +81,9 @@ const NAMES: [&str; 22] = [
     "of_watch",
     "of_upload",
     "of_pipes",
+    "chunks",
+    "ovl_rec",
+    "late",
 ];
 const GAP: usize = 0;
 const BEGIN: usize = 1;
@@ -100,8 +107,11 @@ const DRAWS: usize = 18;
 const OF_WATCH: usize = 19;
 const OF_UPLOAD: usize = 20;
 const OF_PIPES: usize = 21;
+const CHUNKS: usize = 22;
+const OVL_REC: usize = 23;
+const LATE: usize = 24;
 /// The columns that are counts, not nanoseconds.
-const COUNTS: [usize; 2] = [EXECS, DRAWS];
+const COUNTS: [usize; 4] = [EXECS, DRAWS, CHUNKS, LATE];
 
 type Row = (u64, [f64; NAMES.len()]);
 
@@ -130,6 +140,7 @@ fn state() -> std::sync::MutexGuard<'static, State> {
 /// submit totals at the start of the sync, at its end and after the main submission (recording,
 /// queue submit, fence wait, in ns), the time after the submission, and the draws. `record` is
 /// the execute's second half, `post` included.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn execute(
     took: &[u64; super::profile::EXECS],
     total: std::time::Duration,
@@ -138,6 +149,7 @@ pub(super) fn execute(
     submits: [(u64, u64, u64); 3],
     post: std::time::Duration,
     draws: usize,
+    overlap: super::overlap::Totals,
 ) {
     if !enabled() {
         return;
@@ -177,6 +189,9 @@ pub(super) fn execute(
     c[OF_WATCH] += took[Exec::WatchNs as usize];
     c[OF_UPLOAD] += took[Exec::UploadNs as usize];
     c[OF_PIPES] += took[Exec::PipelineNs as usize];
+    c[CHUNKS] += overlap.chunks;
+    c[OVL_REC] += overlap.rec_ns;
+    c[LATE] += overlap.late;
 }
 
 /// The GPU time of one timed submission: its span and the sum of its timed commands, in ns.

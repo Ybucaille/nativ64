@@ -572,7 +572,7 @@ fn skip<T>(s: Skip) -> Result<T, Skip> {
 /// The console's `D3D_PRIMITIVE_TOPOLOGY` values from here on (17 rectangle list, 18 line loop,
 /// 19 quad list, 20 quad strip), and the quad list.
 const CONSOLE_TOPOLOGY: u32 = 17;
-const QUADS: u32 = 19;
+pub(super) const QUADS: u32 = 19;
 /// The rectangle list: three corners per rectangle, the fourth made by a geometry stage.
 const RECTANGLES: u32 = 17;
 
@@ -639,6 +639,11 @@ pub(super) enum ClearValue {
 }
 
 impl<'g> VkBackend<'g> {
+    /// Whether no dynamic rendering instance is open (a chunk may end here, `overlap.rs`).
+    pub(super) fn open_is_none(&self) -> bool {
+        self.draw.open.is_none()
+    }
+
     /// Ends the open rendering instance, if any.
     pub(super) fn end_rendering(&mut self, d: &Device, cb: vk::CommandBuffer) {
         if self.close_rendering(d, cb) {
@@ -1200,6 +1205,7 @@ impl<'g> VkBackend<'g> {
                         return Ok(());
                     }
                     super::capture::note(iv.address + first * size, n * size);
+                    super::overlap::cpu_access();
                     // SAFETY: the whole index view translated above, so its pages are
                     // committed and readable; the range is inside it.
                     let raw = unsafe {
@@ -2298,5 +2304,92 @@ pub(super) mod tests {
         list.push(draw(3));
         b.execute(&[list]);
         assert_eq!(b.stats.draw_skips.pipeline, 1, "{:?}", b.stats);
+    }
+
+    /// R3: the draws of three passes, cut between the passes (a barrier ends a rendering
+    /// instance), paint the same pixels as the list in one buffer.
+    #[test]
+    fn draws_cut_between_rendering_instances_paint_the_same_pixels() {
+        use super::super::overlap::{force, totals};
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let run = |chunked: bool| {
+            let _p = force(chunked.then_some(std::time::Duration::ZERO));
+            let mut b = VkBackend::new(&g);
+            let target = texture(16, 8, 28, 1);
+            let handle = rtv(target);
+            let verts = title_memory(&floats(&TRIANGLE));
+            let mut half = TRIANGLE;
+            for v in 0..3 {
+                half[4 * v] = (half[4 * v] + 1.0) / 2.0 - 1.0;
+            }
+            let left = title_memory(&floats(&half));
+            let pipe = pipeline(
+                stage::draw_vs_pulling_from_a_root_buffer(),
+                stage::draw_ps_writing_root_constants(),
+                None,
+            );
+            let root = |address| Command::RootView {
+                compute: false,
+                slot: 0,
+                view: RootView::Srv,
+                address,
+            };
+            let mut list = clear(handle, [0.0, 0.0, 1.0, 1.0]);
+            list.extend(state(pipe, handle));
+            for (v, rgba) in [
+                (verts, [1.0, 0.0, 0.0, 1.0]),
+                (left, [0.0, 1.0, 0.0, 1.0]),
+                (left, [1.0, 1.0, 0.0, 1.0]),
+            ] {
+                list.extend([root(v), constants(1, rgba), draw(3), Command::Barriers(vec![])]);
+            }
+            let before = totals();
+            b.execute(&[list]);
+            assert_eq!(b.stats.drawn, 3, "{:?}", b.stats);
+            (b.read_back(target).unwrap().bytes, totals().since(before))
+        };
+        let (off, none) = run(false);
+        assert_eq!(none.chunks, 0);
+        let (on, t) = run(true);
+        assert!(t.chunks >= 3, "{t:?}: one cut per pass was expected");
+        assert_eq!(off, on);
+    }
+
+    /// R3: draws keep one rendering instance open, and no chunk ends inside it: the cuts of a
+    /// run of draws are all before the first one.
+    #[test]
+    fn no_chunk_ends_inside_an_open_rendering_instance() {
+        use super::super::overlap::{force, totals};
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let _p = force(Some(std::time::Duration::ZERO));
+        let mut b = VkBackend::new(&g);
+        let target = texture(16, 8, 28, 1);
+        let handle = rtv(target);
+        let verts = title_memory(&floats(&TRIANGLE));
+        let pipe = pipeline(
+            stage::draw_vs_pulling_from_a_root_buffer(),
+            stage::draw_ps_writing_root_constants(),
+            None,
+        );
+        let mut list = clear(handle, [0.0, 0.0, 1.0, 1.0]);
+        list.extend(state(pipe, handle));
+        list.extend([
+            Command::RootView {
+                compute: false,
+                slot: 0,
+                view: RootView::Srv,
+                address: verts,
+            },
+            constants(1, [1.0, 0.0, 0.0, 1.0]),
+        ]);
+        let before_draws = list.len() as u64;
+        list.extend([draw(3), constants(1, [0.0, 1.0, 0.0, 1.0]), draw(3), draw(3)]);
+        let before = totals();
+        b.execute(&[list]);
+        assert_eq!(b.stats.drawn, 3, "{:?}", b.stats);
+        assert_eq!(totals().since(before).chunks, before_draws);
+        assert_eq!(pixel(&b.read_back(target).unwrap(), 4, 4), [0, 255, 0, 255]);
     }
 }

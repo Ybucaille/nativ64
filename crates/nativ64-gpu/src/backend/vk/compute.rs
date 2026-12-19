@@ -994,4 +994,121 @@ pub(super) mod tests {
         cs.apply(&sig(true));
         assert!(cs.tables.is_empty() && gfx.tables.len() == 1);
     }
+
+    /// Chained dispatches with a chunk cut after each command that may be cut.
+    fn chain(pipe: usize, out: u64, index: u32, table: u64, n: usize) -> Vec<Command> {
+        (0..n)
+            .flat_map(|_| dispatch(pipe, out, index, table))
+            .collect()
+    }
+
+    /// The period of "always due": every allowed command end cuts.
+    fn eager() -> super::super::overlap::Forced {
+        super::super::overlap::force(Some(std::time::Duration::ZERO))
+    }
+
+    /// Chunked (always due) or not, whatever the environment says.
+    fn forced(chunked: bool) -> super::super::overlap::Forced {
+        super::super::overlap::force(chunked.then_some(std::time::Duration::ZERO))
+    }
+
+    #[test]
+    fn chunked_dispatches_give_the_bytes_of_one_buffer_and_open_each_chunk_with_a_barrier() {
+        use super::super::overlap::totals;
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let run = |chunked: bool| {
+            let _p = forced(chunked);
+            let mut b = VkBackend::new(&g);
+            let (tex, table, index) = unordered(4);
+            let out = title_memory(&[0u8; 64]);
+            let pipe = compute_pipeline(Some(WRITER));
+            let before = totals();
+            b.execute(&[chain(pipe, out, index, table, 6)]);
+            assert_eq!(b.stats.dispatched, 6, "{:?}", b.stats);
+            (
+                words_at(out, 16),
+                b.read_back(tex).expect("the image").bytes,
+                totals().since(before),
+            )
+        };
+        let (words, image, off) = run(false);
+        assert_eq!((off.chunks, off.barriers), (0, 0), "off: one buffer");
+        let (words2, image2, on) = run(true);
+        assert!(on.chunks > 1, "{on:?}: the list was not cut");
+        assert_eq!(words, words2);
+        assert_eq!(image, image2);
+        // R2: each chunk after the first opens with its barrier
+        assert_eq!(on.barriers, on.chunks, "{on:?}");
+        assert_eq!(on.late, 0);
+    }
+
+    /// R1: the copy of a buffer is made by the CPU while the list is recorded, from the bytes
+    /// the title left there. A chunk submitted before it would run the dispatches first, and the
+    /// copy would read what they wrote (and be counted late).
+    #[test]
+    fn a_cpu_copy_is_recorded_before_any_chunk_is_submitted() {
+        use super::super::overlap::totals;
+        use super::super::replay::tests::buffer;
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let run = |chunked: bool| {
+            let _p = forced(chunked);
+            let mut b = VkBackend::new(&g);
+            let (_, table, index) = unordered(4);
+            let out = title_memory(&[0u8; 64]);
+            let copy = title_memory(&[7u8; 64]);
+            let pipe = compute_pipeline(Some(WRITER));
+            // SAFETY: title memory of 64 bytes made above, for the resources of the test.
+            let (src, dst) = unsafe {
+                (
+                    buffer(std::slice::from_raw_parts_mut(out as *mut u8, 64)),
+                    buffer(std::slice::from_raw_parts_mut(copy as *mut u8, 64)),
+                )
+            };
+            let mut list = chain(pipe, out, index, table, 3);
+            list.push(Command::CopyResource {
+                dst,
+                src,
+                flags: 0,
+            });
+            list.extend(chain(pipe, out, index, table, 3));
+            let before = totals();
+            b.execute(&[list]);
+            (words_at(copy, 16), words_at(out, 16), totals().since(before))
+        };
+        let (copied, written, _) = run(false);
+        let (copied2, written2, on) = run(true);
+        assert!(on.chunks >= 1, "{on:?}: the dispatches after the copy were not cut");
+        assert_eq!(on.late, 0, "{on:?}: a CPU copy ran with chunks on the GPU");
+        assert_eq!(copied, copied2, "the copy saw the GPU's bytes");
+        assert_eq!(written, written2);
+    }
+
+    /// R4: a chunk that fails to submit stops the cutting; the chunks already submitted are
+    /// waited for before the execute returns, and the next execute works.
+    #[test]
+    fn a_failed_chunk_still_waits_for_the_ones_submitted() {
+        use super::super::overlap::{fail_flush, totals};
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let (_, table, index) = unordered(4);
+        let out = title_memory(&[0u8; 64]);
+        let pipe = compute_pipeline(Some(WRITER));
+        let before = totals();
+        {
+            let _p = eager();
+            fail_flush(3);
+            b.execute(&[chain(pipe, out, index, table, 6)]);
+        }
+        let t = totals().since(before);
+        assert_eq!(t.chunks, 2, "{t:?}: the third flush failed, nothing was cut after it");
+        assert!(t.barriers <= 2);
+        assert!(!super::super::overlap::in_flight());
+        // the fence and the pool are in a state the next execute can use
+        let want: Vec<u32> = (0..16).map(|i| 0xCAFE_0000 | i).collect();
+        b.execute(&[chain(pipe, out, index, table, 2)]);
+        assert_eq!(words_at(out, 16), want);
+    }
 }

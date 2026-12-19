@@ -337,6 +337,15 @@ static FRAME_EXECS: AtomicU64 = AtomicU64::new(0);
 static FRAME_EXEC_NS: AtomicU64 = AtomicU64::new(0);
 static FRAME_SYNC_NS: AtomicU64 = AtomicU64::new(0);
 static FRAME_RECORD_NS: AtomicU64 = AtomicU64::new(0);
+/// The chunks (`overlap.rs`) of the executes of the frame: submitted, recording ns in flight, late.
+static FRAME_CHUNKS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// What `NATIV64_OVERLAP` did in one execute, for the frame's gap line.
+pub(super) fn frame_overlap(t: super::overlap::Totals) {
+    FRAME_CHUNKS[0].fetch_add(t.chunks, Relaxed);
+    FRAME_CHUNKS[1].fetch_add(t.rec_ns, Relaxed);
+    FRAME_CHUNKS[2].fetch_add(t.late, Relaxed);
+}
 /// The swapchain steps of the last present: frame fence wait, acquire, queue present.
 static PRESENT_FENCE_NS: AtomicU64 = AtomicU64::new(0);
 static PRESENT_ACQUIRE_NS: AtomicU64 = AtomicU64::new(0);
@@ -399,6 +408,7 @@ pub(super) fn present_timer(frame: u64) -> PresentTimer {
     let exec = FRAME_EXEC_NS.swap(0, Relaxed);
     let sync = FRAME_SYNC_NS.swap(0, Relaxed);
     let record = FRAME_RECORD_NS.swap(0, Relaxed);
+    let ovl: [u64; 3] = std::array::from_fn(|i| FRAME_CHUNKS[i].swap(0, Relaxed));
     let last = *LAST_PRESENT.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((at, present_ns)) = last {
         let gap = now.duration_since(at).as_nanos() as u64;
@@ -408,7 +418,8 @@ pub(super) fn present_timer(frame: u64) -> PresentTimer {
                 "nativ64-profile: gap frame {frame} {:.1} ms: executes {execs} in {:.1} ms \
                  (reap {:.1}, begin {:.1}, placed {:.1}, sync {:.1}, record {:.1}; pipelines {} in {:.1}, uploads {} ({:.2} MB) in {:.1}, \
                  images {} in {:.1}, imports {} in {:.1}, fence wait {:.1}), present {:.1} ms \
-                 (fence {:.1}, acquire {:.1}, queue {:.1}), other {:.1} ms",
+                 (fence {:.1}, acquire {:.1}, queue {:.1}), other {:.1} ms, \
+                 overlap {} chunks, {:.1} ms recorded in flight, {} late",
                 ms(gap),
                 ms(exec),
                 ms(took[Exec::ReapNs as usize]),
@@ -431,6 +442,9 @@ pub(super) fn present_timer(frame: u64) -> PresentTimer {
                 ms(PRESENT_ACQUIRE_NS.load(Relaxed)),
                 ms(PRESENT_QUEUE_NS.load(Relaxed)),
                 ms(gap.saturating_sub(exec + present_ns)),
+                ovl[0],
+                ms(ovl[1]),
+                ovl[2],
             );
         }
     }

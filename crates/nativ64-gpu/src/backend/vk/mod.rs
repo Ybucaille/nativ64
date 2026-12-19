@@ -31,6 +31,7 @@ mod memory;
 mod mesh;
 #[cfg(test)]
 mod mesh_tests;
+mod overlap;
 mod overlay;
 mod parallel;
 mod passmap;

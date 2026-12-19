@@ -214,6 +214,8 @@ struct SubmitState {
     pool: vk::CommandPool,
     cb: vk::CommandBuffer,
     fence: vk::Fence,
+    /// The command buffers `submit_chunked` continues in (freed with the pool).
+    extra: Vec<vk::CommandBuffer>,
 }
 
 /// Optional features the images and samplers of the replay use when they are there.
@@ -998,37 +1000,7 @@ impl Gpu {
         // SAFETY: the objects are owned by `self.submit` (destroyed in `Drop`), used only under
         // its mutex; the previous command buffer has finished (every call waits on the fence).
         unsafe {
-            if slot.is_none() {
-                let pool = vk_try(
-                    "vkCreateCommandPool",
-                    d.create_command_pool(
-                        &vk::CommandPoolCreateInfo::default().queue_family_index(self.queue_family),
-                        None,
-                    ),
-                )?;
-                let made = (|| {
-                    let cb = vk_try(
-                        "vkAllocateCommandBuffers",
-                        d.allocate_command_buffers(
-                            &vk::CommandBufferAllocateInfo::default()
-                                .command_pool(pool)
-                                .command_buffer_count(1),
-                        ),
-                    )?[0];
-                    let fence = vk_try(
-                        "vkCreateFence",
-                        d.create_fence(&vk::FenceCreateInfo::default(), None),
-                    )?;
-                    Ok::<_, VkError>((cb, fence))
-                })();
-                match made {
-                    Ok((cb, fence)) => *slot = Some(SubmitState { pool, cb, fence }),
-                    Err(e) => {
-                        d.destroy_command_pool(pool, None);
-                        return Err(e);
-                    }
-                }
-            }
+            self.ensure_submit(&mut slot)?;
             let st = slot.as_ref().unwrap();
             let (cb, fence) = (st.cb, st.fence);
             vk_try(
@@ -1069,6 +1041,156 @@ impl Gpu {
             vk_try("vkResetFences", d.reset_fences(&[fence]))?;
             waited
         }
+    }
+
+    /// Creates the pool, command buffer and fence `submit_once` reuses, on first use.
+    ///
+    /// # Safety
+    /// `slot` is the content of the `submit` mutex, held by the caller.
+    unsafe fn ensure_submit(&self, slot: &mut Option<SubmitState>) -> Result<()> {
+        let d = &self.device;
+        if slot.is_some() {
+            return Ok(());
+        }
+        let pool = vk_try(
+            "vkCreateCommandPool",
+            d.create_command_pool(
+                &vk::CommandPoolCreateInfo::default().queue_family_index(self.queue_family),
+                None,
+            ),
+        )?;
+        let made = (|| {
+            let cb = vk_try(
+                "vkAllocateCommandBuffers",
+                d.allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(pool)
+                        .command_buffer_count(1),
+                ),
+            )?[0];
+            let fence = vk_try(
+                "vkCreateFence",
+                d.create_fence(&vk::FenceCreateInfo::default(), None),
+            )?;
+            Ok::<_, VkError>((cb, fence))
+        })();
+        match made {
+            Ok((cb, fence)) => {
+                *slot = Some(SubmitState {
+                    pool,
+                    cb,
+                    fence,
+                    extra: Vec::new(),
+                });
+                Ok(())
+            }
+            Err(e) => {
+                d.destroy_command_pool(pool, None);
+                Err(e)
+            }
+        }
+    }
+
+    /// As `submit_once`, but the recording may cut the work into chunks: `Chunks::flush` ends
+    /// the command buffer being recorded, submits it without a fence and goes on in the next
+    /// one, so the GPU runs a chunk while the CPU records the following (`overlap.rs`). The
+    /// call returns once the fence of the last submission signalled, which covers every chunk
+    /// before it (a queue runs its submissions in order); if a chunk could not be submitted,
+    /// the chunks already submitted are still waited for, and the first error is returned.
+    pub(super) fn submit_chunked(&self, record: impl FnOnce(&Device, &mut Chunks)) -> Result<()> {
+        let d = &self.device;
+        let mut slot = self.submit.lock().unwrap();
+        // SAFETY: as `submit_if`; the extra command buffers come from the same pool and are
+        // used one after the other, each ended before the next one is begun.
+        unsafe {
+            self.ensure_submit(&mut slot)?;
+            let st = slot.as_mut().unwrap();
+            let (cb, fence, pool) = (st.cb, st.fence, st.pool);
+            vk_try(
+                "vkResetCommandPool",
+                d.reset_command_pool(pool, vk::CommandPoolResetFlags::empty()),
+            )?;
+            vk_try(
+                "vkBeginCommandBuffer",
+                d.begin_command_buffer(
+                    cb,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                ),
+            )?;
+            let t_rec = std::time::Instant::now();
+            let mut chunks = Chunks {
+                gpu: self,
+                pool,
+                extra: &mut st.extra,
+                cur: cb,
+                at: 0,
+                submitted: 0,
+                error: None,
+                dead: false,
+                since: t_rec,
+                first_flush: None,
+            };
+            record(d, &mut chunks);
+            let Chunks {
+                cur,
+                error,
+                dead,
+                submitted,
+                first_flush,
+                ..
+            } = chunks;
+            // the recording after the first chunk went to the GPU ran next to it
+            if let Some(t) = first_flush {
+                super::overlap::recorded_in_flight(t.elapsed().as_nanos() as u64);
+            }
+            super::overlap::chunks_done();
+            let ended = if dead {
+                Ok(())
+            } else {
+                vk_try("vkEndCommandBuffer", d.end_command_buffer(cur))
+            };
+            SUBMIT_REC_NS.with(|c| c.set(c.get() + t_rec.elapsed().as_nanos() as u64));
+            let error = error.or(ended.err());
+            // after an error only the fence is submitted: what ran so far is waited for, the
+            // rest of the recording is dropped
+            let cbs = [cur];
+            let list: &[vk::CommandBuffer] = if error.is_some() { &[] } else { &cbs };
+            let sub = [vk::SubmitInfo::default().command_buffers(list)];
+            #[cfg(test)]
+            SUBMITS.with(|n| n.set(n.get() + 1));
+            let t_queue = std::time::Instant::now();
+            let submitted_last = {
+                let _step = super::profile::step(super::profile::Step::Submit);
+                let q = self.queue.lock().unwrap();
+                vk_try("vkQueueSubmit", d.queue_submit(*q, &sub, fence))
+            };
+            SUBMIT_QUEUE_NS.with(|c| c.set(c.get() + t_queue.elapsed().as_nanos() as u64));
+            if let Err(e) = submitted_last {
+                if submitted == 0 {
+                    return Err(error.unwrap_or(e));
+                }
+                // chunks are in flight and the fence will never signal: the queue is the
+                // only thing left to wait on
+                self.wait_queue_idle();
+                return Err(error.unwrap_or(e));
+            }
+            let w0 = std::time::Instant::now();
+            let waited = vk_try("vkWaitForFences", wait_fence(d, fence, "a submission"));
+            SUBMIT_WAIT_NS.with(|c| c.set(c.get() + w0.elapsed().as_nanos() as u64));
+            vk_try("vkResetFences", d.reset_fences(&[fence]))?;
+            match error {
+                Some(e) => Err(e),
+                None => waited,
+            }
+        }
+    }
+
+    /// Waits for everything submitted on the queue (a chunk of `submit_chunked` in flight).
+    pub(super) fn wait_queue_idle(&self) {
+        let q = self.queue.lock().unwrap();
+        // SAFETY: the queue belongs to the device.
+        let _ = vk_try("vkQueueWaitIdle", unsafe { self.device.queue_wait_idle(*q) });
     }
 
     /// Handles of the reused submit objects (None before the first `submit_once`).
@@ -1179,6 +1301,124 @@ impl Drop for Gpu {
             let _loader = loader_lock();
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
+        }
+    }
+}
+
+/// The command buffers of one `Gpu::submit_chunked` call: the one being recorded, and the means
+/// to submit it and go on in the next (see `overlap.rs` for when that is allowed).
+pub(super) struct Chunks<'a> {
+    gpu: &'a Gpu,
+    pool: vk::CommandPool,
+    extra: &'a mut Vec<vk::CommandBuffer>,
+    cur: vk::CommandBuffer,
+    /// Index of `cur` in the chain: 0 is the first buffer, `k` is `extra[k - 1]`.
+    at: usize,
+    /// Chunks submitted by `flush`.
+    submitted: usize,
+    /// The first failure of a flush: nothing more is flushed, the call returns it.
+    error: Option<VkError>,
+    /// No command buffer is recording any more (a flush failed after ending one).
+    dead: bool,
+    /// The last flush (or the start): `due` counts the period from it.
+    since: std::time::Instant,
+    first_flush: Option<std::time::Instant>,
+}
+
+impl Chunks<'_> {
+    /// The command buffer being recorded; it changes at each flush.
+    pub(super) fn cb(&self) -> vk::CommandBuffer {
+        self.cur
+    }
+
+
+    /// Whether the recording stopped for good (a failed flush left no command buffer): the
+    /// caller may leave its loop, the call returns the error.
+    pub(super) fn dead(&self) -> bool {
+        self.dead
+    }
+
+    /// Whether `period` passed since the last flush (or the start) and flushing still works.
+    pub(super) fn due(&self, period: std::time::Duration) -> bool {
+        self.error.is_none() && self.since.elapsed() >= period
+    }
+
+    /// Ends the command buffer, submits it without a fence and goes on in the next one, which
+    /// opens with a full memory barrier (the work before it was split off the same stream).
+    /// A failure stops the flushing for good and is reported by the call.
+    pub(super) fn flush(&mut self, d: &Device) {
+        if self.error.is_some() {
+            return;
+        }
+        // SAFETY: `cur` is recording and outside a rendering instance (the caller checked);
+        // the pool and the buffers belong to the `submit` slot held by the call.
+        unsafe {
+            if let Err(e) = vk_try("vkEndCommandBuffer", d.end_command_buffer(self.cur)) {
+                self.error = Some(e);
+                self.dead = true;
+                return;
+            }
+            if super::overlap::fail_this_flush() {
+                self.error = Some(VkError::Vk(
+                    "vkQueueSubmit (injected)",
+                    vk::Result::ERROR_OUT_OF_HOST_MEMORY,
+                ));
+                self.dead = true;
+                return;
+            }
+            let cbs = [self.cur];
+            let sub = [vk::SubmitInfo::default().command_buffers(&cbs)];
+            #[cfg(test)]
+            SUBMITS.with(|n| n.set(n.get() + 1));
+            let t_queue = std::time::Instant::now();
+            let sent = {
+                let _step = super::profile::step(super::profile::Step::Submit);
+                let q = self.gpu.queue.lock().unwrap();
+                vk_try("vkQueueSubmit", d.queue_submit(*q, &sub, vk::Fence::null()))
+            };
+            SUBMIT_QUEUE_NS.with(|c| c.set(c.get() + t_queue.elapsed().as_nanos() as u64));
+            if let Err(e) = sent {
+                self.error = Some(e);
+                self.dead = true;
+                return;
+            }
+            self.submitted += 1;
+            super::overlap::flushed();
+            self.first_flush.get_or_insert_with(std::time::Instant::now);
+            self.at += 1;
+            if self.extra.len() < self.at {
+                match vk_try(
+                    "vkAllocateCommandBuffers",
+                    d.allocate_command_buffers(
+                        &vk::CommandBufferAllocateInfo::default()
+                            .command_pool(self.pool)
+                            .command_buffer_count(1),
+                    ),
+                ) {
+                    Ok(v) => self.extra.push(v[0]),
+                    Err(e) => {
+                        self.error = Some(e);
+                        self.dead = true;
+                        return;
+                    }
+                }
+            }
+            let next = self.extra[self.at - 1];
+            if let Err(e) = vk_try(
+                "vkBeginCommandBuffer",
+                d.begin_command_buffer(
+                    next,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                ),
+            ) {
+                self.error = Some(e);
+                self.dead = true;
+                return;
+            }
+            self.cur = next;
+            super::overlap::continuation_barrier(d, next);
+            self.since = std::time::Instant::now();
         }
     }
 }

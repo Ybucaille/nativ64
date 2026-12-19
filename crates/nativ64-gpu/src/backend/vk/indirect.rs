@@ -679,6 +679,7 @@ impl VkBackend<'_> {
             .map(|r| {
                 std::array::from_fn(|k| {
                     let at = i.address + u64::from(r) * u64::from(i.stride) + 4 * k as u64;
+                    super::overlap::cpu_access();
                     // SAFETY: diagnostic read of title memory the GPU reads too (translated).
                     unsafe { std::ptr::read_volatile(at as *const u32) }
                 })
@@ -718,6 +719,7 @@ impl VkBackend<'_> {
             .any(|h| !h.is_empty() && h != "log" && stages.contains(h));
         if n.is_power_of_two() {
             super::capture::note(i.address, 12);
+            super::overlap::cpu_access();
             // SAFETY: diagnostic read of title memory the GPU reads too (translated above).
             let g: [u32; 3] = std::array::from_fn(|k| unsafe {
                 std::ptr::read_volatile((i.address + 4 * k as u64) as *const u32)

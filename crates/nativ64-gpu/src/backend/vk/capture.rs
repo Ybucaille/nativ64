@@ -125,6 +125,11 @@ fn note_slow(addr: u64, len: u64) {
     });
 }
 
+/// Whether a capture window is open on this thread (the commands are being noted).
+pub(super) fn active() -> bool {
+    ACTIVE.with(Cell::get)
+}
+
 /// An execute is about to be recorded.
 #[inline]
 pub(super) fn execute_begin(lists: &[Vec<Command>]) {

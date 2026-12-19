@@ -124,7 +124,7 @@ fn gbuffer_rank(colours: usize, depth: bool, texels: u64) -> Option<(usize, u64)
 }
 
 impl DebugView {
-    fn new(source: String) -> Self {
+    pub(super) fn new(source: String) -> Self {
         let mut v = DebugView {
             source,
             selectors: Vec::new(),

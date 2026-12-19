@@ -45,6 +45,7 @@ fn trace_wait_value(address: u64, comparison: u32, reference: u64, mask: u64, wi
     }
     let len = if wide { 8 } else { 4 };
     let now = if address != 0 && committed(address as usize, len) {
+        super::overlap::cpu_access();
         // SAFETY: committed title memory, read once as plain bytes
         let v = unsafe {
             if wide {
@@ -858,7 +859,13 @@ impl<'g> VkBackend<'g> {
             t.prepare(gpu);
         }
         let t_submit = std::time::Instant::now();
-        let r = gpu.submit_once(|d, cb| {
+        // chunks: the period between two, and how many commands must be recorded before the first
+        let chunking = self.overlap_period().map(|p| (p, super::overlap::floor(lists)));
+        let total_cmds: usize = lists.iter().map(Vec::len).sum();
+        let ovl0 = super::overlap::totals();
+        let r = gpu.submit_chunked(|d, chunks| {
+            let mut done_cmds = 0usize;
+            let cb = chunks.cb();
             // Recording that goes on for seconds is host work the title waits for, as a compile
             // is (`nativ64::stall`); the wait for the GPU after it is not marked.
             let mut long = nativ64::stall::busy_after(LONG_RECORD);
@@ -884,6 +891,10 @@ impl<'g> VkBackend<'g> {
                 self.draw.indirect_scanned = false;
                 self.draw.batch.clear();
                 for (k, c) in list.iter().enumerate() {
+                    if chunks.dead() {
+                        return;
+                    }
+                    let cb = chunks.cb();
                     long.check();
                     self.stats.commands += 1;
                     if self.inspecting() {
@@ -945,14 +956,39 @@ impl<'g> VkBackend<'g> {
                     ) {
                         global_barrier(d, cb);
                     }
+                    done_cmds += 1;
+                    // R1, R3: only past the last command that may touch title memory, and with
+                    // no rendering open and no indirect batch pending
+                    if let Some((period, floor)) = chunking {
+                        if done_cmds < total_cmds
+                            && done_cmds >= floor
+                            && chunks.due(period)
+                            && self.open_is_none()
+                            && self.draw.batch.is_empty()
+                        {
+                            chunks.flush(d);
+                        }
+                    }
                 }
+                let cb = chunks.cb();
                 self.view_flush(d, cb);
                 self.pass_map_flush(d, cb);
                 self.end_rendering(d, cb);
                 if let Some(s) = &mut self.replay_selection {
                     s.end_list();
                 }
+                if let Some((period, floor)) = chunking {
+                    if done_cmds < total_cmds
+                        && done_cmds >= floor
+                        && chunks.due(period)
+                        && self.open_is_none()
+                        && self.draw.batch.is_empty()
+                    {
+                        chunks.flush(d);
+                    }
+                }
             }
+            let cb = chunks.cb();
             if let Some(f) = self
                 .draw
                 .feedback
@@ -972,6 +1008,7 @@ impl<'g> VkBackend<'g> {
         });
         let done = r.is_ok();
         let s2 = super::device::submit_ns();
+        let ovl = super::overlap::totals().since(ovl0);
         let t_post = std::time::Instant::now();
         if draws > 0 {
             self.stats.draw_submits += 1;
@@ -1048,6 +1085,7 @@ impl<'g> VkBackend<'g> {
         let record = t_record.elapsed();
         let took = super::profile::exec_take();
         super::profile::frame_execute(&took, total, sync, record);
+        super::profile::frame_overlap(ovl);
         super::split::execute(
             &took,
             total,
@@ -1056,6 +1094,7 @@ impl<'g> VkBackend<'g> {
             [s0, s1, s2],
             t_post.elapsed(),
             draws,
+            ovl,
         );
         if total >= super::profile::SLOW_EXECUTE {
             eprintln!(
@@ -1100,6 +1139,8 @@ impl<'g> VkBackend<'g> {
             }
         }
         if let Some(Some(old)) = self.images.remove(&res) {
+            // chunks of this execute already on the GPU may use it: wait for them (counted)
+            super::overlap::quiesce(self.gpu);
             self.draw.forget_image(res);
             // the descriptors that held its views are written again
             self.tex.rewrite_res(res);
@@ -2069,6 +2110,7 @@ impl<'g> VkBackend<'g> {
         let Some((s, t)) = m else {
             log_once("a buffer copy outside importable memory runs on the CPU".into());
             // SAFETY: the caller checked both ranges lie in committed title memory.
+            super::overlap::cpu_access();
             unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len as usize) };
             self.gpu_written
                 .push(Written::range(dst as usize, len as usize));
@@ -2087,6 +2129,7 @@ impl<'g> VkBackend<'g> {
                         "no staging for an overlapping copy, on the CPU: {e}"
                     ));
                     // SAFETY: the caller checked both ranges lie in committed title memory.
+                    super::overlap::cpu_access();
                     unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len as usize) };
                     self.gpu_written
                         .push(Written::range(dst as usize, len as usize));
@@ -2139,6 +2182,7 @@ impl<'g> VkBackend<'g> {
         let Some(m) = self.draw.mem.translate(address, n as u64) else {
             log_once("a memory fill outside importable memory runs on the CPU".into());
             // SAFETY: the caller checked the range lies in committed title memory.
+            super::overlap::cpu_access();
             let dst = unsafe { std::slice::from_raw_parts_mut(address as *mut u8, n) };
             dst.copy_from_slice(&bytes());
             self.stats.copies += 1;
@@ -2318,6 +2362,7 @@ impl<'g> VkBackend<'g> {
         if da.dimension == BUFFER && db.dimension == BUFFER {
             let n = da.width.min(db.width) as usize;
             // SAFETY: both buffers are title memory of at least `n` bytes.
+            super::overlap::cpu_access();
             unsafe { std::ptr::copy(pb as *const u8, pa as *mut u8, n) };
             self.stats.copies += 1;
             return;
@@ -2470,6 +2515,7 @@ impl<'g> VkBackend<'g> {
                     return self.skip(c, "footprint outside the buffer");
                 }
                 super::capture::note(base + boff, len);
+                super::overlap::cpu_access();
                 // SAFETY: the range is inside a buffer backed by title memory.
                 let bytes =
                     unsafe { std::slice::from_raw_parts((base + boff) as *const u8, len as usize) };
