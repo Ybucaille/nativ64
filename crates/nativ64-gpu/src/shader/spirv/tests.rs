@@ -10486,10 +10486,8 @@ pub(crate) mod stage {
         }
     }
 
-    /// Half a wave64 with no lane in the inner branch skips its compare and keeps the old
-    /// mask, where the console writes 0. The group of two waves enters the outer region for
-    /// its barrier, so the count of that mask keeps the region a lane branch. The shared
-    /// memory write rules out running the waves one after the other instead.
+    /// The inner branch may skip a compare in one half of a wave64. The outer
+    /// barrier and LDS write prevent falling back to sequential waves.
     #[test]
     fn a_count_of_a_mask_half_a_wave_may_skip_is_refused() {
         let mut lines = TEX_CONST_SAMPLER.to_vec();
@@ -10505,8 +10503,9 @@ pub(crate) mod stage {
             "[w64] s_and_saveexec_b64 s[16:17], s[20:21]",
             "s_cbranch_execz 3",
             SAMPLE_2D,
+            "[w64] v_cmp_eq_u32 vcc, 0, v0",
             "[w64] s_mov_b64 exec, s[16:17]",
-            "[w64] s_bcnt1_i32_b64 s20, exec",
+            "[w64] s_bcnt1_i32_b64 s20, vcc",
             "ds_write_b32 v1, v2",
             "[w64] s_mov_b64 exec, s[10:11]",
         ]);
