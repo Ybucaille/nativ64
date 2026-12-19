@@ -2058,7 +2058,7 @@ impl Builder<'_> {
             rpo,
         };
         simplify_phis(&mut f);
-        prune(&mut f);
+        prune(&mut f, &[]);
         if reducible::make_reducible(&mut f) {
             simplify_phis(&mut f);
         }
@@ -2372,11 +2372,19 @@ fn constant_branch(op: &str, cond: &[(Reg, Src)]) -> Option<bool> {
     }
 }
 
+/// Rebuild SSA after proving a set of conditional skips unnecessary.
+pub(super) fn without_skips(f: &Func, blocks: &[BlockId]) -> Func {
+    let mut f = f.clone();
+    prune(&mut f, blocks);
+    renumber(&mut f);
+    f
+}
+
 /// Constant-branch pruning: an `s_cbranch_*` whose condition folded to a constant becomes a
 /// jump, the blocks only it reached go, phis lose their inputs from the dead edges (and the
 /// ones left with one value fold away, which may fold more branches), then the dominators
 /// and the reverse post-order are recomputed. Arguments nothing reads any more are dropped.
-fn prune(f: &mut Func) {
+fn prune(f: &mut Func, mut fallthrough: &[BlockId]) {
     let mut any = false;
     loop {
         let mut cut: Vec<(BlockId, BlockId)> = Vec::new();
@@ -2388,7 +2396,12 @@ fn prune(f: &mut Func) {
                 fall,
             } = &blk.term
             {
-                if let Some(t) = constant_branch(op, cond) {
+                let outcome = if fallthrough.contains(&b) {
+                    Some(false)
+                } else {
+                    constant_branch(op, cond)
+                };
+                if let Some(t) = outcome {
                     let (go, dead) = if t { (*taken, *fall) } else { (*fall, *taken) };
                     if go != dead {
                         cut.push((b, dead));
@@ -2398,6 +2411,7 @@ fn prune(f: &mut Func) {
                 }
             }
         }
+        fallthrough = &[]; // the next round may have different block numbers
         if cut.is_empty() {
             // Same-target branches were turned into jumps: nothing else changes.
             break;

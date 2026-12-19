@@ -2218,7 +2218,7 @@ fn exec_word_whole(f: &Func, s: Src) -> bool {
 /// `v` is the entry value of an EXEC word, possibly saved to and restored from scalar registers
 /// by moves and `s_*_saveexec` (the shape of a reconverging lane-wise branch). Phis, loops and
 /// every other definition are not followed.
-fn restored_entry_exec(f: &Func, v: Val, want: Reg, depth: u8) -> bool {
+pub(super) fn restored_entry_exec(f: &Func, v: Val, want: Reg, depth: u8) -> bool {
     if depth == 0 {
         return false;
     }

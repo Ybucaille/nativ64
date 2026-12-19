@@ -25,6 +25,7 @@ use std::fmt;
 mod dependence;
 mod lds;
 mod lds_order;
+mod predicated;
 mod quad_lane;
 mod uniform;
 mod wave;
@@ -33,6 +34,7 @@ pub use dependence::{
     wave_dependence, wave_exchanges, workgroup_flow, WaveDependence,
 };
 pub use lds_order::lds_meetings;
+pub use predicated::structure_stage;
 pub(crate) use quad_lane::quad_lane_suffices;
 use uniform::narrows;
 pub use uniform::{mask_bitwise, mask_count_half, Dom, ExecClass, LaneUse};

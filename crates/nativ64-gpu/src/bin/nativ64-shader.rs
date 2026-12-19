@@ -1171,8 +1171,8 @@ fn spirv_stats(files: &[String], alu_only: bool, subgroup: u32, paired: bool) ->
                         .count() as u32;
                 }
             }
-            let st = structure::structure(&func);
             if alu_only {
+                let st = structure::structure(&func);
                 let e = alu_ok.entry(name.to_string()).or_default();
                 e[0] += 1;
                 e[1] += u32::from(st.is_ok());
@@ -1198,7 +1198,7 @@ fn spirv_stats(files: &[String], alu_only: bool, subgroup: u32, paired: bool) ->
             }
             let e = stage.entry(name.to_string()).or_default();
             e[0] += 1;
-            let Ok(mut st) = st else {
+            let Ok((func, mut st)) = structure::structure_stage(func, &rec.data) else {
                 continue;
             };
             e[1] += 1;
