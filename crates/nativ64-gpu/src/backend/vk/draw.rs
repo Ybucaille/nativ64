@@ -224,6 +224,10 @@ pub(super) struct DrawState<'g> {
     /// state changes follow: nothing recorded since can have written arguments, so the next
     /// sanitizer need not wait for everything before it (`Sanitizer::record`'s `chained`).
     pub(super) indirect_chain: bool,
+    /// A run of indirect draws was already scanned by `presanitize` and its batch came back
+    /// empty or partial (no budget): do not scan the same run again at each of its draws.
+    /// Reset at each command list (a new execute is when the budget can come back).
+    pub(super) indirect_scanned: bool,
     /// Sanitized calls of the draws a batch covers, by the address of their command, in the
     /// order of the list (`VkBackend::presanitize`).
     pub(super) batch: std::collections::VecDeque<(usize, super::indirect::Indirect)>,
@@ -287,6 +291,7 @@ impl<'g> DrawState<'g> {
             image_views: HashMap::default(),
             open: None,
             indirect_chain: false,
+            indirect_scanned: false,
             batch: Default::default(),
             arena: None,
             arena_size: 0,

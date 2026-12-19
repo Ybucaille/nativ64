@@ -159,6 +159,7 @@ fn pipeline_may_store(pd: &crate::d3d12::pipeline::PipelineData) -> bool {
 pub(super) fn stage_stores(stage: &str, blob: &[u8]) -> bool {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    stage.hash(&mut h);
     blob.hash(&mut h);
     let key = h.finish();
     if let Some(hit) = PROGRAM_STORES

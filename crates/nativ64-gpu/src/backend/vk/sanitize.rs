@@ -20,6 +20,9 @@ struct Block<'g> {
     used: u64,
 }
 
+/// The refusal that means no memory left for scratch; only it stops the batch scans of a run.
+pub(super) const MEMORY_EXHAUSTED: &str = "indirect scratch cap or device budget exhausted";
+
 pub(super) struct Sanitizer<'g> {
     gpu: &'g Gpu,
     layout: vk::PipelineLayout,
@@ -97,6 +100,12 @@ impl<'g> Sanitizer<'g> {
         }
     }
 
+    /// Whether an already allocated scratch block still has room: `reserve` serves from it
+    /// even when the budget is empty.
+    pub fn has_free(&self) -> bool {
+        self.blocks.iter().any(|b| b.used < b.size)
+    }
+
     fn reserve(&mut self, size: u64) -> Result<(vk::Buffer, u64, u64), String> {
         let available = self.blocks.iter().position(|b| size <= b.size - b.used);
         let index = match available {
@@ -105,7 +114,7 @@ impl<'g> Sanitizer<'g> {
                 let size = size.max(SCRATCH_BLOCK);
                 let remaining = SCRATCH_CAP.min(self.budget).saturating_sub(self.bytes());
                 if size > remaining {
-                    return Err("indirect scratch cap or device budget exhausted".into());
+                    return Err(MEMORY_EXHAUSTED.into());
                 }
                 let block = Block::new(self.gpu, size, remaining).map_err(|e| e.to_string())?;
                 self.blocks.push(block);
@@ -142,24 +151,33 @@ impl<'g> Sanitizer<'g> {
 
     /// Several calls behind the same two barriers: the passes write disjoint scratch and read
     /// only arguments that nothing in the batch writes, so they need no barrier between them.
-    /// Stops at the first call that cannot be planned (the ones before it are kept); `None`
-    /// when not even the first can. Same contract as [`Self::record`] for `chained` and the
-    /// caller's rebinding.
+    /// One entry per call, `None` for one that could not be planned. Only a lack of memory
+    /// (`MEMORY_EXHAUSTED`, reported by the second value) stops the run; any other refusal
+    /// (count over `maxDrawIndirectCount`, work group limit, no mesh support) skips just its
+    /// own call and the following ones are planned again. Same contract as [`Self::record`]
+    /// for `chained` and the caller's rebinding.
     pub fn record_batch(
         &mut self,
         cb: vk::CommandBuffer,
         calls: &[(Indirect, u32, bool)],
         chained: bool,
-    ) -> Vec<Indirect> {
+    ) -> (Vec<Option<Indirect>>, bool) {
         let mut plans = Vec::new();
-        let mut done = Vec::new();
+        let mut done: Vec<Option<Indirect>> = Vec::with_capacity(calls.len());
+        let mut out_of_memory = false;
         for &(i, elements, task) in calls {
             match self.plan(i, elements, task) {
                 Ok((plan, sanitized)) => {
                     plans.push(plan);
-                    done.push(sanitized);
+                    done.push(Some(sanitized));
                 }
-                Err(_) => break,
+                Err(e) => {
+                    done.push(None);
+                    if e == MEMORY_EXHAUSTED {
+                        out_of_memory = true;
+                        break;
+                    }
+                }
             }
         }
         if !plans.is_empty() {
@@ -169,7 +187,7 @@ impl<'g> Sanitizer<'g> {
             }
             self.end(cb);
         }
-        done
+        (done, out_of_memory)
     }
 
     /// Reserves the scratch of a call and builds its pass; the second value is the call as

@@ -876,6 +876,7 @@ impl<'g> VkBackend<'g> {
                 self.stats.lists += 1;
                 self.draw.reset_list();
                 self.draw.indirect_chain = false;
+                self.draw.indirect_scanned = false;
                 self.draw.batch.clear();
                 for (k, c) in list.iter().enumerate() {
                     long.check();
