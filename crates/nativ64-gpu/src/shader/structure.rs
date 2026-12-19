@@ -1181,7 +1181,7 @@ fn wide_blocker(
     };
     let own_mask = |i: &Inst| {
         i.srcs[0].iter().all(|w| match w {
-            Src::Val(v) => own_bit(f, s, bits, *v, &mut Vec::new()),
+            Src::Val(v) => own_bit(f, s, bits, *v, &mut BitProof::default()),
             _ => true,
         })
     };
@@ -1276,21 +1276,48 @@ struct BitRegion<'a> {
 /// `v_cmp` writes 0 there instead: its mask is one when no branch of the region lets an
 /// invocation skip a compare its console wave runs (a `Lane` branch, or a `Quad` one that
 /// part of a wave decides alone).
-fn own_bit(f: &Func, s: &Structured, region: BitRegion<'_>, v: Val, seen: &mut Vec<Val>) -> bool {
-    if seen.contains(&v) {
+/// One root call's proof state for one region: the values on the current path (assumed true
+/// to break cycles) and the values already proved false. The cycle assumption is optimistic,
+/// so a value that fails under it fails for good for the same region; forgetting that made a
+/// chained `s_and` prove the same value again on every path (exponential). Not shared between
+/// regions: a fresh one per root call.
+#[derive(Default)]
+struct BitProof {
+    seen: Vec<Val>,
+    failed: HashSet<Val>,
+    /// `active_exact` answers, keyed by everything they depend on: the value and the bound
+    /// instruction's own value (a duplicated block can share an address, never a value).
+    failed_exact: HashSet<(Val, Val)>,
+}
+
+// `prove_bit` calls of the running test thread, to keep the proofs linear. The bound is the
+// test's own: `prove_bit` never panics outside it.
+#[cfg(test)]
+thread_local! {
+    static PROVE_BIT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn own_bit(f: &Func, s: &Structured, region: BitRegion<'_>, v: Val, p: &mut BitProof) -> bool {
+    if p.failed.contains(&v) {
+        return false;
+    }
+    if p.seen.contains(&v) {
         return true;
     }
     // A failed proof must not count as a cycle when and_bounded tries another path.
-    let mark = seen.len();
-    seen.push(v);
-    let ok = prove_bit(f, s, region, v, seen);
+    let mark = p.seen.len();
+    p.seen.push(v);
+    let ok = prove_bit(f, s, region, v, p);
     if !ok {
-        seen.truncate(mark);
+        p.seen.truncate(mark);
+        p.failed.insert(v);
     }
     ok
 }
 
-fn prove_bit(f: &Func, s: &Structured, region: BitRegion<'_>, v: Val, seen: &mut Vec<Val>) -> bool {
+fn prove_bit(f: &Func, s: &Structured, region: BitRegion<'_>, v: Val, p: &mut BitProof) -> bool {
+    #[cfg(test)]
+    PROVE_BIT_CALLS.with(|c| c.set(c.get() + 1));
     match f.vals[v.0 as usize].def {
         ValDef::Arg => true,
         ValDef::Phi { block, index } => {
@@ -1299,7 +1326,7 @@ fn prove_bit(f: &Func, s: &Structured, region: BitRegion<'_>, v: Val, seen: &mut
                     .args
                     .iter()
                     .all(|(_, a)| match a {
-                        Src::Val(a) => own_bit(f, s, region, *a, seen),
+                        Src::Val(a) => own_bit(f, s, region, *a, p),
                         _ => true,
                     })
         }
@@ -1317,7 +1344,7 @@ fn prove_bit(f: &Func, s: &Structured, region: BitRegion<'_>, v: Val, seen: &mut
                         .iter()
                         .filter(|(r, _)| is_exec(*r))
                         .all(|(_, a)| match a {
-                            Src::Val(a) => own_bit(f, s, region, *a, seen),
+                            Src::Val(a) => own_bit(f, s, region, *a, p),
                             _ => true,
                         });
             }
@@ -1327,10 +1354,10 @@ fn prove_bit(f: &Func, s: &Structured, region: BitRegion<'_>, v: Val, seen: &mut
                 .flatten()
                 .chain(i.imps.iter().map(|(_, a)| a))
                 .all(|a| match a {
-                    Src::Val(a) => own_bit(f, s, region, *a, seen),
+                    Src::Val(a) => own_bit(f, s, region, *a, p),
                     _ => true,
                 });
-            all || and_bounded(f, s, region, i, v, seen)
+            all || and_bounded(f, s, region, i, v, p)
         }
     }
 }
@@ -1354,7 +1381,7 @@ fn and_bounded(
     region: BitRegion<'_>,
     i: &Inst,
     v: Val,
-    seen: &mut Vec<Val>,
+    p: &mut BitProof,
 ) -> bool {
     let n = i.instr.name();
     let Some(k) = i.dsts.iter().position(|d| d.1 == v) else {
@@ -1371,7 +1398,7 @@ fn and_bounded(
         let Some(bound) = def_inst(f, mv) else {
             return false;
         };
-        exec_bounded(f, s, region, bound, mv, seen) && active_exact(f, s, region, x, bound, seen)
+        exec_bounded(f, s, region, bound, mv, p) && active_exact(f, s, region, x, bound, mv, p)
     })
 }
 
@@ -1382,7 +1409,7 @@ fn exec_bounded(
     region: BitRegion<'_>,
     d: &Inst,
     v: Val,
-    seen: &mut Vec<Val>,
+    p: &mut BitProof,
 ) -> bool {
     let n = d.instr.name();
     let Some(k) = d.dsts.iter().position(|x| x.1 == v) else {
@@ -1394,11 +1421,11 @@ fn exec_bounded(
     let (Some(a), Some(b)) = (d.srcs[0].get(k), d.srcs[1].get(k)) else {
         return false;
     };
-    let own = |x: &Src, seen: &mut Vec<Val>| match x {
-        Src::Val(y) => own_bit(f, s, region, *y, seen),
+    let own = |x: &Src, p: &mut BitProof| match x {
+        Src::Val(y) => own_bit(f, s, region, *y, p),
         _ => false,
     };
-    (is_exec_val(f, a) && own(b, seen)) || (is_exec_val(f, b) && own(a, seen))
+    (is_exec_val(f, a) && own(b, p)) || (is_exec_val(f, b) && own(a, p))
 }
 
 /// `x` is exact in every invocation EXEC has (what `bound`, a mask bounded by EXEC, keeps):
@@ -1410,10 +1437,33 @@ fn active_exact(
     region: BitRegion<'_>,
     x: Src,
     bound: &Inst,
-    seen: &mut Vec<Val>,
+    mv: Val,
+    p: &mut BitProof,
 ) -> bool {
     let Src::Val(xv) = x else { return true };
-    if own_bit(f, s, region, xv, seen) {
+    // Its answer depends on the value and the bound alone (the region is fixed per root
+    // call), so a failed one is remembered: a chain of `s_and` would otherwise re-ask it.
+    // Keyed by the bound's value: a duplicated block can share the instruction's address.
+    let key = (xv, mv);
+    if p.failed_exact.contains(&key) {
+        return false;
+    }
+    let ok = active_exact_inner(f, s, region, xv, bound, p);
+    if !ok {
+        p.failed_exact.insert(key);
+    }
+    ok
+}
+
+fn active_exact_inner(
+    f: &Func,
+    s: &Structured,
+    region: BitRegion<'_>,
+    xv: Val,
+    bound: &Inst,
+    p: &mut BitProof,
+) -> bool {
+    if own_bit(f, s, region, xv, p) {
         return true;
     }
     let Some(c) = def_inst(f, xv) else {
@@ -1427,7 +1477,7 @@ fn active_exact(
         Src::Const(_) => true,
         Src::Val(y) => {
             matches!(f.vals[y.0 as usize].reg, Reg::V(_))
-                || own_bit(f, s, region, *y, seen)
+                || own_bit(f, s, region, *y, p)
                 || host_lane_of(f, s, *y, bound)
         }
         _ => false,

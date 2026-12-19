@@ -708,3 +708,37 @@ fn another_derived_id_keeps_a_read_first_lane() {
         LaneUse::FirstLane
     );
 }
+
+#[test]
+fn a_chain_of_s_and_with_an_unprovable_base_stays_linear() {
+    // v_cmp_lt_f32 vcc, v0, v1 ; s_mov_b32 s0, vcc (an unprovable base: the compare's block
+    // is in no whole-wave set) ; s_and_b32 s2, s8, exec_lo (a mask bounded by EXEC) ;
+    // 40 x s_and_b32 s0, s2, s0 ; s_endpgm. Without the failed-value set, every chained s_and
+    // proves the same value again on each path (exponential).
+    let mut words = vec![0x7c020300, 0xbe80036a, 0x87027e08];
+    words.extend(std::iter::repeat_n(0x87000002, 40));
+    words.push(0xbf810000);
+    let f = func(&words);
+    let s = structure_with(&f, true).unwrap();
+    let blocks: Vec<BlockId> = (0..f.blocks.len()).collect();
+    let whole: HashSet<BlockId> = HashSet::default();
+    let region = BitRegion {
+        blocks: &blocks,
+        whole: &whole,
+    };
+    let last = f
+        .vals
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| v.reg == Reg::S(0) && matches!(v.def, ValDef::Inst { .. }))
+        .map(|(k, _)| Val(k as u32))
+        .next_back()
+        .unwrap();
+    PROVE_BIT_CALLS.with(|c| c.set(0));
+    let mut p = BitProof::default();
+    // the base is unprovable, so the whole chain refuses
+    assert!(!own_bit(&f, &s, region, last, &mut p));
+    // a few calls per link of the 40, not one exponential pass
+    let calls = PROVE_BIT_CALLS.with(|c| c.get());
+    assert!(calls <= 40 * 8, "prove_bit calls: {calls}");
+}
