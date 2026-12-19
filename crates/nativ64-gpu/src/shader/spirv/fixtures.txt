@@ -3237,3 +3237,4 @@ f8ff84bf	s_cbranch_scc0 -8
 000078e000020080	buffer_store_dwordx4 v[2:5], off, s[0:3], 0
 0f0800f806040406	exp mrt0, v6, v4, v4, v6 done
 8800a87d	[w64] v_cmpx_gt_u32 8, v0
+900800f800000000	exp null, off, off, off, off done

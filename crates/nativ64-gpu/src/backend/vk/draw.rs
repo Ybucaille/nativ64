@@ -577,6 +577,14 @@ fn shared_extent(area: Option<(u32, u32)>, next: (u32, u32)) -> (u32, u32) {
     area.map_or(next, |a| (a.0.min(next.0), a.1.min(next.1)))
 }
 
+fn viewport_extent(v: [f32; 6], limit: (u32, u32)) -> Option<(u32, u32)> {
+    let edge = |origin: f32, size: f32, max: u32| {
+        let end = (f64::from(origin) + f64::from(size)).ceil();
+        (size > 0.0 && end > 0.0 && end <= f64::from(max)).then_some(end as u32)
+    };
+    Some((edge(v[0], v[2], limit.0)?, edge(v[1], v[3], limit.1)?))
+}
+
 /// The scissor `[left, top, right, bottom]` (the whole area when none) clipped to the rendering
 /// area: a non-negative offset, an extent that stays inside `extent`, and an empty rectangle
 /// (which clips everything, as on the console) when it lies outside or is inverted.
@@ -997,9 +1005,6 @@ impl<'g> VkBackend<'g> {
             },
             None => None,
         };
-        if resources.is_empty() && depth_view.is_none() {
-            return skip(Skip::Target("the pipeline writes no target".into()));
-        }
         if !resources
             .iter()
             .chain(depth_view.iter())
@@ -1060,7 +1065,14 @@ impl<'g> VkBackend<'g> {
             ));
             depth_att = Some(view);
         }
-        let Some(extent) = extent else {
+        // A pixel shader can update storage through atomics with no color
+        // or depth attachments. Cover the viewport, including its offset.
+        let Some(extent) = extent.or_else(|| {
+            viewport_extent(
+                self.draw.list.viewport?,
+                self.gpu.caps.max_framebuffer_extent,
+            )
+        }) else {
             return skip(Skip::Target("no target".into()));
         };
 
@@ -1668,6 +1680,58 @@ pub(super) mod tests {
     pub(in crate::backend::vk) const TRIANGLE: [f32; 12] = [
         -1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0,
     ];
+
+    #[test]
+    fn attachmentless_draw_covers_the_offset_viewport_within_device_limits() {
+        let extent = |x, w| super::viewport_extent([x, -1.0, w, 5.0, 0.0, 1.0], (16, 8));
+        assert_eq!(extent(2.5, 5.0), Some((8, 4)));
+        assert_eq!(extent(2.5, 13.5), Some((16, 4)));
+        assert_eq!(extent(2.5, 14.0), None);
+        assert_eq!(extent(2.5, 0.0), None);
+        assert_eq!(extent(f32::NAN, 4.0), None);
+    }
+
+    #[test]
+    fn attachmentless_draw_runs_pixel_atomics() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let verts = title_memory(&floats(&TRIANGLE));
+        let out = title_memory(&[0; 32]);
+        let vs = stage::draw_vs_pulling_from_a_root_buffer();
+        let ps = stage::draw_ps_updating_a_root_buffer();
+        let mut s = stream(&vs, &ps, None, false);
+        s.truncate(s.len() - 40); // omit the render target formats
+        let desc = [s.len(), s.as_ptr() as usize];
+        let mut pipe = std::ptr::null_mut();
+        // SAFETY: stream, shader blobs and output pointer are live for pipeline creation.
+        let hr =
+            unsafe { create_stream(std::ptr::null_mut(), &desc, &PIPELINE_IIDS[0], &mut pipe) };
+        assert_eq!(hr, 0);
+        b.execute(&[vec![
+            Command::SetPipeline {
+                pipeline: pipe as usize,
+            },
+            Command::Topology(4),
+            Command::Viewports(vec![[8.0, 4.0, 4.0, 2.0, 0.0, 1.0]]),
+            Command::RootView {
+                compute: false,
+                slot: 0,
+                view: RootView::Srv,
+                address: verts,
+            },
+            Command::RootView {
+                compute: false,
+                slot: 1,
+                view: RootView::Uav,
+                address: out,
+            },
+            draw(3),
+        ]]);
+        assert_eq!(b.stats.drawn, 1, "{:?}", b.stats);
+        // SAFETY: the submission completed and the test allocated 32 bytes.
+        assert_eq!(unsafe { *((out + 16) as *const u32) }, 1);
+    }
 
     #[test]
     fn a_draw_pulls_vertices_from_a_root_buffer_and_honours_viewport_and_scissor() {

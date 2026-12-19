@@ -238,6 +238,8 @@ pub(super) struct Caps {
     pub resource_min_lod: bool,
     /// `multiDrawIndirect`: one indirect call runs several records (else one call each).
     pub multi_draw_indirect: bool,
+    /// Maximum dynamic rendering area for a draw without attachments.
+    pub max_framebuffer_extent: (u32, u32),
     /// Maximum records in one Vulkan indirect draw call.
     pub max_draw_indirect_count: u32,
     /// `drawIndirectCount` (core 1.2): indirect draws whose count a buffer holds.
@@ -565,6 +567,10 @@ impl Gpu {
                     integer_dot: have.f13.shader_integer_dot_product != 0,
                     resource_min_lod: have.core.shader_resource_min_lod != 0,
                     multi_draw_indirect: have.core.multi_draw_indirect != 0,
+                    max_framebuffer_extent: (
+                        limits.max_framebuffer_width,
+                        limits.max_framebuffer_height,
+                    ),
                     max_draw_indirect_count: limits.max_draw_indirect_count,
                     draw_indirect_count: have.f12.draw_indirect_count != 0,
                     layer_from_vertex: have.f12.shader_output_layer != 0

@@ -6456,6 +6456,22 @@ pub(crate) mod stage {
         )
     }
 
+    pub(crate) fn draw_ps_updating_a_root_buffer() -> Vec<u8> {
+        let mut lines = CS_BUFFER.to_vec();
+        lines.extend([
+            "v_mov_b32 v2, 1",
+            "buffer_atomic_or v2, off, s[12:15], 0 offset:16",
+            "exp null, off, off, off, off done",
+        ]);
+        blob_bytes(false, &prog(&lines), sigs(), sigs(), |p, e| {
+            p[0x220] = 0; // s0:s1
+            p[0x221] = 1; // root UAV
+            put32(p, e + 0x124, 0);
+            put32(p, e + 0x134, 0);
+            put32(p, e + 0x14c, u32::MAX);
+        })
+    }
+
     /// The T# from a table in user SGPR 12 (+ 0x20) and the S# as four constants in s16..s19.
     const TABLE_12_TEX_CONST_SAMPLER: [&str; 6] = [
         "s_mov_b32 s13, 0",
