@@ -44,7 +44,10 @@ fn calls_of() -> Option<&'static str> {
 fn listed() -> Option<usize> {
     static N: OnceLock<Option<usize>> = OnceLock::new();
     *N.get_or_init(|| {
-        let v = std::env::var("NATIV64_GPU_TIMES").ok()?;
+        // the window of `NATIV64_SPLIT` lists twenty programs, unless asked otherwise
+        let v = std::env::var("NATIV64_GPU_TIMES")
+            .ok()
+            .or_else(|| super::split::enabled().then(|| "20".to_string()))?;
         match v.parse() {
             Ok(0) => None,
             Ok(n) => Some(n),
@@ -137,6 +140,10 @@ pub(super) struct GpuTimes {
     taken_frames: u64,
     /// The submission ticks of all submissions, valid or not (the overlay's frame time).
     all_ticks: u64,
+    /// Frames presented in all, and whether the frame being built is timed (always, but in the
+    /// window of `NATIV64_SPLIT`: the commands of the other frames carry no timestamps).
+    presented_total: u64,
+    active: bool,
     gate: Gate,
     /// Since the last report: submissions timed in state, out of state, and the card's lowest
     /// and highest core clock and lowest bus generation read for them.
@@ -174,6 +181,8 @@ impl GpuTimes {
             taken_ticks: 0,
             taken_frames: 0,
             all_ticks: 0,
+            presented_total: 0,
+            active: super::split::in_window(1),
             gate: Gate::new(),
             valid: 0,
             invalid: 0,
@@ -192,12 +201,17 @@ impl GpuTimes {
     /// Before the recording of a timed submission: loads the card if it is idle, and reads
     /// its state (the load is waited for, so it never overlaps the timed commands).
     pub(super) fn prepare(&mut self, gpu: &Gpu) {
-        self.gate.before(gpu);
+        if self.active {
+            self.gate.before(gpu);
+        }
     }
 
     /// At the start of a submission's command buffer.
     pub(super) fn begin(&mut self, d: &Device, cb: vk::CommandBuffer) {
         self.pending.clear();
+        if !self.active {
+            return;
+        }
         // SAFETY: `cb` is recording outside a rendering instance; the last submission that
         // used the pool was waited for.
         unsafe { d.cmd_reset_query_pool(cb, self.pool, 0, QUERIES) };
@@ -208,6 +222,9 @@ impl GpuTimes {
 
     /// At the end of it.
     pub(super) fn end(&mut self, d: &Device, cb: vk::CommandBuffer) {
+        if !self.active {
+            return;
+        }
         self.stamp(d, cb, 1);
         self.gate.recorded();
     }
@@ -224,6 +241,9 @@ impl GpuTimes {
         groups: [u32; 3],
         name: impl FnOnce() -> String,
     ) -> bool {
+        if !self.active {
+            return false;
+        }
         let i = self.pending.len() as u32;
         if i >= MAX_TIMED {
             self.totals.untimed += 1;
@@ -259,6 +279,9 @@ impl GpuTimes {
 
     /// Adds the times of the submission that was waited for.
     pub(super) fn collect(&mut self, d: &Device) {
+        if !self.active {
+            return;
+        }
         let mut times = vec![0u64; 2 + 2 * self.pending.len()];
         // SAFETY: the first `times.len()` queries were all written by the finished submission.
         let read = unsafe {
@@ -311,6 +334,11 @@ impl GpuTimes {
         if valid {
             self.totals.submissions += 1;
             self.totals.submission_ticks += span(0);
+            let cmds: u64 = (0..self.pending.len()).map(|i| span(2 + 2 * i)).sum();
+            super::split::gpu(
+                (span(0) as f64 * self.period) as u64,
+                (cmds as f64 * self.period) as u64,
+            );
         }
         for (i, (key, groups)) in self.pending.drain(..).enumerate() {
             if let Some(want) = calls_of() {
@@ -331,7 +359,31 @@ impl GpuTimes {
 
     /// At each present.
     pub(super) fn presented(&mut self) {
-        self.frames += 1;
+        self.presented_total += 1;
+        // the frames of the window only, when there is one
+        if self.active {
+            self.frames += 1;
+        }
+        self.active = super::split::in_window(self.presented_total + 1);
+        // the window just ended: its one report
+        if let Some((from, count)) = super::split::window() {
+            if self.presented_total + 1 == from + count {
+                self.report();
+            }
+        }
+    }
+
+    /// A replay starts at the captured frame's number: the window is read in those.
+    pub(super) fn set_frames(&mut self, frames: u64) {
+        self.presented_total = frames;
+        self.active = super::split::in_window(frames + 1);
+    }
+
+    /// The report every 60 frames: none with a window, which reports once at its end.
+    pub(super) fn report_periodic(&mut self) {
+        if !super::split::enabled() {
+            self.report();
+        }
     }
 
     /// The mean GPU milliseconds of the submissions per presented frame since the last call,

@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 /// How many lines one report prints.
-const TOP: usize = 25;
+const TOP: usize = 60;
 
 /// The report period in presented frames; None when the variable is unset, empty or 0.
 pub(super) fn period() -> Option<u64> {

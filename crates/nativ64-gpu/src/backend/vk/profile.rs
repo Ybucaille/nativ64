@@ -247,7 +247,7 @@ pub(super) enum Exec {
     PlacedNs,
 }
 
-const EXECS: usize = 26;
+pub(super) const EXECS: usize = 26;
 static EXEC: [AtomicU64; EXECS] = [const { AtomicU64::new(0) }; EXECS];
 
 pub(super) fn exec_add(e: Exec, n: u64) {

@@ -767,6 +767,7 @@ impl<'g> VkBackend<'g> {
         }
         super::profile::count(super::profile::Count::Submissions, 1);
         let ts = super::profile::start();
+        let s0 = super::device::submit_ns();
         let t_sync = std::time::Instant::now();
         let mut passes = 0u32;
         let step = super::profile::step(super::profile::Step::Sync);
@@ -840,6 +841,7 @@ impl<'g> VkBackend<'g> {
         }
         super::profile::stop(super::profile::Phase::Sync, ts);
         let sync = t_sync.elapsed();
+        let s1 = super::device::submit_ns();
         drop(step);
         let _step = super::profile::step(super::profile::Step::Record);
         let t_record = std::time::Instant::now();
@@ -969,6 +971,8 @@ impl<'g> VkBackend<'g> {
             }
         });
         let done = r.is_ok();
+        let s2 = super::device::submit_ns();
+        let t_post = std::time::Instant::now();
         if draws > 0 {
             self.stats.draw_submits += 1;
             self.stats.draw_submit_ns += t_submit.elapsed().as_nanos() as u64;
@@ -1044,6 +1048,15 @@ impl<'g> VkBackend<'g> {
         let record = t_record.elapsed();
         let took = super::profile::exec_take();
         super::profile::frame_execute(&took, total, sync, record);
+        super::split::execute(
+            &took,
+            total,
+            sync,
+            record,
+            [s0, s1, s2],
+            t_post.elapsed(),
+            draws,
+        );
         if total >= super::profile::SLOW_EXECUTE {
             eprintln!(
                 "nativ64-gpu: {}",
@@ -2718,6 +2731,7 @@ impl Drop for VkBackend<'_> {
                 t.report();
                 t.destroy(&self.gpu.device);
             }
+            super::split::finish();
             self.tex.ring.destroy(self.gpu);
             self.tex.destroy(&self.gpu.device);
         }

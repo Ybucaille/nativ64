@@ -12,7 +12,9 @@
 //!
 //! `NATIV64_GPU_WARMUP=0` turns the load and the check off; `NATIV64_GPU_STATE_MIN=<fraction>`
 //! (0.8 by default) is how close to its maximum each of core clock, memory clock and the bus
-//! generation must be (the bus generation must be the maximum).
+//! generation must be (the bus generation must be the maximum). `NATIV64_GPU_WARMUP=watch` is
+//! for a title run: it only samples the state (every 250 ms), never loads, never waits and
+//! never leaves a submission out, and the report gives the range seen.
 
 use super::{log_once, Gpu};
 use ash::{vk, Device};
@@ -65,6 +67,14 @@ pub(super) fn state_min() -> f64 {
 pub(super) fn enabled() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("NATIV64_GPU_WARMUP").as_deref() != Ok("0"))
+}
+
+/// Whether the card is only watched (`NATIV64_GPU_WARMUP=watch`): no load, no wait for a
+/// reading, no submission left out, the state sampled every 250 ms and the range seen
+/// reported. For a title run, which keeps the card busy and must not be delayed.
+pub(super) fn watching() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("NATIV64_GPU_WARMUP").as_deref() == Ok("watch"))
 }
 
 /// One line of `nvidia-smi --query-gpu=clocks.gr,clocks.max.gr,clocks.mem,clocks.max.mem,
@@ -158,6 +168,7 @@ pub(super) struct Sampler {
 impl Sampler {
     /// None when neither `nvidia-smi` nor an AMD card's sysfs answers: the state is unknown.
     pub(super) fn start() -> Option<Sampler> {
+        let ms = if watching() { 250 } else { 50 };
         let latest: Latest = Arc::default();
         let spawned = std::process::Command::new("nvidia-smi")
             .args([
@@ -165,7 +176,7 @@ impl Sampler {
                  pcie.link.gen.current,pcie.link.gen.max",
                 "--format=csv,noheader,nounits",
                 "-lms",
-                "50",
+                &ms.to_string(),
             ])
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
@@ -192,7 +203,7 @@ impl Sampler {
             // Ends with the process: the sampler is never joined.
             while let Some(s) = read_amd() {
                 *slot.lock().unwrap() = Some((s, Instant::now()));
-                std::thread::sleep(Duration::from_millis(50));
+                std::thread::sleep(Duration::from_millis(ms));
             }
         });
         Some(Sampler {
@@ -515,11 +526,12 @@ impl Gate {
         if !self.tried {
             self.tried = true;
             self.sampler = Sampler::start();
-            self.warm = Warmup::new(gpu);
+            self.warm = if watching() { None } else { Warmup::new(gpu) };
             if self.sampler.is_none() {
                 log_once("gputime: the card's state cannot be read (no nvidia-smi, no AMD sysfs): timings are not checked".into());
             }
             match self.warm.as_mut() {
+                None if watching() => {}
                 None => log_once(
                     "gputime: the warm-up load could not be made: timings are not warmed".into(),
                 ),
@@ -567,6 +579,11 @@ impl Gate {
                 valid: true,
             });
         };
+        if watching() {
+            let state = sampler.latest().map(|r| r.0);
+            self.last_ok = true;
+            return Some(Verdict { state, valid: true });
+        }
         let since = self.recorded_at.unwrap_or_else(Instant::now);
         let limit = Instant::now() + READ_WAIT;
         let state = loop {

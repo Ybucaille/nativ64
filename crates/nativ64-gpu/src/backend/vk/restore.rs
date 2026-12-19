@@ -50,6 +50,9 @@ impl VkBackend<'_> {
     /// live (dump names, `NATIV64_DUMP_DRAWS`).
     pub fn set_frames(&mut self, frames: u64) {
         self.frames = frames;
+        if let Some(t) = self.times.as_mut() {
+            t.set_frames(frames);
+        }
     }
 
     /// Maps the next presented frame pass by pass (`NATIV64_PASS_MAP`, which must be set):

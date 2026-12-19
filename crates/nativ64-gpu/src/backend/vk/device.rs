@@ -24,6 +24,10 @@ thread_local! {
     /// Nanoseconds this thread's `submit_once` calls spent waiting for their fence, so a
     /// caller can leave the waits out of its own CPU time (the overlay's cpu line).
     static SUBMIT_WAIT_NS: Cell<u64> = const { Cell::new(0) };
+    /// The same for the recording closure (with the command buffer's begin and end) and the
+    /// `vkQueueSubmit` call of this thread's submissions (`NATIV64_SPLIT`).
+    static SUBMIT_REC_NS: Cell<u64> = const { Cell::new(0) };
+    static SUBMIT_QUEUE_NS: Cell<u64> = const { Cell::new(0) };
     #[cfg(test)]
     pub(super) static SUBMITS: Cell<u64> = const { Cell::new(0) };
 }
@@ -31,6 +35,16 @@ thread_local! {
 /// Zeroes the fence-wait counter of this thread.
 pub fn reset_submit_wait_ns() {
     SUBMIT_WAIT_NS.with(|c| c.set(0));
+}
+
+/// This thread's running totals, in nanoseconds, of the recording, the queue submit and the
+/// fence wait of its `submit_once` calls (a caller takes differences).
+pub(super) fn submit_ns() -> (u64, u64, u64) {
+    (
+        SUBMIT_REC_NS.with(|c| c.get()),
+        SUBMIT_QUEUE_NS.with(|c| c.get()),
+        SUBMIT_WAIT_NS.with(|c| c.get()),
+    )
 }
 
 /// The nanoseconds this thread's `submit_once` calls waited for their fences since the last
@@ -1029,8 +1043,10 @@ impl Gpu {
                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 ),
             )?;
+            let t_rec = std::time::Instant::now();
             let needed = record(d, cb);
             vk_try("vkEndCommandBuffer", d.end_command_buffer(cb))?;
+            SUBMIT_REC_NS.with(|c| c.set(c.get() + t_rec.elapsed().as_nanos() as u64));
             if !needed {
                 return Ok(());
             }
@@ -1038,11 +1054,13 @@ impl Gpu {
             SUBMITS.with(|n| n.set(n.get() + 1));
             let cbs = [cb];
             let sub = [vk::SubmitInfo::default().command_buffers(&cbs)];
+            let t_queue = std::time::Instant::now();
             let submitted = {
                 let _step = super::profile::step(super::profile::Step::Submit);
                 let q = self.queue.lock().unwrap();
                 vk_try("vkQueueSubmit", d.queue_submit(*q, &sub, fence))
             };
+            SUBMIT_QUEUE_NS.with(|c| c.set(c.get() + t_queue.elapsed().as_nanos() as u64));
             submitted?;
             let w0 = std::time::Instant::now();
             let waited = vk_try("vkWaitForFences", wait_fence(d, fence, "a submission"));

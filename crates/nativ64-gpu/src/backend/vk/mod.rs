@@ -56,6 +56,7 @@ mod rootblock;
 pub(crate) mod sampler;
 mod sanitize;
 pub(crate) mod skiptally;
+mod split;
 mod spool;
 mod staging;
 pub(crate) mod subgroup;
