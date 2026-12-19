@@ -1190,7 +1190,9 @@ impl Gpu {
     pub(super) fn wait_queue_idle(&self) {
         let q = self.queue.lock().unwrap();
         // SAFETY: the queue belongs to the device.
-        let _ = vk_try("vkQueueWaitIdle", unsafe { self.device.queue_wait_idle(*q) });
+        let _ = vk_try("vkQueueWaitIdle", unsafe {
+            self.device.queue_wait_idle(*q)
+        });
     }
 
     /// Handles of the reused submit objects (None before the first `submit_once`).
@@ -1331,11 +1333,15 @@ impl Chunks<'_> {
         self.cur
     }
 
-
     /// Whether the recording stopped for good (a failed flush left no command buffer): the
     /// caller may leave its loop, the call returns the error.
     pub(super) fn dead(&self) -> bool {
         self.dead
+    }
+
+    /// Whether a chunk of this call has gone to the GPU.
+    pub(super) fn any_flushed(&self) -> bool {
+        self.submitted > 0
     }
 
     /// Whether `period` passed since the last flush (or the start) and flushing still works.

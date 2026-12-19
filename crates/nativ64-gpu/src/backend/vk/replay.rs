@@ -860,11 +860,15 @@ impl<'g> VkBackend<'g> {
         }
         let t_submit = std::time::Instant::now();
         // chunks: the period between two, and how many commands must be recorded before the first
-        let chunking = self.overlap_period().map(|p| (p, super::overlap::floor(lists)));
+        let period = self.overlap_period();
+        let scan = period.map(|_| super::overlap::scan(lists));
+        let chunking = period.zip(scan.as_ref()).map(|(p, s)| (p, s.floor));
+        let mut why = chunking.map(|_| super::overlap::Why::default());
         let total_cmds: usize = lists.iter().map(Vec::len).sum();
         let ovl0 = super::overlap::totals();
         let r = gpu.submit_chunked(|d, chunks| {
             let mut done_cmds = 0usize;
+            let mut step_at = std::time::Instant::now();
             let cb = chunks.cb();
             // Recording that goes on for seconds is host work the title waits for, as a compile
             // is (`nativ64::stall`); the wait for the GPU after it is not marked.
@@ -957,6 +961,32 @@ impl<'g> VkBackend<'g> {
                         global_barrier(d, cb);
                     }
                     done_cmds += 1;
+                    if let (Some(w), Some(s), Some((period, floor))) =
+                        (why.as_mut(), scan.as_ref(), chunking)
+                    {
+                        let now = std::time::Instant::now();
+                        let ns = now.duration_since(step_at).as_nanos() as u64;
+                        step_at = now;
+                        w.step(
+                            ns,
+                            done_cmds,
+                            s,
+                            chunks.any_flushed(),
+                            if done_cmds >= total_cmds {
+                                super::overlap::Reason::End
+                            } else if done_cmds < floor {
+                                super::overlap::Reason::Floor
+                            } else if !chunks.due(period) {
+                                super::overlap::Reason::Period
+                            } else if !self.open_is_none() {
+                                super::overlap::Reason::Open
+                            } else if !self.draw.batch.is_empty() {
+                                super::overlap::Reason::Batch
+                            } else {
+                                super::overlap::Reason::End
+                            },
+                        );
+                    }
                     // R1, R3: only past the last command that may touch title memory, and with
                     // no rendering open and no indirect batch pending
                     if let Some((period, floor)) = chunking {
@@ -1008,6 +1038,9 @@ impl<'g> VkBackend<'g> {
         });
         let done = r.is_ok();
         let s2 = super::device::submit_ns();
+        if let (Some(w), Some(s)) = (why.take(), scan.as_ref()) {
+            w.done(s, lists);
+        }
         let ovl = super::overlap::totals().since(ovl0);
         let t_post = std::time::Instant::now();
         if draws > 0 {
@@ -3130,6 +3163,47 @@ pub(super) mod tests {
         assert_eq!(&page[16..24], &0x1122_3344_5566_7788u64.to_le_bytes());
         assert_eq!(&page[32..36], &[0; 4]);
         assert_eq!((b.stats.copies, b.stats.skipped), (2, 1));
+    }
+
+    /// Bottom-of-pipe writes touch title memory on the GPU only: a list that ends with them is
+    /// still cut (`overlap.rs`, the floor), and the writes land in GPU order across the chunks.
+    #[test]
+    fn bottom_of_pipe_writes_do_not_stop_the_chunks() {
+        use super::super::overlap::{force, totals};
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let run = |chunked: bool| {
+            let _p = force(chunked.then_some(std::time::Duration::ZERO));
+            let mut b = VkBackend::new(&g);
+            let a = super::super::draw::tests::title_memory(&[0u8; 32]);
+            let write = |at: u64, value: u64| Command::WriteBottom {
+                address: a + at,
+                value,
+                wide: true,
+                flush: 0,
+                flags: 0,
+            };
+            let before = totals();
+            b.execute(&[vec![
+                write(0, 1),
+                Command::Barriers(vec![]),
+                write(8, 2),
+                Command::Barriers(vec![]),
+                // the same address again, last: the later write wins
+                write(0, 3),
+            ]]);
+            // SAFETY: `title_memory` committed at least 32 bytes at `a`.
+            let page = unsafe { std::slice::from_raw_parts(a as *const u8, 16) }.to_vec();
+            (page, totals().since(before))
+        };
+        let (off, none) = run(false);
+        assert_eq!(none.chunks, 0);
+        let (on, t) = run(true);
+        assert!(t.chunks >= 2, "{t:?}: the writes set a floor");
+        assert_eq!(t.late, 0, "{t:?}");
+        assert_eq!(off, on);
+        assert_eq!(&on[0..8], &3u64.to_le_bytes());
+        assert_eq!(&on[8..16], &2u64.to_le_bytes());
     }
 
     #[test]

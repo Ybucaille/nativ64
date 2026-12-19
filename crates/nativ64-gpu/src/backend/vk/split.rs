@@ -58,7 +58,7 @@ pub(super) fn in_window(building: u64) -> bool {
 }
 
 /// The columns, in ms per frame.
-const NAMES: [&str; 25] = [
+const NAMES: [&str; 30] = [
     "gap",
     "begin",
     "prep",
@@ -84,6 +84,11 @@ const NAMES: [&str; 25] = [
     "chunks",
     "ovl_rec",
     "late",
+    "lost_floor",
+    "lost_period",
+    "lost_open",
+    "lost_batch",
+    "lost_end",
 ];
 const GAP: usize = 0;
 const BEGIN: usize = 1;
@@ -110,6 +115,7 @@ const OF_PIPES: usize = 21;
 const CHUNKS: usize = 22;
 const OVL_REC: usize = 23;
 const LATE: usize = 24;
+const LOST: usize = 25;
 /// The columns that are counts, not nanoseconds.
 const COUNTS: [usize; 4] = [EXECS, DRAWS, CHUNKS, LATE];
 
@@ -192,6 +198,9 @@ pub(super) fn execute(
     c[CHUNKS] += overlap.chunks;
     c[OVL_REC] += overlap.rec_ns;
     c[LATE] += overlap.late;
+    for (k, v) in overlap.lost.iter().enumerate() {
+        c[LOST + k] += v;
+    }
 }
 
 /// The GPU time of one timed submission: its span and the sum of its timed commands, in ns.
@@ -267,6 +276,7 @@ fn close(s: &mut State, frame: u64, from: u64, count: u64, now: Instant) -> Vec<
 
 /// At the end of the run: the table of what was measured, if the window did not end.
 pub(super) fn finish() {
+    super::overlap::print_why();
     let Some((from, count)) = window() else {
         return;
     };
