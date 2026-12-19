@@ -990,12 +990,14 @@ impl<'g> VkBackend<'g> {
                     // R1, R3: only past the last command that may touch title memory, and with
                     // no rendering open and no indirect batch pending
                     if let Some((period, floor)) = chunking {
-                        if done_cmds < total_cmds
-                            && done_cmds >= floor
-                            && chunks.due(period)
-                            && self.open_is_none()
-                            && self.draw.batch.is_empty()
-                        {
+                        if super::overlap::cut(
+                            done_cmds,
+                            total_cmds,
+                            floor,
+                            chunks.due(period),
+                            !self.open_is_none(),
+                            !self.draw.batch.is_empty(),
+                        ) {
                             chunks.flush(d);
                         }
                     }

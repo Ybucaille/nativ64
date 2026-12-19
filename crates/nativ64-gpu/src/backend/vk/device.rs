@@ -1569,6 +1569,31 @@ mod tests {
         assert_eq!(g.submit_handles().unwrap(), first);
     }
 
+    /// R4: a chunk that fails to submit does not leave the chunks already in flight behind:
+    /// the call waits for them (the queue is idle when it returns) and returns the error.
+    #[test]
+    fn a_failed_flush_still_waits_for_the_chunks_in_flight() {
+        let Some(g) = gpu_or_skip() else { return };
+        super::super::overlap::fail_flush(2);
+        let before = SUBMITS.with(|n| n.get());
+        let mut saw_dead = false;
+        let r = g.submit_chunked(|d, chunks| {
+            chunks.flush(d);
+            chunks.flush(d);
+            // the second flush failed: nothing more is recorded or submitted
+            saw_dead = chunks.dead();
+        });
+        assert!(r.is_err(), "the first error is returned");
+        assert!(saw_dead);
+        // one chunk and the last submission went to the queue, and both were waited for
+        assert_eq!(SUBMITS.with(|n| n.get()) - before, 2);
+        assert!(
+            !super::super::overlap::in_flight(),
+            "the chunks in flight were retired before the call returned"
+        );
+        g.wait_queue_idle();
+    }
+
     #[test]
     fn submit_once_counts_its_fence_wait() {
         let Some(g) = gpu_or_skip() else { return };

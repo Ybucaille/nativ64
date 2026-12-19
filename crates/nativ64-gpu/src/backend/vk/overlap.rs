@@ -190,6 +190,20 @@ pub(super) enum Reason {
     End,
 }
 
+/// R3 and the empty batch: whether the recording may be cut after the command just recorded,
+/// `done` of `total` commands, past the `floor`, with the period `due`, no rendering `open`
+/// and no indirect `batch` pending.
+pub(super) fn cut(
+    done: usize,
+    total: usize,
+    floor: usize,
+    due: bool,
+    open: bool,
+    batch: bool,
+) -> bool {
+    done < total && done >= floor && due && !open && !batch
+}
+
 /// The pre-scan of an execute: the floor, and the same floor were the memory copies and fills
 /// pure too (`f2`: they run on the GPU unless they fall back to the CPU).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -561,6 +575,23 @@ mod tests {
         assert_eq!(parse(Some("99")), Some(None));
         assert_eq!(parse(Some("100")), Some(Some(Duration::from_micros(100))));
         assert_eq!(parse(Some("x")), Some(None));
+    }
+
+    #[test]
+    fn a_cut_refuses_an_open_render_a_pending_batch_and_the_ends() {
+        use super::cut;
+        assert!(cut(10, 20, 5, true, false, false));
+        // the empty batch rule: an indirect batch pending refuses the cut
+        assert!(!cut(10, 20, 5, true, false, true));
+        // no dynamic rendering open
+        assert!(!cut(10, 20, 5, true, true, false));
+        // the period has not passed
+        assert!(!cut(10, 20, 5, false, false, false));
+        // the floor is not passed yet
+        assert!(!cut(4, 20, 5, true, false, false));
+        assert!(cut(5, 20, 5, true, false, false));
+        // no cut at the end of the recording
+        assert!(!cut(20, 20, 5, true, false, false));
     }
 
     #[test]
