@@ -224,6 +224,9 @@ pub(super) struct DrawState<'g> {
     /// state changes follow: nothing recorded since can have written arguments, so the next
     /// sanitizer need not wait for everything before it (`Sanitizer::record`'s `chained`).
     pub(super) indirect_chain: bool,
+    /// Sanitized calls of the draws a batch covers, by the address of their command, in the
+    /// order of the list (`VkBackend::presanitize`).
+    pub(super) batch: std::collections::VecDeque<(usize, super::indirect::Indirect)>,
     /// The submission's root blocks: the buffer and the bytes used.
     arena: Option<(HostBuf<'g>, usize)>,
     arena_size: usize,
@@ -284,6 +287,7 @@ impl<'g> DrawState<'g> {
             image_views: HashMap::default(),
             open: None,
             indirect_chain: false,
+            batch: Default::default(),
             arena: None,
             arena_size: 0,
             samplers: SamplerCache::new(gpu),

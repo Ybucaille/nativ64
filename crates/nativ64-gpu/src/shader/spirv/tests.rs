@@ -6420,6 +6420,38 @@ pub(crate) mod stage {
         )
     }
 
+    /// A pixel program that stores the dwords (3, 1, 0, 0) at the start of the buffer the root
+    /// descriptor at parameter 1 (SGPRs s12, s13) names (a draw's arguments), and exports red.
+    pub(crate) fn draw_ps_storing_to_a_root_buffer() -> Vec<u8> {
+        let lines = [
+            "s_mov_b32 s0, s12",
+            "s_or_b32 s1, s13, 0x10000",
+            "s_mov_b32 s2, -1",
+            "s_mov_b32 s3, 0x11014fac",
+            "v_mov_b32 v2, 3",
+            "v_mov_b32 v3, 1",
+            "v_mov_b32 v4, 0",
+            "v_mov_b32 v5, 0",
+            "buffer_store_dwordx4 v[2:5], off, s[0:3], 0",
+            "v_mov_b32 v6, 1.0",
+            "exp mrt0, v6, v4, v4, v6 done",
+        ];
+        blob_bytes(
+            false,
+            &prog(&lines),
+            sigs(),
+            sig(&[("SV_Target", 0, 64, 0, 0xf)]),
+            |p, e| {
+                put32(p, 0x218, 2); // two user SGPRs
+                p[0x220] = 12;
+                p[0x221] = 1; // root parameter 1
+                put32(p, e + 0x124, 0); // no inputs
+                put32(p, e + 0x134, 0);
+                put32(p, e + 0x14c, u32::MAX); // no export patch
+            },
+        )
+    }
+
     /// The T# from a table in user SGPR 12 (+ 0x20) and the S# as four constants in s16..s19.
     const TABLE_12_TEX_CONST_SAMPLER: [&str; 6] = [
         "s_mov_b32 s13, 0",

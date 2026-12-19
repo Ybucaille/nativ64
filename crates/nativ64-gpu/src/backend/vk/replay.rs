@@ -327,6 +327,8 @@ pub struct ReplayStats {
     pub indirect_sanitized: u64,
     /// Sanitizer passes that followed another one with only draws between (no full barrier).
     pub indirect_chained: u64,
+    /// Indirect draws sanitized in a batch with others (one pair of barriers for the batch).
+    pub indirect_batched: u64,
     /// Peak scratch bytes allocated within a submission, without mapping or readback.
     pub indirect_scratch_peak: u64,
     pub dispatch_skips: super::compute::DispatchSkips,
@@ -468,6 +470,19 @@ fn range(
         level_count: mips,
         base_array_layer: layer,
         layer_count: layers,
+    }
+}
+
+/// A command that runs a draw or a mesh dispatch, direct or indirect.
+fn is_draw_call(c: &Command) -> bool {
+    match c {
+        Command::Draw { .. }
+        | Command::DrawIndexed { .. }
+        | Command::DispatchMesh { .. }
+        | Command::DispatchMeshX { .. } => true,
+        Command::ExecuteIndirect { signature, .. } => super::indirect::signature_kind(*signature)
+            .is_some_and(|k| k != super::indirect::Kind::Dispatch),
+        _ => false,
     }
 }
 
@@ -861,7 +876,8 @@ impl<'g> VkBackend<'g> {
                 self.stats.lists += 1;
                 self.draw.reset_list();
                 self.draw.indirect_chain = false;
-                for c in list {
+                self.draw.batch.clear();
+                for (k, c) in list.iter().enumerate() {
                     long.check();
                     self.stats.commands += 1;
                     if self.inspecting() {
@@ -875,7 +891,25 @@ impl<'g> VkBackend<'g> {
                         .as_mut()
                         .is_none_or(|s| s.includes(c, &self.draw.list));
                     if selected {
+                        if matches!(c, Command::ExecuteIndirect { .. })
+                            && !self
+                                .draw
+                                .batch
+                                .front()
+                                .is_some_and(|b| b.0 == std::ptr::from_ref(c) as usize)
+                            && super::indirect::signature_kind(match c {
+                                Command::ExecuteIndirect { signature, .. } => *signature,
+                                _ => 0,
+                            })
+                            .is_some_and(|k| k != super::indirect::Kind::Dispatch)
+                        {
+                            self.presanitize(d, cb, &list[k..]);
+                        }
                         self.record(d, cb, c, &mut staging);
+                        // a draw whose shaders store may have written the next arguments
+                        if is_draw_call(c) && super::indirect::may_store(self.draw.list.pipeline) {
+                            self.draw.indirect_chain = false;
+                        }
                     } else {
                         self.pm.note_skip("outside replay pass selection");
                     }

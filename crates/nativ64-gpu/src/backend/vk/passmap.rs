@@ -293,7 +293,7 @@ struct Group {
 /// The state of the map (empty, and nothing allocated, unless a frame is armed).
 #[derive(Default)]
 pub(super) struct PassMap {
-    active: bool,
+    pub(super) active: bool,
     full: HashSet<u32>,
     /// Every pass keeps every row and writes its images (the arm file says `all`).
     full_all: bool,

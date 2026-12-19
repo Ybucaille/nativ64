@@ -108,6 +108,66 @@ fn draw_calls(i: Indirect, multi: bool, limit: u32) -> impl Iterator<Item = (u64
     })
 }
 
+/// `NATIV64_INDIRECT_RAW=1`: no sanitizer, for A/B runs.
+static RAW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Whether a draw with the pipeline object `ptr` may store to memory a later call reads its
+/// arguments from. Read from the stages' code (`stage_stores`), kept per program; unknown
+/// or unreadable programs count as storing.
+pub(super) fn may_store(ptr: usize) -> bool {
+    static KNOWN: std::sync::Mutex<Option<std::collections::HashMap<u64, bool>>> =
+        std::sync::Mutex::new(None);
+    if ptr == 0 {
+        return false;
+    }
+    // SAFETY: the pointer was recorded from a live pipeline object of ours.
+    let Some(pd) = (unsafe { super::draw::pipeline_data(ptr) }) else {
+        return false;
+    };
+    pd.stages.iter().any(|s| {
+        let key = crate::shader::fnv1a64(&s.bytes) ^ u64::from(s.name.as_bytes()[0]);
+        let known = KNOWN
+            .lock()
+            .unwrap()
+            .get_or_insert_default()
+            .get(&key)
+            .copied();
+        known.unwrap_or_else(|| {
+            let stores = stage_stores(s.name, &s.bytes);
+            KNOWN
+                .lock()
+                .unwrap()
+                .get_or_insert_default()
+                .insert(key, stores);
+            stores
+        })
+    })
+}
+
+/// Whether the program of a stage blob has a reachable instruction that stores or does an
+/// atomic to memory (LDS excluded: the arguments are not there), or cannot be read to tell.
+pub(super) fn stage_stores(stage: &str, blob: &[u8]) -> bool {
+    use crate::shader::gfx10::{Enc, ENTRY};
+    use crate::shader::ir::{build, EntryRegs};
+    let Ok(p) = crate::shader::parse(blob) else {
+        return true;
+    };
+    let Some(rec) = p.record() else {
+        return true;
+    };
+    if p.kind.name() != stage {
+        return true;
+    }
+    let code = crate::shader::io::stage_code(&p, rec);
+    let Ok(f) = build(&code, ENTRY, rec.wave32(), &EntryRegs::from_stage(rec)) else {
+        return true;
+    };
+    f.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+        let n = i.instr.name();
+        i.instr.enc != Enc::Ds && (n.contains("store") || n.contains("atomic"))
+    })
+}
+
 /// The kind a signature's arguments run as, given its record stride.
 pub(super) fn kind_of(arguments: &[[u32; 4]], stride: u32) -> Result<Kind, String> {
     let [[t, ..]] = arguments else {
@@ -247,19 +307,23 @@ impl VkBackend<'_> {
         else {
             return;
         };
-        let resolved = resolve(
-            &mut self.draw.mem,
-            (*signature, *max, *arguments, *offset),
-            (*count, *count_offset),
-        )
-        .and_then(|i| match i {
-            Some(i) if i.count.is_some() && !self.gpu.caps.draw_indirect_count => {
-                Err("drawIndirectCount is unavailable".into())
-            }
-            Some(i) if skipped_by_env(i.kind) => Err("NATIV64_INDIRECT_SKIP".into()),
-            i => Ok(i),
-        })
-        .map(|i| i.map(|i| self.sanitize_indirect(d, cb, i)));
+        // sanitized with the batch this command belongs to (`presanitize`)
+        let made = self
+            .draw
+            .batch
+            .front()
+            .is_some_and(|b| b.0 == std::ptr::from_ref(c) as usize)
+            .then(|| self.draw.batch.pop_front())
+            .flatten();
+        let resolved = if let Some((_, i)) = made {
+            Ok(Some(i))
+        } else {
+            self.resolve_for_replay(
+                (*signature, *max, *arguments, *offset),
+                (*count, *count_offset),
+            )
+            .map(|i| i.map(|i| self.sanitize_indirect(d, cb, i)))
+        };
         match resolved {
             Err(why) => {
                 self.stats.draws += 1;
@@ -347,8 +411,151 @@ impl VkBackend<'_> {
 }
 
 impl VkBackend<'_> {
+    /// `resolve` plus what the replay refuses before it records.
+    fn resolve_for_replay(
+        &mut self,
+        a: (usize, u32, usize, u64),
+        c: (usize, u64),
+    ) -> Result<Option<Indirect>, String> {
+        match resolve(&mut self.draw.mem, a, c)? {
+            Some(i) if i.count.is_some() && !self.gpu.caps.draw_indirect_count => {
+                Err("drawIndirectCount is unavailable".into())
+            }
+            Some(i) if skipped_by_env(i.kind) => Err("NATIV64_INDIRECT_SKIP".into()),
+            i => Ok(i),
+        }
+    }
+
+    /// Before the indirect draw `rest[0]`: sanitizes its arguments and those of every
+    /// indirect draw that follows it in `rest` while nothing recorded between can have
+    /// written them, in one compute batch behind one pair of barriers, so the rendering
+    /// instance stays open from one draw to the next (a sanitizer pass of its own ends and
+    /// begins it each time: 150 ms of a 1,360 ms frame, 1,800 calls). The results wait in
+    /// `draw.batch` for their commands (`indirect_command`).
+    ///
+    /// What can write an argument or count buffer, and so ends a batch: every command that is
+    /// not a draw or state (compute, copies, clears, barriers, resolves, a dispatch), and a
+    /// draw whose shaders may store to memory (`may_store`): the batch keeps that draw's own
+    /// call, which reads its arguments before it runs, but none after it. Predication,
+    /// stream output and the other state commands record nothing the GPU runs.
+    pub(super) fn presanitize(&mut self, d: &Device, cb: vk::CommandBuffer, rest: &[Command]) {
+        use Command as C;
+        self.draw.batch.clear();
+        if std::env::var_os("NATIV64_INDIRECT_NOBATCH").is_some()
+            || *RAW.get_or_init(|| std::env::var("NATIV64_INDIRECT_RAW").as_deref() == Ok("1"))
+            || self.pm.active
+            || self.view.is_some()
+            || self.replay_selection.is_some()
+            || self.dumping_draws()
+        {
+            return;
+        }
+        let mut pipeline = self.draw.list.pipeline;
+        let mut index = self.draw.list.index;
+        let mut calls: Vec<(usize, Indirect, u32, bool)> = Vec::new();
+        for c in rest {
+            match c {
+                C::SetPipeline { pipeline: p } => pipeline = *p,
+                C::ClearState { pipeline: p } => {
+                    pipeline = *p;
+                    index = None;
+                }
+                C::IndexBuffer(v) => index = *v,
+                C::Draw { .. }
+                | C::DrawIndexed { .. }
+                | C::DispatchMesh { .. }
+                | C::DispatchMeshX { .. } => {
+                    if may_store(pipeline) {
+                        break;
+                    }
+                }
+                C::ExecuteIndirect {
+                    signature,
+                    max,
+                    arguments,
+                    offset,
+                    count,
+                    count_offset,
+                } => {
+                    if signature_kind(*signature).is_none_or(|k| k == Kind::Dispatch) {
+                        break;
+                    }
+                    let Ok(Some(i)) = self.resolve_for_replay(
+                        (*signature, *max, *arguments, *offset),
+                        (*count, *count_offset),
+                    ) else {
+                        break;
+                    };
+                    let elements = index.map_or(0, |v| match v.format {
+                        57 => v.size / 2,
+                        42 => v.size / 4,
+                        _ => 0,
+                    });
+                    // SAFETY: the recorded pipeline object is checked by pipeline_data.
+                    let task = pipeline != 0
+                        && unsafe { super::draw::pipeline_data(pipeline) }
+                            .is_some_and(|p| p.stages.iter().any(|s| s.name == "amplification"));
+                    calls.push((std::ptr::from_ref(c) as usize, i, elements, task));
+                    if may_store(pipeline) {
+                        break;
+                    }
+                }
+                C::Topology(_)
+                | C::Viewports(_)
+                | C::Scissors(_)
+                | C::BlendFactor(_)
+                | C::StencilRef(_)
+                | C::DepthBounds { .. }
+                | C::VertexBuffers { .. }
+                | C::StreamOutput { .. }
+                | C::RenderTargets { .. }
+                | C::Predication { .. }
+                | C::Heaps(_)
+                | C::RootSignature { .. }
+                | C::RootTable { .. }
+                | C::RootConstants { .. }
+                | C::RootView { .. } => {}
+                _ => break,
+            }
+        }
+        if calls.len() < 2 {
+            return;
+        }
+        let budget = self.scratch_budget();
+        let chained = self.draw.indirect_chain;
+        if self
+            .sanitizer
+            .get_or_insert_with(|| super::sanitize::Sanitizer::new(self.gpu))
+            .is_err()
+        {
+            return;
+        }
+        // the sanitizer's first barrier also closes the attachment dependencies
+        let closed = self.close_rendering(d, cb);
+        let Some(Ok(s)) = self.sanitizer.as_mut() else {
+            return;
+        };
+        s.budget = budget;
+        let wanted: Vec<_> = calls.iter().map(|c| (c.1, c.2, c.3)).collect();
+        let batch = s.record_batch(cb, &wanted, chained);
+        let peak = s.bytes();
+        if batch.is_empty() {
+            if closed {
+                super::replay::global_barrier(d, cb);
+            }
+            return;
+        }
+        for (c, i) in calls.iter().zip(&batch) {
+            self.stats.indirect_sanitized += u64::from(c.1.max);
+            self.draw.batch.push_back((c.0, *i));
+        }
+        self.stats.indirect_batched += batch.len() as u64;
+        self.stats.indirect_scratch_peak = self.stats.indirect_scratch_peak.max(peak);
+        // nothing recorded after the batch's passes has written arguments yet
+        self.draw.indirect_chain = true;
+    }
+
     fn sanitize_indirect(&mut self, d: &Device, cb: vk::CommandBuffer, i: Indirect) -> Indirect {
-        static RAW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *RAW.get_or_init(|| std::env::var("NATIV64_INDIRECT_RAW").as_deref() == Ok("1")) {
             return i;
         }

@@ -3232,3 +3232,7 @@ f7ff84bf	s_cbranch_scc0 -9
 0603147e	v_mov_b32 v10, v6
 0b04a87d	v_cmpx_gt_u32 s11, v2
 f8ff84bf	s_cbranch_scc0 -8
+0dff018800000100	s_or_b32 s1, s13, 0x10000
+8302047e	v_mov_b32 v2, 3
+000078e000020080	buffer_store_dwordx4 v[2:5], off, s[0:3], 0
+0f0800f806040406	exp mrt0, v6, v4, v4, v6 done

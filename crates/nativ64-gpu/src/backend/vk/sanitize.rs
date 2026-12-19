@@ -133,6 +133,48 @@ impl<'g> Sanitizer<'g> {
         task: bool,
         chained: bool,
     ) -> Result<Indirect, String> {
+        let (plan, sanitized) = self.plan(i, elements, task)?;
+        self.begin(cb, chained);
+        self.run(cb, &plan);
+        self.end(cb);
+        Ok(sanitized)
+    }
+
+    /// Several calls behind the same two barriers: the passes write disjoint scratch and read
+    /// only arguments that nothing in the batch writes, so they need no barrier between them.
+    /// Stops at the first call that cannot be planned (the ones before it are kept); `None`
+    /// when not even the first can. Same contract as [`Self::record`] for `chained` and the
+    /// caller's rebinding.
+    pub fn record_batch(
+        &mut self,
+        cb: vk::CommandBuffer,
+        calls: &[(Indirect, u32, bool)],
+        chained: bool,
+    ) -> Vec<Indirect> {
+        let mut plans = Vec::new();
+        let mut done = Vec::new();
+        for &(i, elements, task) in calls {
+            match self.plan(i, elements, task) {
+                Ok((plan, sanitized)) => {
+                    plans.push(plan);
+                    done.push(sanitized);
+                }
+                Err(_) => break,
+            }
+        }
+        if !plans.is_empty() {
+            self.begin(cb, chained);
+            for plan in &plans {
+                self.run(cb, plan);
+            }
+            self.end(cb);
+        }
+        done
+    }
+
+    /// Reserves the scratch of a call and builds its pass; the second value is the call as
+    /// the draw must make it, reading the sanitized copy.
+    fn plan(&mut self, i: Indirect, elements: u32, task: bool) -> Result<(Plan, Indirect), String> {
         if i.kind != Kind::Dispatch
             && (self.gpu.caps.multi_draw_indirect || i.count.is_some())
             && i.max > self.limits.max_draw_indirect_count
@@ -182,9 +224,28 @@ impl<'g> Sanitizer<'g> {
             Kind::Dispatch => 2,
             Kind::Mesh => 3,
         }];
+        Ok((
+            Plan {
+                pipeline,
+                push,
+                groups,
+            },
+            Indirect {
+                buffer,
+                offset: offset + 4,
+                stride: width,
+                count: i.count.map(|_| (buffer, offset)),
+                device_address: dst + 4,
+                count_address: dst,
+                ..i
+            },
+        ))
+    }
+
+    /// The barrier before the passes: everything the arguments may have come from.
+    fn begin(&self, cb: vk::CommandBuffer, chained: bool) {
         let d = &self.gpu.device;
-        // SAFETY: all source ranges were translated, the destination is a unique arena
-        // slice kept through the submission wait, and the shader guards the active count.
+        // SAFETY: `cb` is recording outside rendering.
         unsafe {
             let before = [vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
@@ -212,9 +273,31 @@ impl<'g> Sanitizer<'g> {
                 &[],
                 &[],
             );
-            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
-            d.cmd_push_constants(cb, self.layout, vk::ShaderStageFlags::COMPUTE, 0, &push);
-            d.cmd_dispatch(cb, groups, 1, 1);
+        }
+    }
+
+    fn run(&self, cb: vk::CommandBuffer, plan: &Plan) {
+        let d = &self.gpu.device;
+        // SAFETY: the destination is a unique arena slice kept through the submission wait,
+        // all source ranges were translated, and the shader guards the active count.
+        unsafe {
+            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, plan.pipeline);
+            d.cmd_push_constants(
+                cb,
+                self.layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                &plan.push,
+            );
+            d.cmd_dispatch(cb, plan.groups, 1, 1);
+        }
+    }
+
+    /// The barrier after the passes: their output is read as draw arguments.
+    fn end(&self, cb: vk::CommandBuffer) {
+        let d = &self.gpu.device;
+        // SAFETY: `cb` is recording outside rendering.
+        unsafe {
             let after = [vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::SHADER_WRITE)
                 .dst_access_mask(vk::AccessFlags::INDIRECT_COMMAND_READ)];
@@ -228,16 +311,14 @@ impl<'g> Sanitizer<'g> {
                 &[],
             );
         }
-        Ok(Indirect {
-            buffer,
-            offset: offset + 4,
-            stride: width,
-            count: i.count.map(|_| (buffer, offset)),
-            device_address: dst + 4,
-            count_address: dst,
-            ..i
-        })
     }
+}
+
+/// One sanitizer pass, ready to record.
+struct Plan {
+    pipeline: vk::Pipeline,
+    push: Vec<u8>,
+    groups: u32,
 }
 
 impl<'g> Block<'g> {
@@ -835,7 +916,10 @@ mod tests {
                     },
                 ]);
             }
+            // one call at a time: the batches have their own test
+            std::env::set_var("NATIV64_INDIRECT_NOBATCH", "1");
             b.execute(&[list]);
+            std::env::remove_var("NATIV64_INDIRECT_NOBATCH");
             assert_eq!(b.stats.drawn, 4, "{:?}", b.stats);
             assert_eq!(b.stats.indirect_sanitized, 3);
             // the first call follows a clear; the second only draws; the third follows a
@@ -846,5 +930,218 @@ mod tests {
                 assert_eq!(pixel(&image, x, y), [0, 255, 0, 255], "barrier {barrier}");
             }
         }
+    }
+
+    /// A target of 16x8 cleared blue and a pipeline drawing one triangle in green (or red when
+    /// `store`: its pixel program stores a draw's arguments to root parameter 1), with the
+    /// vertex buffer bound; the scissor halves are the callers'.
+    fn batch_scene(store: bool) -> (usize, Vec<crate::d3d12::command::Command>) {
+        use super::super::draw::tests::*;
+        use super::super::replay::tests::{rtv, texture};
+        use crate::d3d12::command::{Command, RootView};
+        use crate::shader::spirv::tests::stage;
+
+        let target = texture(16, 8, 28, 1);
+        let handle = rtv(target);
+        let pipe = pipeline(
+            stage::draw_vs_pulling_from_a_root_buffer(),
+            if store {
+                stage::draw_ps_storing_to_a_root_buffer()
+            } else {
+                stage::draw_ps_writing_root_constants()
+            },
+            None,
+        );
+        let mut list = clear(handle, [0.0, 0.0, 1.0, 1.0]);
+        list.extend(state(pipe, handle));
+        list.push(Command::RootView {
+            compute: false,
+            slot: 0,
+            view: RootView::Srv,
+            address: title_memory(&floats(&TRIANGLE)),
+        });
+        if !store {
+            list.push(constants(1, [0.0, 1.0, 0.0, 1.0]));
+        }
+        (target, list)
+    }
+
+    fn indirect_draw(
+        scissor: [i32; 4],
+        arguments: usize,
+        count: Option<usize>,
+        max: u32,
+    ) -> [crate::d3d12::command::Command; 2] {
+        use super::super::indirect::tests::signature;
+        use crate::d3d12::command::Command;
+        [
+            Command::Scissors(vec![scissor]),
+            Command::ExecuteIndirect {
+                signature: signature(&[[0, 0, 0, 0]], 16),
+                max,
+                arguments,
+                offset: 0,
+                count: count.unwrap_or(0),
+                count_offset: 0,
+            },
+        ]
+    }
+
+    /// Indirect draws of a list sanitize in one batch up to a command that is not a draw or
+    /// state; a predicate and a count buffer ride along; the picture is the unbatched one.
+    #[test]
+    fn indirect_draws_between_two_other_commands_sanitize_in_one_batch() {
+        use super::super::draw::tests::*;
+        use super::super::indirect::tests::arguments;
+        use super::super::replay::VkBackend;
+        use crate::d3d12::command::Command;
+
+        let _changes = super::super::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        for (name, nobatch) in [("batched", false), ("alone", true)] {
+            let mut b = VkBackend::new(&g);
+            let (target, mut list) = batch_scene(false);
+            let args = arguments(&[3, 1, 0, 0, 3, 1, 0, 0]);
+            let one = arguments(&[3, 1, 0, 0]);
+            let predicate = arguments(&[1]);
+            let counted = arguments(&[1]);
+            list.extend([draw(3)]);
+            // four draws in one batch: plain, counted (its count of 1), after a predicate,
+            // and one of two records; then a barrier ends it and one more starts another
+            list.extend(indirect_draw([0, 0, 8, 4], one, None, 1));
+            list.extend(indirect_draw([8, 0, 16, 4], args, Some(counted), 2));
+            list.push(Command::Predication {
+                buffer: predicate,
+                offset: 0,
+                op: 0,
+            });
+            list.extend(indirect_draw([0, 4, 8, 8], one, None, 1));
+            list.extend(indirect_draw([8, 4, 16, 8], args, None, 2));
+            list.push(Command::Barriers(vec![]));
+            list.extend(indirect_draw([0, 0, 16, 8], one, None, 1));
+            list.extend(indirect_draw([0, 0, 16, 8], one, None, 1));
+            list.extend([Command::Barriers(vec![])]);
+            list.extend(indirect_draw([0, 0, 16, 8], one, None, 1));
+            if nobatch {
+                // the environment is read per call: this half runs without batching
+                std::env::set_var("NATIV64_INDIRECT_NOBATCH", "1");
+            }
+            b.execute(&[list]);
+            if nobatch {
+                std::env::remove_var("NATIV64_INDIRECT_NOBATCH");
+            }
+            assert_eq!(
+                b.stats.indirect_sanitized,
+                1 + 2 + 1 + 2 + 1 + 1 + 1,
+                "{name}"
+            );
+            assert_eq!(
+                b.stats.indirect_batched,
+                if nobatch { 0 } else { 4 + 2 },
+                "{name}: {:?}",
+                b.stats
+            );
+            let image = b.read_back(target).unwrap();
+            for (x, y) in [(2, 1), (12, 1), (2, 6), (12, 6)] {
+                assert_eq!(pixel(&image, x, y), [0, 255, 0, 255], "{name} {x},{y}");
+            }
+        }
+    }
+
+    /// Two lists in one call: a batch never reaches into the next list, which has its own
+    /// pipeline and state.
+    #[test]
+    fn a_batch_stays_inside_its_list() {
+        use super::super::draw::tests::*;
+        use super::super::indirect::tests::arguments;
+        use super::super::replay::VkBackend;
+
+        let _changes = super::super::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let (target, mut first) = batch_scene(false);
+        let (target2, mut second) = batch_scene(false);
+        let one = arguments(&[3, 1, 0, 0]);
+        let zero = arguments(&[0, 0, 0, 0]);
+        // the first list ends with a call that would draw nothing; the second starts with
+        // one that draws, so a batch leaking across would sanitize the wrong state
+        first.extend(indirect_draw([0, 0, 8, 8], one, None, 1));
+        first.extend(indirect_draw([8, 0, 16, 8], one, None, 1));
+        second.extend(indirect_draw([0, 0, 8, 8], zero, None, 1));
+        second.extend(indirect_draw([8, 0, 16, 8], one, None, 1));
+        b.execute(&[first, second]);
+        assert_eq!(b.stats.indirect_batched, 4, "{:?}", b.stats);
+        let image = b.read_back(target).unwrap();
+        assert_eq!(pixel(&image, 2, 1), [0, 255, 0, 255]);
+        assert_eq!(pixel(&image, 12, 6), [0, 255, 0, 255]);
+        let image = b.read_back(target2).unwrap();
+        assert_eq!(pixel(&image, 2, 1), [0, 0, 255, 255]);
+        assert_eq!(pixel(&image, 12, 6), [0, 255, 0, 255]);
+    }
+
+    /// A draw whose pixel program stores the next call's arguments ends the batch after its
+    /// own call: the next call must read what the draw wrote, not what was there before.
+    #[test]
+    fn a_draw_that_writes_the_next_arguments_ends_the_batch() {
+        use super::super::draw::tests::*;
+        use super::super::indirect::tests::arguments;
+        use super::super::replay::VkBackend;
+        use crate::d3d12::command::{Command, RootView};
+
+        let _changes = super::super::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let (target, mut list) = batch_scene(true);
+        let words = [0u32; 4].map(u32::to_le_bytes).concat();
+        let at = super::super::draw::tests::title_memory(&words);
+        // SAFETY: title memory of at least 16 bytes, made above.
+        let next = super::super::replay::tests::buffer(unsafe {
+            std::slice::from_raw_parts_mut(at as *mut u8, 16)
+        });
+        let one = arguments(&[3, 1, 0, 0]);
+        list.push(Command::RootView {
+            compute: false,
+            slot: 1,
+            view: RootView::Uav,
+            address: at,
+        });
+        // the first call draws and stores (3, 1, 0, 0) over the second one's records (all
+        // zero before: nothing to draw); the second reads them only if it follows the first
+        list.extend(indirect_draw([0, 0, 8, 8], one, None, 1));
+        list.extend(indirect_draw([8, 0, 16, 8], next, None, 1));
+        b.execute(&[list]);
+        assert_eq!(b.stats.indirect_sanitized, 2, "{:?}", b.stats);
+        assert_eq!(b.stats.indirect_batched, 0, "{:?}", b.stats);
+        let image = b.read_back(target).unwrap();
+        assert_eq!(pixel(&image, 2, 1), [255, 0, 0, 255]);
+        assert_eq!(pixel(&image, 12, 6), [255, 0, 0, 255]);
+    }
+
+    /// What `may_store` rests on: an instruction that stores or does an atomic to memory in
+    /// any stage marks the program, a plain program is not marked, and bytes that are not a
+    /// program are marked.
+    #[test]
+    fn programs_that_store_are_told_from_programs_that_do_not() {
+        use super::super::indirect::stage_stores;
+        use crate::shader::spirv::tests::stage;
+
+        assert!(!stage_stores(
+            "vertex",
+            &stage::draw_vs_pulling_from_a_root_buffer()
+        ));
+        assert!(!stage_stores(
+            "pixel",
+            &stage::draw_ps_writing_root_constants()
+        ));
+        assert!(stage_stores(
+            "pixel",
+            &stage::draw_ps_storing_to_a_root_buffer()
+        ));
+        assert!(stage_stores("pixel", b"not a program"));
+        // a blob of another stage than the one asked for is not read as that one
+        assert!(stage_stores(
+            "vertex",
+            &stage::draw_ps_writing_root_constants()
+        ));
     }
 }
