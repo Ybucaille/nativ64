@@ -444,6 +444,25 @@ pub fn suggest_mode(desc: &ResourceDesc) -> SwizzleMode {
 }
 
 impl Layout {
+    /// End of the storage required by one mip of a single 2D surface.
+    /// The smallest mips share the first tile. Outside that tail the next
+    /// larger mip begins exactly where this one ends.
+    pub(crate) fn mip_end_2d(&self, mip: usize) -> Option<u64> {
+        if self.dimension != TEXTURE_2D || self.depth_or_array != 1 || self.planes.len() != 1 {
+            return None;
+        }
+        let p = &self.planes[0];
+        let m = p.mips.get(mip)?;
+        let end = if m.tail.is_some() {
+            self.mode.block_bytes()
+        } else if mip == 0 {
+            p.size
+        } else {
+            p.mips[mip - 1].offset
+        };
+        Some(p.offset + end)
+    }
+
     /// The layout of the texture `desc` describes.
     pub fn new(desc: &ResourceDesc) -> Result<Layout, LayoutError> {
         let dimension = desc.dimension;

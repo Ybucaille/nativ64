@@ -13,8 +13,9 @@
 //! * only the textures a wanted index names get their image (`VkBackend::image`, marked
 //!   `touched` by this submission) and, when the image is still the host's (no GPU write has
 //!   touched it), its host memory is hashed and, if the hash differs from the last upload,
-//!   detiled (`texture::detile`, every mip and array slice of the one colour plane) into a
-//!   staging buffer and copied in. A registered texture that no draw reads has no image;
+//!   detiled into a staging buffer and copied in. For a streamed 2D block-compressed
+//!   texture, only the coarser mips may be committed. Upload those at their original
+//!   levels. A registered texture that no draw reads has no image;
 //! * the host images that neither this submission nor an earlier one of the frame reads are
 //!   freed, least recently used first, while the images exceed the budget
 //!   (`Gpu::image_budget`, `VkBackend::trim`);
@@ -1222,6 +1223,15 @@ fn storage_view_of_format(
     }
 }
 
+/// A streamed texture may only have its coarser levels committed. Keep
+/// their original level numbers and require a complete tile for the tail.
+fn resident_mips(layout: &crate::texture::Layout, bytes: usize) -> Option<(u32, usize)> {
+    (1..layout.mip_levels).find_map(|mip| {
+        let end = usize::try_from(layout.mip_end_2d(mip as usize)?).ok()?;
+        (end <= bytes).then_some((mip, end))
+    })
+}
+
 /// Uploads the host memory of `t` when it is the host's and its hash changed (once in each
 /// submission): true when a copy was recorded.
 fn upload(
@@ -1256,7 +1266,16 @@ fn upload(
     let tw = profile::exec_timer(Exec::WatchNs);
     // Held until the bytes are hashed and detiled: a title thread freeing or decommitting them
     // meanwhile waits for it instead of pulling the pages from under the read.
-    let Some(_pinned) = table::pin_committed(at, size) else {
+    let full = table::pin_committed(at, size).map(|pin| (pin, 0, size));
+    let Some((_pinned, first_mip, size)) = full.or_else(|| {
+        if !t.info.compressed || layout.mip_levels < 2 {
+            return None;
+        }
+        let (_, end) = table::committed_run(at)?;
+        let (first, len) = resident_mips(layout, end - at)?;
+        let pin = table::pin_committed(at, len)?;
+        Some((pin, first, len))
+    }) else {
         log_once(format!(
             "texture memory {at:#x} (+{size:#x}) is not committed: not uploaded"
         ));
@@ -1266,9 +1285,10 @@ fn upload(
     // pages not written since the last look: the hash would be the same
     let watched = super::watch::is_watched((at, at + size))
         || table::committed_run(at).is_some_and(super::watch::watch);
+    // An unchanged coarse level says nothing about a newly resident finer one.
     if watched
         && super::watch::written((at, at + size), &mut t.watched) == Some(false)
-        && t.uploaded.is_some()
+        && t.uploaded.is_some_and(|(_, mip)| mip == first_mip)
     {
         drop(tw);
         stats.watch_skips += 1;
@@ -1279,7 +1299,7 @@ fn upload(
     // a write gives one of its slots data (aliased pool pages are never "unchanged" for the
     // watch, so this is the check that spares hashing them at each submission).
     let holes = crate::xmem::all_holes(at, size);
-    if holes && t.uploaded == Some(holes_hash(size)) {
+    if holes && t.uploaded == Some((holes_hash(size), first_mip)) {
         drop(tw);
         stats.hole_skips += 1;
         profile::count(Count::Skipped, 1);
@@ -1331,7 +1351,7 @@ fn upload(
     stats.hashed += size as u64;
     profile::count(Count::Hashed, size as u64);
     profile::stop(Phase::Hash, th);
-    if t.uploaded == Some(hash) {
+    if t.uploaded == Some((hash, first_mip)) {
         profile::exec_since(Exec::UploadNs, t0);
         return false;
     }
@@ -1365,7 +1385,7 @@ fn upload(
     let mut parts = Vec::new();
     let mut total = 0usize;
     for layer in 0..layers {
-        for mip in 0..layout.mip_levels {
+        for mip in first_mip..layout.mip_levels {
             let m = &plane.mips[mip as usize];
             let (row, rows) = (m.width as usize * e, m.height as usize);
             let depth = if volume {
@@ -1446,7 +1466,7 @@ fn upload(
     // the submission is done; the image is in GENERAL.
     unsafe { d.cmd_copy_buffer_to_image(cb, buffer, t.image, vk::ImageLayout::GENERAL, &regions) };
     tex.recorded = true;
-    t.uploaded = Some(hash);
+    t.uploaded = Some((hash, first_mip));
     t.uploads += 1;
     stats.uploads += 1;
     profile::count(Count::Uploads, 1);
@@ -3023,6 +3043,50 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn streamed_bc7_upload_requires_complete_levels_and_preserves_their_indices() {
+        let d = desc(1024, 1024, 9, 99, 0, 0x10a);
+        let layout = Layout::new(&d).unwrap();
+        let tile_size = 64 << 10;
+        assert_eq!(layout.size, 22 * tile_size as u64);
+        assert_eq!(resident_mips(&layout, tile_size - 1), None);
+        assert_eq!(resident_mips(&layout, tile_size), Some((3, tile_size)));
+        assert_eq!(
+            resident_mips(&layout, 6 * tile_size - 1),
+            Some((2, 2 * tile_size))
+        );
+        assert_eq!(
+            resident_mips(&layout, 6 * tile_size),
+            Some((1, 6 * tile_size))
+        );
+
+        let mut data = vec![0u8; layout.size as usize];
+        for mip in 1..layout.mip_levels {
+            let p = &layout.planes[0];
+            let m = &p.mips[mip as usize];
+            let row = m.width as usize * p.element_bytes as usize;
+            let size = row * m.height as usize;
+            let src: Vec<_> = (0..size)
+                .map(|i| (i ^ (i >> 8) ^ mip as usize) as u8)
+                .collect();
+            tile(&layout, 0, mip, 0, &mut data, &src, (row, size)).unwrap();
+            let end = layout.mip_end_2d(mip as usize).unwrap() as usize;
+            let mut out = vec![0; size];
+            assert!(detile(&layout, 0, mip, 0, &data[..end - 1], &mut out, (row, size)).is_err());
+            detile(&layout, 0, mip, 0, &data[..end], &mut out, (row, size)).unwrap();
+            assert_eq!(out, src);
+        }
+
+        let array = ResourceDesc {
+            depth_or_array_size: 2,
+            ..d
+        };
+        assert_eq!(
+            resident_mips(&Layout::new(&array).unwrap(), 6 * tile_size),
+            None
+        );
+    }
+
+    #[test]
     fn a_tiled_texture_with_two_mips_is_detiled_exactly_and_uploaded_when_it_changes() {
         let _changes = crate::backend::vk::tests::gpu_changes_lock();
         let Some(g) = gpu_or_skip() else { return };
@@ -3648,6 +3712,55 @@ pub(super) mod tests {
         sampler(1, t + 0x40);
         b.execute(&[textured_draw(none, rtv(target), t)]);
         assert!(all_pixels(&b.read_back(target).unwrap(), [0, 0, 64, 255]));
+    }
+
+    #[test]
+    fn a_streamed_bc1_view_samples_the_resident_mip_before_the_top_level_arrives() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        if !g.caps.bc {
+            return;
+        }
+        let mut b = VkBackend::new(&g);
+        let d = desc(1024, 1024, 9, 71, 0, 0x10a);
+        let layout = Layout::new(&d).unwrap();
+        let size = layout.size as usize;
+        let split = layout.planes[0].mips[0].offset as usize;
+        let at = table::alloc(0, size, table::MEM_RESERVE, 0, None).unwrap();
+        let commit = |addr, len| {
+            assert_eq!(
+                table::alloc(addr, len, table::MEM_COMMIT, 0x04, None).unwrap(),
+                addr
+            );
+        };
+        let fill = |addr, len, color: u16| {
+            // SAFETY: the test commits this range before filling it.
+            let mem = unsafe { std::slice::from_raw_parts_mut(addr as *mut u8, len) };
+            // Each BC1 block selects endpoint 0.
+            for block in mem.chunks_exact_mut(8) {
+                block[..2].copy_from_slice(&color.to_le_bytes());
+            }
+        };
+        commit(at, split);
+        let tex = resource_at(at as u64, d);
+        let pipe = sampling_pipeline(stage::draw_ps_sampling_a_heap_sampler());
+        let target = texture(16, 8, 28, TARGET);
+        let mut check = |mip, want| {
+            let t = table();
+            srv(tex, Some([71, 4, 0x1688, 0, mip, 1, 0, 0, 0, 0]), t + 0x20);
+            sampler(1, t + 0x40);
+            b.execute(&[textured_draw(pipe, rtv(target), t)]);
+            assert!(all_pixels(&b.read_back(target).unwrap(), want));
+        };
+        fill(at, split, 0x001f);
+        check(1, [0, 0, 255, 255]);
+        fill(at, split, 0x07e0);
+        check(1, [0, 255, 0, 255]);
+        commit(at + split, size - split);
+        fill(at + split, size - split, 0xf800);
+        check(0, [255, 0, 0, 255]);
+        check(1, [0, 255, 0, 255]);
+        assert_eq!(uploads_of(&b, tex), 3);
     }
 
     #[test]

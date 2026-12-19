@@ -238,7 +238,7 @@ fn linear_extent(
 }
 
 /// Copies subresource `subresource` (mip + slice * mips) of plane `plane` out of the tiled
-/// memory `tiled` (the whole resource, starting at address `base`) into `linear`: rows of
+/// memory `tiled` (starting at `base`, through the requested mip for a single 2D surface) into `linear`: rows of
 /// `row_pitch` bytes, depth slices of `slice_pitch` bytes (`pitch` is the pair). Only the texels are written.
 pub fn detile(
     layout: &Layout,
@@ -282,7 +282,11 @@ fn detile_with(
 ) -> Result<(), TileError> {
     let w = walk(layout, plane, subresource)?;
     let p = &layout.planes[plane];
-    if (tiled.len() as u64) < p.offset + p.size {
+    if (tiled.len() as u64) < p.offset + p.size
+        && layout
+            .mip_end_2d(w.mip)
+            .is_none_or(|end| (tiled.len() as u64) < end)
+    {
         return Err(TileError::TiledTooSmall);
     }
     let _ = linear_extent(&w, linear.len(), row_pitch, slice_pitch)?;

@@ -127,8 +127,8 @@ pub(super) struct TitleImage {
     pub(super) layout: Option<Layout>,
     /// The GPU wrote the image: the host memory is stale and never read again.
     pub(super) gpu_owned: bool,
-    /// Hash of the host memory at the last upload.
-    pub(super) uploaded: Option<u64>,
+    /// Hash and first mip of the host memory at the last upload.
+    pub(super) uploaded: Option<(u64, u32)>,
     /// How many times it was uploaded.
     pub(super) uploads: u32,
     /// The submission whose host memory was last looked at (hashed).
