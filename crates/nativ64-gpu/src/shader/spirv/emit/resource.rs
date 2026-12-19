@@ -292,6 +292,31 @@ fn pointer_load(
     Some((dword, RootPointer { dword, form, len }))
 }
 
+/// Recover an SGPR saved in a constant lane across a sequence of other saves.
+/// Lane reads and writes ignore EXEC. Any dynamic index or whole VGPR write
+/// breaks the proof, as does a merge of different VGPR definitions.
+fn saved_scalar(f: &Func, read: &Inst) -> Option<Src> {
+    let mask = if f.wave32 { 31 } else { 63 };
+    let lane = |i: &Inst| match i.srcs.get(1)?.first()? {
+        Src::Const(n) => Some(n & mask),
+        _ => None,
+    };
+    let target = lane(read)?;
+    let mut src = *read.srcs.first()?.first()?;
+    while let Src::Val(v) = src {
+        let write = def_inst(f, v)?;
+        if write.instr.name() != "v_writelane_b32" {
+            return None;
+        }
+        if lane(write)? == target {
+            return write.srcs.first()?.first().copied();
+        }
+        let reg = f.vals[v.0 as usize].reg;
+        src = write.imps.iter().find(|(r, _)| *r == reg)?.1;
+    }
+    None
+}
+
 /// The table user SGPR whose value `s` is plus an offset: the SGPR itself, copies, additions
 /// of anything to such a value, phis whose inputs all agree.
 fn table_of(
@@ -345,6 +370,7 @@ fn table_of(
             let at = |a: usize| i.srcs.get(a).and_then(|s| s.first()).copied();
             match i.instr.name() {
                 "s_mov_b32" => table_of(f, tables, spills, at(0)?, depth + 1),
+                "v_readlane_b32" => table_of(f, tables, spills, saved_scalar(f, i)?, depth + 1),
                 "s_add_u32" | "s_add_i32" => table_of(f, tables, spills, at(0)?, depth + 1)
                     .or_else(|| table_of(f, tables, spills, at(1)?, depth + 1)),
                 _ => None,
@@ -406,6 +432,7 @@ fn table_addend(
             let at = |a: usize| i.srcs.get(a).and_then(|s| s.first()).copied();
             match i.instr.name() {
                 "s_mov_b32" => table_addend(f, tables, spills, at(0)?, depth + 1),
+                "v_readlane_b32" => table_addend(f, tables, spills, saved_scalar(f, i)?, depth + 1),
                 "s_add_u32" | "s_add_i32" => {
                     let (a, b) = (at(0)?, at(1)?);
                     match (a, b) {
@@ -441,6 +468,9 @@ fn high_is_zero(f: &Func, s: Src, depth: u32) -> bool {
                     let at = |a: usize| i.srcs.get(a).and_then(|s| s.first()).copied();
                     match i.instr.name() {
                         "s_mov_b32" => at(0).is_some_and(|a| high_is_zero(f, a, depth + 1)),
+                        "v_readlane_b32" => {
+                            saved_scalar(f, i).is_some_and(|a| high_is_zero(f, a, depth + 1))
+                        }
                         "s_addc_u32" => [at(0), at(1)]
                             .into_iter()
                             .all(|a| a.is_some_and(|a| high_is_zero(f, a, depth + 1))),

@@ -8389,6 +8389,28 @@ pub(crate) mod stage {
     }
 
     #[test]
+    fn table_address_restored_from_scalar_spill_lanes() {
+        let program = |high| {
+            let mut pre = vec![
+                "v_writelane_b32 v20, s8, 0",
+                "v_writelane_b32 v20, 0, 1",
+                high,
+                "s_mov_b32 s8, 0",
+                "v_readlane_b32 s8, v20, 0",
+                "v_readlane_b32 s9, v20, 1",
+            ];
+            pre.extend_from_slice(&TEX_CONST_SAMPLER[1..]);
+            ps_tables(&ps_after(&pre, &[SAMPLE_2D]))
+        };
+        let t = translate_full(&program("v_writelane_b32 v20, s8, 2"), None);
+        assert_eq!(count_op(&t.words, OP_SAMPLE_IMPLICIT), 1);
+
+        // A later save to the high lane invalidates its original zero.
+        let (_, op) = refused(&program("v_writelane_b32 v20, s8, 1"));
+        assert!(op.contains("high dword"), "{op}");
+    }
+
+    #[test]
     fn a_descriptor_word_spilled_to_a_vgpr_lane_is_still_the_descriptor() {
         let mut pre = TEX_CONST_SAMPLER.to_vec();
         pre.extend(["v_writelane_b32 v20, s0, 0", "v_readlane_b32 s0, v20, 0"]);
