@@ -11,9 +11,9 @@
 //! Not here, deliberately: `MFCreateSourceResolver` and `MFCreateSourceReaderFromMediaSource` need
 //! a byte-stream / media-source model (a resolver that opens URLs, a reader that pulls samples),
 //! which does not exist yet. They stay trap imports rather than being stubbed to answer success:
-//! a resolver that cannot resolve would be worse than one that is absent. `GetUnknown`/`SetUnknown`
-//! answer `E_NOTIMPL` for the same reason (the store holds no COM references), and `GetRepresentation`
-//! / `FreeRepresentation` need the media-type serialization (an external library on Windows).
+//! a resolver that cannot resolve would be worse than one that is absent. The store
+//! holds no COM references: `SetUnknown` answers `E_NOTIMPL` and `GetUnknown` `MF_E_INVALIDTYPE`.
+//! `GetRepresentation` / `FreeRepresentation` need the media-type serialization (an external library on Windows).
 //!
 //! The slot numbers and the attribute GUIDs are ABI facts from the public `mfidl.h`/`mfapi.h`
 //! headers; no code is shared.
@@ -116,7 +116,7 @@ pub const MFMEDIATYPE_AUDIO: Guid = Guid::new(
 static ATTRIBUTES_IIDS: [Guid; 2] = [IID_IMFATTRIBUTES, IID_IMFMEDIATYPE];
 static MEDIATYPE_IIDS: [Guid; 2] = [IID_IMFMEDIATYPE, IID_IMFATTRIBUTES];
 
-/// One attribute's value. Unknown COM references are not stored ([`get_unknown`] answers
+/// One attribute's value. Unknown COM references are not stored ([`set_unknown`] answers
 /// `E_NOTIMPL`), so every value is plain data.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {

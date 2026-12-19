@@ -3651,7 +3651,7 @@ mod tests {
         wait_live_timers(base_timers);
     }
 
-    /// Zephyr's r2 probe, driven deterministically. A `SetThreadpoolTimer*` that took its
+    /// A stale schedule entry, driven deterministically. A `SetThreadpoolTimer*` that took its
     /// generation before the schedule lock could commit a *lower* number than a call that
     /// committed earlier, so the current generation was numerically smaller than a stale call's
     /// number. Steps 3-4 of that interleaving: A's current generation has a heap entry, then B's
