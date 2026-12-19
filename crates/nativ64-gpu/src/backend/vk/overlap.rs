@@ -1,7 +1,9 @@
 //! `NATIV64_OVERLAP`: the GPU runs the first part of an execute's draw command buffer while the
-//! CPU records the rest. Unset or `0`: off, the buffer is recorded whole and submitted once, as
-//! always. `1`: on, a chunk every 2 ms of recording; a value of 100 or more: a chunk every that
-//! many microseconds. `NATIV64_OVERLAP_ALT=<from>:<n>` alternates it inside one run, for an A/B
+//! CPU records the rest. Unset: on with a 5 ms period when the driver is the NVIDIA proprietary
+//! one (`VkPhysicalDeviceDriverProperties.driverID`), off on any other, where a queue submission
+//! costs 22-27 ms and chunking loses. `0`: off, the buffer is recorded whole and submitted once,
+//! as always. `1`: on, a chunk every 2 ms of recording; a value of 100 or more: a chunk every that
+//! many microseconds, on any driver. `NATIV64_OVERLAP_ALT=<from>:<n>` alternates it inside one run, for an A/B
 //! under the same load: frames `from..from+n` off, the next `n` on, then `n` off, `n` on; outside
 //! those 4n frames `NATIV64_OVERLAP` decides ([`window_on`]).
 //!
@@ -32,6 +34,10 @@ use std::time::Duration;
 /// The period of a chunk for `NATIV64_OVERLAP=1`.
 const DEFAULT_PERIOD: Duration = Duration::from_millis(2);
 
+/// The period of a chunk when `NATIV64_OVERLAP` is unset and the driver is the NVIDIA
+/// proprietary one (measured faster there; 5 ms as on the title).
+const NVIDIA_PERIOD: Duration = Duration::from_millis(5);
+
 thread_local! {
     static OVERRIDE: Cell<Option<Option<Duration>>> = const { Cell::new(None) };
     /// Chunks of the running execute are on the GPU.
@@ -44,12 +50,29 @@ thread_local! {
     static LOST: Cell<[u64; 5]> = const { Cell::new([0; 5]) };
 }
 
-fn parse(v: Option<&str>) -> Option<Duration> {
-    match v?.trim().parse::<u64>().ok()? {
-        1 => Some(DEFAULT_PERIOD),
-        n if n >= 100 => Some(Duration::from_micros(n)),
+/// The variable as set: None when unset (the driver decides), Some(None) when off (`0` or a
+/// value below 100), Some(Some(period)) when on.
+fn parse(v: Option<&str>) -> Option<Option<Duration>> {
+    let n = v?.trim().parse::<u64>().ok();
+    Some(match n {
+        Some(1) => Some(DEFAULT_PERIOD),
+        Some(n) if n >= 100 => Some(Duration::from_micros(n)),
         _ => None,
-    }
+    })
+}
+
+/// The period when the variable is unset: on with the NVIDIA proprietary driver, off on any
+/// other one.
+fn default_period(gpu: &super::Gpu) -> Option<Duration> {
+    static NVIDIA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let nvidia = *NVIDIA.get_or_init(|| {
+        let mut driver = ash::vk::PhysicalDeviceDriverProperties::default();
+        let mut p2 = ash::vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
+        // SAFETY: a query on the physical device of this instance.
+        unsafe { gpu.instance.get_physical_device_properties2(gpu.phys, &mut p2) };
+        driver.driver_id == ash::vk::DriverId::NVIDIA_PROPRIETARY
+    });
+    nvidia.then_some(NVIDIA_PERIOD)
 }
 
 /// The frame the title is presenting, for `NATIV64_OVERLAP_ALT`.
@@ -75,23 +98,26 @@ fn window_on(alt: Option<(u64, u64)>, frame: u64, base: bool) -> bool {
     }
 }
 
-/// The period between two chunks, None when the variable is off (or in an off window of
-/// `NATIV64_OVERLAP_ALT`).
-pub(super) fn period() -> Option<Duration> {
+/// The period between two chunks, None when the variable is off, the driver is not the NVIDIA
+/// proprietary one and the variable is unset, or in an off window of `NATIV64_OVERLAP_ALT`.
+pub(super) fn period(gpu: &super::Gpu) -> Option<Duration> {
     if let Some(p) = OVERRIDE.with(Cell::get) {
         return p;
     }
-    type Env = (Option<Duration>, Option<(u64, u64)>);
+    type Env = (Option<Option<Duration>>, Option<(u64, u64)>);
     static P: std::sync::OnceLock<Env> = std::sync::OnceLock::new();
-    let (p, alt) = P.get_or_init(|| {
+    let (set, alt) = P.get_or_init(|| {
         (
             parse(std::env::var("NATIV64_OVERLAP").ok().as_deref()),
             parse_alt(std::env::var("NATIV64_OVERLAP_ALT").ok().as_deref()),
         )
     });
-    let p = (*p)?;
+    let base = match set {
+        Some(p) => *p,
+        None => default_period(gpu),
+    }?;
     let frame = FRAME.load(std::sync::atomic::Ordering::Relaxed);
-    window_on(*alt, frame, true).then_some(p)
+    window_on(*alt, frame, true).then_some(base)
 }
 
 /// Tests: the period of this thread, whatever the variable says; undone on drop.
@@ -358,7 +384,7 @@ impl VkBackend<'_> {
 
     /// The period of the chunks of this execute, None when it is not chunked.
     pub(super) fn overlap_period(&self) -> Option<Duration> {
-        let p = period()?;
+        let p = period(self.gpu)?;
         match self.overlap_blocker() {
             None => Some(p),
             Some(why) => {
@@ -524,13 +550,13 @@ mod tests {
 
     #[test]
     fn the_variable_is_a_period() {
-        assert_eq!(parse(None), None);
-        assert_eq!(parse(Some("")), None);
-        assert_eq!(parse(Some("0")), None);
-        assert_eq!(parse(Some("1")), Some(DEFAULT_PERIOD));
-        assert_eq!(parse(Some("99")), None);
-        assert_eq!(parse(Some("100")), Some(Duration::from_micros(100)));
-        assert_eq!(parse(Some("x")), None);
+        assert_eq!(parse(None), None, "unset: the driver decides");
+        assert_eq!(parse(Some("")), Some(None));
+        assert_eq!(parse(Some("0")), Some(None));
+        assert_eq!(parse(Some("1")), Some(Some(DEFAULT_PERIOD)));
+        assert_eq!(parse(Some("99")), Some(None));
+        assert_eq!(parse(Some("100")), Some(Some(Duration::from_micros(100))));
+        assert_eq!(parse(Some("x")), Some(None));
     }
 
     #[test]
