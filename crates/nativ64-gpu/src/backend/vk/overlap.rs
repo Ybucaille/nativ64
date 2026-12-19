@@ -25,6 +25,10 @@
 //!   draw dumps or the overlay panel is on: they read the buffer as one. The timestamps stay
 //!   at its first and last buffers and around each timed command (the `gpu` span of a chunked
 //!   execute then includes the waits for the recording).
+//!
+//! Guard for the future: chunks in flight are unsafe if the range table of the checked memory
+//! path is ever rewritten while recording: a chunk on the GPU would read a table the CPU is
+//! rewriting.
 
 use super::replay::VkBackend;
 use crate::d3d12::command::Command;
