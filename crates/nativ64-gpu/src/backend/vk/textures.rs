@@ -133,6 +133,7 @@ enum Entry {
 }
 
 /// An image that can be freed to make room (`VkBackend::eviction_order`).
+#[derive(Debug, PartialEq, Eq)]
 pub(super) enum Victim {
     Image(usize),
     Placed(PlacedKey),
@@ -184,8 +185,9 @@ pub(super) struct TexState {
     pub(super) candidate_scan: std::time::Duration,
     pub(super) candidate_todo: u64,
     /// By registry index, the last frame whose submission had a shader sample it, as the GPU
-    /// reported (`feedback.rs`): what the whole-heap shaders reached, joined to `wanted` while
-    /// recent (`VkBackend::want_sampled`).
+    /// reported (`feedback.rs`): what the whole-heap shaders reached. Kept for `RECENT` frames:
+    /// `want_sampled` joins the last `KEEP` of them to `wanted`, the rest only keep their
+    /// protection from eviction (`recent_sampled`).
     pub(super) sampled: HashMap<u32, u64>,
     /// The frame and submission of the last round of `fill_extras`.
     extras_at: Option<(u64, u64)>,
@@ -254,8 +256,64 @@ pub(super) const UPLOAD_CAP: u64 = 64 << 20;
 /// whole-heap shader could read comes in over several frames instead of stalling one.
 const EXTRA_UPLOAD: u64 = 32 << 20;
 /// Predict from the current and previous frame. Older images stay cached until
-/// pressure, without repeated uploads, hash checks or protection from eviction.
+/// pressure, without repeated uploads or hash checks: `want_sampled` joins only the last
+/// `KEEP` frames of `sampled` to `wanted`.
 pub(super) const KEEP: u64 = 1;
+/// Images sampled in the last `RECENT` frames keep their protection from eviction (they go
+/// last in `eviction_order`, so an allocation that succeeds without them still does), without
+/// any new upload or hash check: `sampled` is kept for `RECENT` frames.
+const RECENT: u64 = 4;
+
+/// The resources and placed keys of the registry indices sampled in the last `RECENT` frames.
+fn recent_sampled(
+    entries: &[Entry],
+    sampled: &HashMap<u32, u64>,
+    frames: u64,
+) -> (HashSet<usize>, HashSet<PlacedKey>) {
+    let mut recent_res = HashSet::default();
+    let mut recent_placed = HashSet::default();
+    for (&i, &f) in sampled {
+        if f + RECENT < frames {
+            continue;
+        }
+        match entries.get(i as usize) {
+            Some(Entry::Texture { res, .. } | Entry::Storage { res, .. }) => {
+                recent_res.insert(*res);
+            }
+            Some(Entry::Placed { key, .. }) => {
+                recent_placed.insert(*key);
+            }
+            _ => {}
+        }
+    }
+    (recent_res, recent_placed)
+}
+
+/// The eviction order of the host-owned images: those no table named first, then the least
+/// recently used; the ones of `recent` (sampled in the last `RECENT` frames) last. `entries`
+/// yields each candidate's victim, whether the GPU owns it, its last use and its frame.
+fn eviction_order_of(
+    entries: impl Iterator<Item = (Victim, bool, u64, u64)>,
+    recent: &(HashSet<usize>, HashSet<PlacedKey>),
+    now: u64,
+    frame: u64,
+) -> Vec<Victim> {
+    let free = |gpu_owned: bool, touched: u64, img_frame: u64| {
+        !gpu_owned && touched < now && (img_frame != frame || now - touched > FRAME_SUBMISSIONS)
+    };
+    let mut v: Vec<((bool, bool, u64), Victim)> = Vec::new();
+    for (victim, gpu_owned, touched, img_frame) in entries {
+        if free(gpu_owned, touched, img_frame) {
+            let protected = match &victim {
+                Victim::Image(res) => recent.0.contains(res),
+                Victim::Placed(key) => recent.1.contains(key),
+            };
+            v.push(((protected, img_frame != NEVER, touched), victim));
+        }
+    }
+    v.sort_by_key(|(order, _)| *order);
+    v.into_iter().map(|(_, victim)| victim).collect()
+}
 /// What a sampled hole reads: neutral grey, opaque.
 const NEUTRAL: [f32; 4] = [128.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0, 1.0];
 
@@ -285,6 +343,45 @@ impl TexState {
     /// Entries classified so far (one per registry index seen).
     pub(super) fn entries_len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// Records the registry indices the whole-heap shaders of the frame `frames` sampled.
+    /// `sampled` is kept for `RECENT` frames (eviction protection); only its last `KEEP`
+    /// frames are wanted (`want_sampled`), so nothing older is made, uploaded or hashed again.
+    fn note_sampled(&mut self, indices: &[u32], frames: u64) {
+        self.sampled.extend(indices.iter().map(|&i| (i, frames)));
+        self.sampled.retain(|_, f| *f + RECENT >= frames);
+    }
+
+    /// With whole-heap shaders in the submission, the textures they sampled in the last `KEEP`
+    /// frames join `wanted`: they get their image like those a root table names, within the
+    /// budget, and the others are evicted for them in least recently used order. Returns the
+    /// indices only the feedback wants that have no view yet (for `viewed`). The older entries
+    /// of `sampled` stay: they keep their protection from eviction until `RECENT`.
+    fn want_sampled(&mut self, frames: u64) -> Vec<u32> {
+        let keep = |f: &u64| *f + KEEP >= frames;
+        let lazy = self
+            .sampled
+            .iter()
+            .filter(|(_, f)| keep(f))
+            .map(|(&i, _)| i)
+            .filter(|i| !self.wanted.contains(i) && !self.has_view(*i))
+            .collect();
+        self.wanted.replace_feedback(
+            self.sampled
+                .iter()
+                .filter(|(_, f)| keep(f))
+                .map(|(&i, _)| i),
+        );
+        lazy
+    }
+
+    /// Whether the descriptor of registry index `i` holds a view (sampled or storage).
+    fn has_view(&self, i: u32) -> bool {
+        let i = i as usize;
+        [&self.bound, &self.bound1]
+            .iter()
+            .any(|b| b.get(i).is_some_and(|v| *v != vk::ImageView::null()))
     }
 
     /// Lengths of the bound view tables of bindings 0 and 1.
@@ -1552,9 +1649,11 @@ impl<'g> VkBackend<'g> {
 
     /// The host-owned images used neither by the current submission nor by an earlier one of
     /// the current frame (they would be made again before it ends): what can be freed to make
-    /// room, those no table named first, then the least recently used.
+    /// room, those no table named first, then the least recently used. Images sampled in the
+    /// last `RECENT` frames go last: they are only evicted when nothing else frees enough.
     pub(super) fn eviction_order(&self) -> Vec<Victim> {
         let (now, frame) = (self.tex.submission, self.frames);
+        let recent = recent_sampled(&self.tex.entries, &self.tex.sampled, self.frames);
         // An extra becomes an ordinary image as soon as a table touches it and sets
         // both frame and touched. Only consult the shared stamp while it is an extra.
         let touched = |t: &TitleImage| {
@@ -1564,24 +1663,15 @@ impl<'g> VkBackend<'g> {
                 t.touched
             }
         };
-        let free = |t: &TitleImage| {
-            !t.gpu_owned
-                && touched(t) < now
-                && (t.frame != frame || now - touched(t) > FRAME_SUBMISSIONS)
-        };
-        let mut v: Vec<((bool, u64), Victim)> = Vec::new();
-        for (res, t) in &self.images {
-            if let Some(t) = t.as_ref().filter(|t| free(t)) {
-                v.push(((t.frame != NEVER, touched(t)), Victim::Image(*res)));
-            }
-        }
-        for (key, t) in &self.placed {
-            if let Some(t) = t.as_ref().filter(|t| free(t)) {
-                v.push(((t.frame != NEVER, touched(t)), Victim::Placed(*key)));
-            }
-        }
-        v.sort_by_key(|(order, _)| *order);
-        v.into_iter().map(|(_, victim)| victim).collect()
+        let images = self.images.iter().flat_map(|(res, t)| {
+            t.as_ref()
+                .map(|t| (Victim::Image(*res), t.gpu_owned, touched(t), t.frame))
+        });
+        let placed = self.placed.iter().flat_map(|(key, t)| {
+            t.as_ref()
+                .map(|t| (Victim::Placed(*key), t.gpu_owned, touched(t), t.frame))
+        });
+        eviction_order_of(images.chain(placed), &recent, now, frame)
     }
 
     /// Frees an image of the host's: it is made again, and uploaded again, when next used, and
@@ -2228,11 +2318,7 @@ impl<'g> VkBackend<'g> {
     /// Records the registry indices the whole-heap shaders of the last submission sampled
     /// (`indices`, from the feedback buffer) as sampled in this frame.
     pub(super) fn note_sampled(&mut self, indices: &[u32]) {
-        let frames = self.frames;
-        self.tex
-            .sampled
-            .extend(indices.iter().map(|&i| (i, frames)));
-        self.tex.sampled.retain(|_, f| *f + KEEP >= frames);
+        self.tex.note_sampled(indices, self.frames);
     }
 
     /// With whole-heap shaders in the submission, the textures they sampled in the last `KEEP`
@@ -2240,19 +2326,7 @@ impl<'g> VkBackend<'g> {
     /// budget, and the others are evicted for them in least recently used order. Returns the
     /// indices only the feedback wants that have no view yet (for `viewed`).
     pub(super) fn want_sampled(&mut self) -> Vec<u32> {
-        let frames = self.frames;
-        self.tex.sampled.retain(|_, f| *f + KEEP >= frames);
-        let lazy = self
-            .tex
-            .sampled
-            .keys()
-            .copied()
-            .filter(|i| !self.tex.wanted.contains(i) && !self.has_view(*i))
-            .collect();
-        self.tex
-            .wanted
-            .replace_feedback(self.tex.sampled.keys().copied());
-        lazy
+        self.tex.want_sampled(self.frames)
     }
 
     /// The registry indices the shaders reported sampling in the last frames that still have no
@@ -3703,6 +3777,60 @@ pub(super) mod tests {
         release(writer);
         b.execute(&[textured_draw(pipe, rtv(target), t)]);
         assert!(all_pixels(&b.read_back(target).unwrap(), [0, 0, 255, 255]));
+    }
+
+    #[test]
+    fn a_texture_skipped_for_two_frames_is_not_the_first_evicted() {
+        let mut t = TexState {
+            entries: vec![
+                Entry::Texture {
+                    res: 100,
+                    desc: None,
+                },
+                Entry::Texture {
+                    res: 200,
+                    desc: None,
+                },
+            ],
+            ..Default::default()
+        };
+        // frame 10: index 0 (resource 100) is sampled; the same frame wants it (no view yet)
+        t.note_sampled(&[0], 10);
+        assert_eq!(t.want_sampled(10), vec![0]);
+        // two frames later KEEP = 1 no longer wants it: nothing is made, uploaded or hashed
+        // for it again, but RECENT still protects it from eviction
+        assert!(t.want_sampled(12).is_empty());
+        let recent = recent_sampled(&t.entries, &t.sampled, 12);
+        assert!(recent.0.contains(&100) && !recent.0.contains(&200));
+        // both old host-owned images of an earlier frame: under memory pressure the one not
+        // sampled recently goes first, the recently sampled one last (only if nothing else
+        // frees enough)
+        let order = eviction_order_of(
+            [
+                (Victim::Image(100), false, 3, 1),
+                (Victim::Image(200), false, 2, 1),
+            ]
+            .into_iter(),
+            &recent,
+            5,
+            12,
+        );
+        assert_eq!(order, vec![Victim::Image(200), Victim::Image(100)]);
+        // past RECENT frames: no protection, ordinary LRU order
+        t.note_sampled(&[], 10 + RECENT + 1);
+        let old = recent_sampled(&t.entries, &t.sampled, 10 + RECENT + 1);
+        assert!(old.0.is_empty());
+        let order = eviction_order_of(
+            [
+                (Victim::Image(100), false, 3, 1),
+                (Victim::Image(200), false, 2, 1),
+            ]
+            .into_iter(),
+            &old,
+            5,
+            10 + RECENT + 1,
+        );
+        assert_eq!(order, vec![Victim::Image(200), Victim::Image(100)]);
     }
 
     #[test]
