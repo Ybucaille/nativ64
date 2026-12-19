@@ -10518,6 +10518,44 @@ pub(crate) mod stage {
         }
     }
 
+    /// One wave can fall back to cooperative execution. Seed only VCC_HI,
+    /// then replace VCC under EXEC = {6, 7}. Skipping the compare in the
+    /// high half would leave all 32 old bits set and yield 34 instead of 2.
+    #[test]
+    fn a_count_of_a_mask_half_a_wave_may_skip_on_the_gpu() {
+        let mut lines = CS_BUFFER.to_vec();
+        lines.extend([
+            "v_lshlrev_b32 v1, 2, v0",
+            "v_mov_b32 v9, 7",
+            "[w64] v_cmp_lt_u32 vcc, 5, v0",
+            "[w64] s_and_saveexec_b64 s[10:11], vcc",
+            "[w64] s_cbranch_execz 11",
+            "[w64] v_cmp_lt_u32 vcc, 31, v0",
+            "[w64] v_cmp_gt_u32 s[20:21], 8, v0",
+            "[w64] s_and_saveexec_b64 s[16:17], s[20:21]",
+            "s_cbranch_execz 1",
+            "[w64] v_cmp_lt_u32 vcc, 5, v0",
+            "[w64] s_mov_b64 exec, s[16:17]",
+            "[w64] s_bcnt1_i32_b64 s20, vcc",
+            "v_mov_b32 v9, s20",
+            "buffer_store_dword v9, v1, s[12:15], 0 offen",
+            "[w64] s_mov_b64 exec, s[10:11]",
+        ]);
+        let c = CsSpec::new(4 << 1, [64, 1, 1]);
+        let t = io::translate_stage(&cs_blob(&lines, &c), &[], None, 32)
+            .unwrap_or_else(|e| panic!("{e}"));
+        validate(&t.words);
+        let Some(g) = device() else { return };
+        let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if g.subgroups.full_size(32).is_err() {
+            return;
+        }
+        let out = g.run_stage_full(&t.words, [1, 1, 1], 32, 64).unwrap();
+        for (lane, got) in out.iter().enumerate().skip(6) {
+            assert_eq!(*got, 2, "lane {lane}");
+        }
+    }
+
     /// ISA: a compare writes 0 for the lanes outside EXEC, so of the lanes 0..20 that run
     /// the region, the 11 above 8 are counted; lanes 20..32 pass the compare but add nothing.
     #[test]
