@@ -852,6 +852,9 @@ impl<'g> VkBackend<'g> {
         let feedback = draws > 0 && self.draw.feedback().is_some();
         let patience = &super::device::PATIENCE_RAN_OUT;
         let waited = patience.load(std::sync::atomic::Ordering::Relaxed);
+        if let Some(t) = self.times.as_mut() {
+            t.prepare(gpu);
+        }
         let t_submit = std::time::Instant::now();
         let r = gpu.submit_once(|d, cb| {
             // Recording that goes on for seconds is host work the title waits for, as a compile
@@ -961,7 +964,7 @@ impl<'g> VkBackend<'g> {
             if let Some(o) = self.overlay.as_mut() {
                 o.probe_end(cb);
             }
-            if let Some(t) = self.times.as_ref() {
+            if let Some(t) = self.times.as_mut() {
                 t.end(d, cb);
             }
         });

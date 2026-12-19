@@ -20,6 +20,7 @@ pub(crate) mod feedback;
 mod format;
 mod gpumem;
 mod gputime;
+mod warmup;
 mod image;
 mod imgheap;
 mod indirect;

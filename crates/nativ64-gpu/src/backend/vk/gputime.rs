@@ -6,7 +6,13 @@
 //! kind of command, with the total of the timed commands and of the submissions, then reset. A submission times at most `MAX_TIMED` commands; the rest are
 //! counted as untimed. Draws of one rendering instance overlap on the GPU: their times are the
 //! span between two bottom-of-pipe stamps, so they share the overlap rather than add up.
+//!
+//! A mostly idle replay is timed with the card in a low power state: see `warmup.rs`. Before
+//! each timed submission the card is loaded (when idle) and its clocks and bus generation are
+//! read; a submission timed out of the title's state is marked invalid and left out of the
+//! report (`NATIV64_GPU_WARMUP=0` turns this off).
 
+use super::warmup::{Gate, State, Verdict};
 use super::Gpu;
 use crate::fx::HashMap;
 use ash::{vk, Device};
@@ -129,6 +135,14 @@ pub(super) struct GpuTimes {
     /// The submission ticks and frames already read by `take_frame_ms`.
     taken_ticks: u64,
     taken_frames: u64,
+    /// The submission ticks of all submissions, valid or not (the overlay's frame time).
+    all_ticks: u64,
+    gate: Gate,
+    /// Since the last report: submissions timed in state, out of state, and the card's lowest
+    /// and highest core clock and lowest bus generation read for them.
+    valid: u64,
+    invalid: u64,
+    seen: Option<(State, State)>,
 }
 
 impl GpuTimes {
@@ -159,6 +173,11 @@ impl GpuTimes {
             frames: 0,
             taken_ticks: 0,
             taken_frames: 0,
+            all_ticks: 0,
+            gate: Gate::new(),
+            valid: 0,
+            invalid: 0,
+            seen: None,
         })
     }
 
@@ -170,18 +189,27 @@ impl GpuTimes {
         }
     }
 
+    /// Before the recording of a timed submission: loads the card if it is idle, and reads
+    /// its state (the load is waited for, so it never overlaps the timed commands).
+    pub(super) fn prepare(&mut self, gpu: &Gpu) {
+        self.gate.before(gpu);
+    }
+
     /// At the start of a submission's command buffer.
     pub(super) fn begin(&mut self, d: &Device, cb: vk::CommandBuffer) {
         self.pending.clear();
         // SAFETY: `cb` is recording outside a rendering instance; the last submission that
         // used the pool was waited for.
         unsafe { d.cmd_reset_query_pool(cb, self.pool, 0, QUERIES) };
+        // the load (if the card is idle), behind a full barrier, before the first timestamp
+        self.gate.record(d, cb);
         self.stamp(d, cb, 0);
     }
 
     /// At the end of it.
-    pub(super) fn end(&self, d: &Device, cb: vk::CommandBuffer) {
+    pub(super) fn end(&mut self, d: &Device, cb: vk::CommandBuffer) {
         self.stamp(d, cb, 1);
+        self.gate.recorded();
     }
 
     /// Before a command of the pipeline `serial` (`kind`: `cs`, `draw`, `mesh`, ...); true when
@@ -245,20 +273,59 @@ impl GpuTimes {
             return;
         }
         let span = |a: usize| times[a + 1].wrapping_sub(times[a]) & self.mask;
-        self.totals.submissions += 1;
-        self.totals.submission_ticks += span(0);
+        self.all_ticks += span(0);
+        let verdict = self.gate.after();
+        let valid = verdict.is_none_or(|v| v.valid);
+        let state = verdict.and_then(|v: Verdict| v.state);
+        if let Some(s) = state {
+            self.seen = Some(match self.seen {
+                None => (s, s),
+                Some((lo, hi)) => (
+                    State {
+                        gr: lo.gr.min(s.gr),
+                        mem: lo.mem.min(s.mem),
+                        gen: lo.gen.min(s.gen),
+                        ..lo
+                    },
+                    State {
+                        gr: hi.gr.max(s.gr),
+                        mem: hi.mem.max(s.mem),
+                        gen: hi.gen.max(s.gen),
+                        ..hi
+                    },
+                ),
+            });
+        }
+        if valid {
+            self.valid += 1;
+        } else {
+            self.invalid += 1;
+        }
+        let tag = match (verdict, state) {
+            (Some(_), Some(s)) if !valid => format!(" INVALID ({})", s.text()),
+            (Some(_), Some(s)) => format!(" ({})", s.text()),
+            (Some(_), None) if !valid => " INVALID (state not read)".into(),
+            (Some(_), None) => " (state unknown)".into(),
+            (None, _) => String::new(),
+        };
+        if valid {
+            self.totals.submissions += 1;
+            self.totals.submission_ticks += span(0);
+        }
         for (i, (key, groups)) in self.pending.drain(..).enumerate() {
             if let Some(want) = calls_of() {
                 if let Some(n) = self.names.get(&key.0).filter(|n| n.contains(want)) {
                     eprintln!(
-                        "nativ64-gputime: call {} {:?} {:.3} ms {n}",
+                        "nativ64-gputime: call {} {:?} {:.3} ms {n}{tag}",
                         key.1,
                         groups,
                         span(2 + 2 * i) as f64 * self.period / 1e6
                     );
                 }
             }
-            self.totals.add(key, groups, span(2 + 2 * i));
+            if valid {
+                self.totals.add(key, groups, span(2 + 2 * i));
+            }
         }
     }
 
@@ -270,7 +337,7 @@ impl GpuTimes {
     /// The mean GPU milliseconds of the submissions per presented frame since the last call,
     /// from the counters `report` also uses: None when nothing was timed.
     pub(super) fn take_frame_ms(&mut self) -> Option<f64> {
-        let ticks = self.totals.submission_ticks;
+        let ticks = self.all_ticks;
         let frames = self.frames;
         let dt = ticks.saturating_sub(self.taken_ticks);
         let df = frames.saturating_sub(self.taken_frames);
@@ -283,6 +350,24 @@ impl GpuTimes {
     pub(super) fn report(&mut self) {
         let totals = std::mem::take(&mut self.totals);
         let frames = std::mem::take(&mut self.frames);
+        let (valid, invalid) = (
+            std::mem::take(&mut self.valid),
+            std::mem::take(&mut self.invalid),
+        );
+        let seen = self.seen.take();
+        if valid + invalid > 0 && super::warmup::enabled() {
+            let range = seen.map_or("state unknown".to_string(), |(lo, hi)| {
+                format!(
+                    "core {}-{} of {} MHz, memory {}-{} of {} MHz, PCIe gen {}-{} of {}",
+                    lo.gr, hi.gr, hi.gr_max, lo.mem, hi.mem, hi.mem_max, lo.gen, hi.gen, hi.gen_max
+                )
+            });
+            eprintln!(
+                "nativ64-gputime: state: {valid} submissions timed in state, {invalid} out of state \
+                 (left out); {range}; warm-up: {} loads, {} dispatches",
+                self.gate.loads, self.gate.dispatches
+            );
+        }
         if totals.submissions == 0 {
             return;
         }
@@ -294,6 +379,7 @@ impl GpuTimes {
     pub(super) fn destroy(&self, d: &Device) {
         // SAFETY: the device is idle.
         unsafe { d.destroy_query_pool(self.pool, None) };
+        self.gate.destroy(d);
     }
 }
 

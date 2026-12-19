@@ -1,0 +1,20 @@
+#version 450
+// The load of `warmup.rs`: arithmetic, plus reads and writes of a device buffer and of a
+// host-visible one (bus traffic in both directions). Rebuild warmup.spv with
+//   glslc --target-env=vulkan1.2 -O warmup.comp -o warmup.spv
+#extension GL_EXT_buffer_reference : require
+layout(buffer_reference, std430) buffer Words { uint v[]; };
+layout(push_constant) uniform P { Words dev; Words host; uint iters; } p;
+layout(local_size_x = 256) in;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint x = p.host.v[i];
+    float f = float(x & 0xffffu) + 1.0;
+    for (uint k = 0u; k < p.iters; k++) {
+        f = fma(f, 1.0001, 0.5);
+        if (f > 1.0e6) f -= 1.0e6;
+    }
+    uint r = floatBitsToUint(f) ^ x ^ p.dev.v[i];
+    p.dev.v[i] = r;
+    p.host.v[i] = r;
+}
