@@ -1067,19 +1067,22 @@ pub(super) mod tests {
                 )
             };
             let mut list = chain(pipe, out, index, table, 3);
-            list.push(Command::CopyResource {
-                dst,
-                src,
-                flags: 0,
-            });
+            list.push(Command::CopyResource { dst, src, flags: 0 });
             list.extend(chain(pipe, out, index, table, 3));
             let before = totals();
             b.execute(&[list]);
-            (words_at(copy, 16), words_at(out, 16), totals().since(before))
+            (
+                words_at(copy, 16),
+                words_at(out, 16),
+                totals().since(before),
+            )
         };
         let (copied, written, _) = run(false);
         let (copied2, written2, on) = run(true);
-        assert!(on.chunks >= 1, "{on:?}: the dispatches after the copy were not cut");
+        assert!(
+            on.chunks >= 1,
+            "{on:?}: the dispatches after the copy were not cut"
+        );
         assert_eq!(on.late, 0, "{on:?}: a CPU copy ran with chunks on the GPU");
         assert_eq!(copied, copied2, "the copy saw the GPU's bytes");
         assert_eq!(written, written2);
@@ -1103,7 +1106,10 @@ pub(super) mod tests {
             b.execute(&[chain(pipe, out, index, table, 6)]);
         }
         let t = totals().since(before);
-        assert_eq!(t.chunks, 2, "{t:?}: the third flush failed, nothing was cut after it");
+        assert_eq!(
+            t.chunks, 2,
+            "{t:?}: the third flush failed, nothing was cut after it"
+        );
         assert!(t.barriers <= 2);
         assert!(!super::super::overlap::in_flight());
         // the fence and the pool are in a state the next execute can use

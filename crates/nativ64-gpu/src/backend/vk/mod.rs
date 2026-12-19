@@ -20,7 +20,6 @@ pub(crate) mod feedback;
 mod format;
 mod gpumem;
 mod gputime;
-mod warmup;
 mod image;
 mod imgheap;
 mod indirect;
@@ -45,6 +44,7 @@ mod pool_sparse_probe;
 mod present;
 mod profile;
 mod readback;
+mod warmup;
 // no producer builds every node yet
 #[allow(dead_code)]
 mod recipe;

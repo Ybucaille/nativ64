@@ -2342,7 +2342,12 @@ pub(super) mod tests {
                 (left, [0.0, 1.0, 0.0, 1.0]),
                 (left, [1.0, 1.0, 0.0, 1.0]),
             ] {
-                list.extend([root(v), constants(1, rgba), draw(3), Command::Barriers(vec![])]);
+                list.extend([
+                    root(v),
+                    constants(1, rgba),
+                    draw(3),
+                    Command::Barriers(vec![]),
+                ]);
             }
             let before = totals();
             b.execute(&[list]);
@@ -2385,7 +2390,12 @@ pub(super) mod tests {
             constants(1, [1.0, 0.0, 0.0, 1.0]),
         ]);
         let before_draws = list.len() as u64;
-        list.extend([draw(3), constants(1, [0.0, 1.0, 0.0, 1.0]), draw(3), draw(3)]);
+        list.extend([
+            draw(3),
+            constants(1, [0.0, 1.0, 0.0, 1.0]),
+            draw(3),
+            draw(3),
+        ]);
         let before = totals();
         b.execute(&[list]);
         assert_eq!(b.stats.drawn, 3, "{:?}", b.stats);
