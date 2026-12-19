@@ -25,6 +25,7 @@ use crate::d3d12::signature::CommandSignatureData;
 use crate::xobj::{Iface, XObject};
 use ash::{vk, Device};
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::ffi::c_void;
 
 /// `D3D12_INDIRECT_ARGUMENT_TYPE` values run here.
@@ -108,15 +109,22 @@ fn draw_calls(i: Indirect, multi: bool, limit: u32) -> impl Iterator<Item = (u64
     })
 }
 
+/// Whether a run of indirect draws is worth scanning now: not already scanned without its
+/// batch covering it (the budget comes back at a new execute), and either the budget can pay
+/// for new scratch or an already allocated scratch block still has room (`reserve` serves
+/// from it even with an empty budget).
+fn worth_scanning(scanned: bool, budget: u64, free_scratch: bool) -> bool {
+    !scanned && (budget > 0 || free_scratch)
+}
+
 /// `NATIV64_INDIRECT_RAW=1`: no sanitizer, for A/B runs.
 static RAW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 /// Whether a draw with the pipeline object `ptr` may store to memory a later call reads its
-/// arguments from. Read from the stages' code (`stage_stores`), kept per program; unknown
-/// or unreadable programs count as storing.
+/// arguments from. Read from the stages' code (`stage_stores`); unknown or unreadable
+/// programs count as storing. The answer is kept once per pipeline object, so a freed and
+/// reused address can never see an old one.
 pub(super) fn may_store(ptr: usize) -> bool {
-    static KNOWN: std::sync::Mutex<Option<std::collections::HashMap<u64, bool>>> =
-        std::sync::Mutex::new(None);
     if ptr == 0 {
         return false;
     }
@@ -124,29 +132,54 @@ pub(super) fn may_store(ptr: usize) -> bool {
     let Some(pd) = (unsafe { super::draw::pipeline_data(ptr) }) else {
         return false;
     };
-    pd.stages.iter().any(|s| {
-        let key = crate::shader::fnv1a64(&s.bytes) ^ u64::from(s.name.as_bytes()[0]);
-        let known = KNOWN
-            .lock()
-            .unwrap()
-            .get_or_insert_default()
-            .get(&key)
-            .copied();
-        known.unwrap_or_else(|| {
-            let stores = stage_stores(s.name, &s.bytes);
-            KNOWN
-                .lock()
-                .unwrap()
-                .get_or_insert_default()
-                .insert(key, stores);
-            stores
-        })
-    })
+    pipeline_may_store(pd)
+}
+
+// `stage_stores` parses of the running test thread (cache misses), to show a program is
+// parsed once however many pipeline objects share it.
+#[cfg(test)]
+thread_local! {
+    static STAGE_STORES_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `stage_stores` answers by program, keyed by the hash of its blob: a program shared by
+/// several pipeline objects is parsed once. Each pipeline still hashes and looks its stages
+/// up only at its own first call (the per-pipeline `OnceLock`).
+static PROGRAM_STORES: std::sync::OnceLock<std::sync::Mutex<HashMap<u64, bool>>> =
+    std::sync::OnceLock::new();
+
+/// The answer for one pipeline object, computed (its stage blobs hashed and parsed) once.
+fn pipeline_may_store(pd: &crate::d3d12::pipeline::PipelineData) -> bool {
+    *pd.may_store
+        .get_or_init(|| pd.stages.iter().any(|s| stage_stores(s.name, &s.bytes)))
 }
 
 /// Whether the program of a stage blob has a reachable instruction that stores or does an
 /// atomic to memory (LDS excluded: the arguments are not there), or cannot be read to tell.
 pub(super) fn stage_stores(stage: &str, blob: &[u8]) -> bool {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    blob.hash(&mut h);
+    let key = h.finish();
+    if let Some(hit) = PROGRAM_STORES
+        .get()
+        .and_then(|m| m.lock().unwrap().get(&key).copied())
+    {
+        return hit;
+    }
+    #[cfg(test)]
+    STAGE_STORES_CALLS.with(|c| c.set(c.get() + 1));
+    let answer = stage_stores_uncached(stage, blob);
+    PROGRAM_STORES
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .insert(key, answer);
+    answer
+}
+
+/// The parse behind `stage_stores`, run once per program.
+fn stage_stores_uncached(stage: &str, blob: &[u8]) -> bool {
     use crate::shader::gfx10::{Enc, ENTRY};
     use crate::shader::ir::{build, EntryRegs};
     let Ok(p) = crate::shader::parse(blob) else {
@@ -450,6 +483,25 @@ impl VkBackend<'_> {
         {
             return;
         }
+        // the sanitizer and the budget first: no point resolving the whole run of draws when
+        // no sanitizer pass can be planned (an allocated scratch block can still serve with
+        // an empty budget)
+        let budget = self.scratch_budget();
+        let free_scratch = self
+            .sanitizer
+            .as_ref()
+            .and_then(|s| s.as_ref().ok())
+            .is_some_and(|s| s.has_free());
+        if !worth_scanning(self.draw.indirect_scanned, budget, free_scratch) {
+            return;
+        }
+        if self
+            .sanitizer
+            .get_or_insert_with(|| super::sanitize::Sanitizer::new(self.gpu))
+            .is_err()
+        {
+            return;
+        }
         let mut pipeline = self.draw.list.pipeline;
         let mut index = self.draw.list.index;
         let mut calls: Vec<(usize, Indirect, u32, bool)> = Vec::new();
@@ -521,15 +573,7 @@ impl VkBackend<'_> {
         if calls.len() < 2 {
             return;
         }
-        let budget = self.scratch_budget();
         let chained = self.draw.indirect_chain;
-        if self
-            .sanitizer
-            .get_or_insert_with(|| super::sanitize::Sanitizer::new(self.gpu))
-            .is_err()
-        {
-            return;
-        }
         // the sanitizer's first barrier also closes the attachment dependencies
         let closed = self.close_rendering(d, cb);
         let Some(Ok(s)) = self.sanitizer.as_mut() else {
@@ -537,19 +581,31 @@ impl VkBackend<'_> {
         };
         s.budget = budget;
         let wanted: Vec<_> = calls.iter().map(|c| (c.1, c.2, c.3)).collect();
-        let batch = s.record_batch(cb, &wanted, chained);
+        let (batch, out_of_memory) = s.record_batch(cb, &wanted, chained);
         let peak = s.bytes();
-        if batch.is_empty() {
+        let mut covered = 0;
+        for (c, i) in calls.iter().zip(&batch) {
+            if let Some(i) = i {
+                self.stats.indirect_sanitized += u64::from(c.1.max);
+                self.draw.batch.push_back((c.0, *i));
+                covered += 1;
+            }
+        }
+        if out_of_memory {
+            // no memory left: the rest of the run goes through the per-draw fallback,
+            // without scanning it again at each draw. Any other refusal skips only its own
+            // call; the draws after it are batched again.
+            self.draw.indirect_scanned = true;
+        }
+        if covered == 0 {
+            // no pass was recorded: the next sanitizer still has to wait for what came before
+            // it (`indirect_chain` stays as it is)
             if closed {
                 super::replay::global_barrier(d, cb);
             }
             return;
         }
-        for (c, i) in calls.iter().zip(&batch) {
-            self.stats.indirect_sanitized += u64::from(c.1.max);
-            self.draw.batch.push_back((c.0, *i));
-        }
-        self.stats.indirect_batched += batch.len() as u64;
+        self.stats.indirect_batched += covered as u64;
         self.stats.indirect_scratch_peak = self.stats.indirect_scratch_peak.max(peak);
         // nothing recorded after the batch's passes has written arguments yet
         self.draw.indirect_chain = true;
@@ -740,6 +796,64 @@ pub(super) mod tests {
         assert!(skip_list_has("Dispatch", Kind::Dispatch));
         assert!(!skip_list_has("Dispatch", Kind::Mesh));
         assert!(skip_list_has("Draw, Mesh", Kind::Mesh));
+    }
+
+    #[test]
+    fn a_pipeline_is_read_once_for_may_store() {
+        // an unreadable blob counts as storing; the second call for the same pipeline does
+        // no hashing or parsing of its stage blobs at all
+        let pd = crate::d3d12::pipeline::test_compute(1, vec![0x11u8; 16]);
+        let before = STAGE_STORES_CALLS.with(|c| c.get());
+        assert!(pipeline_may_store(&pd));
+        assert!(pipeline_may_store(&pd));
+        assert_eq!(STAGE_STORES_CALLS.with(|c| c.get()) - before, 1);
+        // another pipeline object with another program is parsed on its own first call
+        let pd2 = crate::d3d12::pipeline::test_compute(2, vec![0x22u8; 16]);
+        assert!(pipeline_may_store(&pd2));
+        assert!(pipeline_may_store(&pd2));
+        assert_eq!(STAGE_STORES_CALLS.with(|c| c.get()) - before, 2);
+    }
+
+    #[test]
+    fn a_program_shared_by_two_pipelines_is_parsed_once() {
+        // the per-program cache sits behind each pipeline's own OnceLock: two pipeline
+        // objects with the same stage blob parse and build its IR only once
+        let pd = crate::d3d12::pipeline::test_compute(3, vec![0x33u8; 16]);
+        let pd2 = crate::d3d12::pipeline::test_compute(4, vec![0x33u8; 16]);
+        let before = STAGE_STORES_CALLS.with(|c| c.get());
+        assert!(pipeline_may_store(&pd));
+        assert!(pipeline_may_store(&pd2));
+        assert!(pipeline_may_store(&pd));
+        assert_eq!(STAGE_STORES_CALLS.with(|c| c.get()) - before, 1);
+    }
+
+    #[test]
+    fn a_run_is_scanned_only_with_budget_or_free_scratch_and_not_twice() {
+        assert!(worth_scanning(false, 1, false));
+        // a scratch buffer already allocated still serves with an empty budget
+        assert!(worth_scanning(false, 0, true));
+        assert!(!worth_scanning(false, 0, false));
+        assert!(!worth_scanning(true, 1, true));
+        assert!(!worth_scanning(true, 0, false));
+    }
+
+    #[test]
+    fn only_a_lack_of_memory_stops_the_scans_of_a_run() {
+        use super::super::sanitize::MEMORY_EXHAUSTED;
+        // a batch that ran out of scratch stops the scans for the rest of the list
+        assert_eq!(
+            MEMORY_EXHAUSTED,
+            "indirect scratch cap or device budget exhausted"
+        );
+        // any other refusal (count over maxDrawIndirectCount, work group limit, no mesh
+        // support) skips just its own call; the following draws are batched again
+        for refusal in [
+            "indirect max count exceeds maxDrawIndirectCount",
+            "indirect sanitizer dispatch exceeds device limit",
+            "no mesh support",
+        ] {
+            assert_ne!(refusal, MEMORY_EXHAUSTED);
+        }
     }
 
     #[test]

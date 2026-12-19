@@ -906,8 +906,12 @@ impl<'g> VkBackend<'g> {
                             self.presanitize(d, cb, &list[k..]);
                         }
                         self.record(d, cb, c, &mut staging);
-                        // a draw whose shaders store may have written the next arguments
-                        if is_draw_call(c) && super::indirect::may_store(self.draw.list.pipeline) {
+                        // a draw whose shaders store may have written the next arguments;
+                        // the answer is only used to clear the flag, so test it first
+                        if is_draw_call(c)
+                            && self.draw.indirect_chain
+                            && super::indirect::may_store(self.draw.list.pipeline)
+                        {
                             self.draw.indirect_chain = false;
                         }
                     } else {

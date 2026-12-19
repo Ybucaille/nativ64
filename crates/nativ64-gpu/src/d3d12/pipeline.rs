@@ -155,6 +155,9 @@ pub struct PipelineData {
     /// Unique among the pipelines made: a backend caches by it (an object's address can be
     /// reused after a release).
     pub serial: u64,
+    /// Whether a stage's program may store to memory, answered once per pipeline object (a
+    /// freed and reused address is a new object, so it can never see an old answer).
+    pub may_store: std::sync::OnceLock<bool>,
 }
 const _: () = assert!(std::mem::offset_of!(PipelineData, packet) == 8);
 
@@ -321,6 +324,7 @@ fn data(
         stages,
         graphics,
         serial: NEXT_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        may_store: std::sync::OnceLock::new(),
     };
     LIVE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     LIVE[1].fetch_add(d.copied_bytes(), std::sync::atomic::Ordering::Relaxed);
@@ -370,6 +374,7 @@ pub unsafe fn restore_pipeline(c: &PipelineCapture) -> *mut c_void {
         stages: c.stages.clone(),
         graphics: c.graphics.clone(),
         serial: c.serial,
+        may_store: std::sync::OnceLock::new(),
     };
     LIVE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     LIVE[1].fetch_add(d.copied_bytes(), std::sync::atomic::Ordering::Relaxed);
@@ -403,6 +408,7 @@ pub fn test_compute(serial: u64, bytes: Vec<u8>) -> PipelineData {
         }],
         graphics: None,
         serial,
+        may_store: std::sync::OnceLock::new(),
     }
 }
 
