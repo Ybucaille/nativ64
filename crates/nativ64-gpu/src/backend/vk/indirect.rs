@@ -374,8 +374,11 @@ impl VkBackend<'_> {
                 .as_mut()
                 .map_err(|why| format!("no indirect sanitizer: {why}"))?;
             s.budget = budget;
-            let sanitized = s.record(cb, i, elements, task)?;
+            // draws and state only since the last sanitizer: no argument can have been written
+            let chained = self.draw.indirect_chain && i.kind != Kind::Dispatch;
+            let sanitized = s.record(cb, i, elements, task, chained)?;
             self.stats.indirect_sanitized += u64::from(i.max);
+            self.stats.indirect_chained += u64::from(chained);
             self.stats.indirect_scratch_peak = self.stats.indirect_scratch_peak.max(s.bytes());
             Ok(sanitized)
         })();
@@ -384,6 +387,7 @@ impl VkBackend<'_> {
             // attachment dependency that end_rendering would ordinarily have supplied.
             super::replay::global_barrier(d, cb);
         }
+        self.draw.indirect_chain = result.is_ok() && i.kind != Kind::Dispatch;
         let sanitized = match result {
             Ok(sanitized) => sanitized,
             Err(why) => {

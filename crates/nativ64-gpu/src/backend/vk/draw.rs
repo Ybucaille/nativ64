@@ -220,6 +220,10 @@ pub(super) struct DrawState<'g> {
     pub(super) feedback: Option<Option<Feedback<'g>>>,
     image_views: HashMap<ViewKey, vk::ImageView>,
     open: Option<Open>,
+    /// Set once an indirect draw's arguments were sanitized, and kept while only draws and
+    /// state changes follow: nothing recorded since can have written arguments, so the next
+    /// sanitizer need not wait for everything before it (`Sanitizer::record`'s `chained`).
+    pub(super) indirect_chain: bool,
     /// The submission's root blocks: the buffer and the bytes used.
     arena: Option<(HostBuf<'g>, usize)>,
     arena_size: usize,
@@ -279,6 +283,7 @@ impl<'g> DrawState<'g> {
             pipelines: Pipelines::new(gpu),
             image_views: HashMap::default(),
             open: None,
+            indirect_chain: false,
             arena: None,
             arena_size: 0,
             samplers: SamplerCache::new(gpu),

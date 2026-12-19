@@ -120,12 +120,18 @@ impl<'g> Sanitizer<'g> {
 
     /// Records exactly two barriers, outside rendering. The caller must rebind the title
     /// pipeline and push constants afterwards (the ordinary draw/dispatch paths do so).
+    ///
+    /// `chained`: the commands since the previous call were draws and state only, so nothing
+    /// can have written these arguments. The first barrier then only orders the graphics work
+    /// (attachment and fragment writes against the next instance) and the pass itself runs
+    /// beside the draws still in flight, instead of after everything before it.
     pub fn record(
         &mut self,
         cb: vk::CommandBuffer,
         i: Indirect,
         elements: u32,
         task: bool,
+        chained: bool,
     ) -> Result<Indirect, String> {
         if i.kind != Kind::Dispatch
             && (self.gpu.caps.multi_draw_indirect || i.count.is_some())
@@ -183,10 +189,24 @@ impl<'g> Sanitizer<'g> {
             let before = [vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
                 .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)];
+            let (src_stage, dst_stage) = if chained {
+                (
+                    vk::PipelineStageFlags::ALL_GRAPHICS,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER
+                        | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                )
+            } else {
+                (
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                )
+            };
             d.cmd_pipeline_barrier(
                 cb,
-                vk::PipelineStageFlags::ALL_COMMANDS,
-                vk::PipelineStageFlags::ALL_COMMANDS,
+                src_stage,
+                dst_stage,
                 vk::DependencyFlags::empty(),
                 &before,
                 &[],
@@ -428,7 +448,7 @@ mod tests {
                         max,
                         count: counts[job].map(|_| (src.buffer, base + 4)),
                     };
-                    let clean = s.record(cb, i, 10, false).unwrap();
+                    let clean = s.record(cb, i, 10, false, false).unwrap();
                     // Copy solely for this test; the replay consumer is DRAW_INDIRECT.
                     super::super::replay::global_barrier(d, cb);
                     let copy = [vk::BufferCopy::default()
@@ -495,6 +515,7 @@ mod tests {
                                 count: Some((src.buffer, 0)),
                             },
                             0,
+                            false,
                             false,
                         )
                         .unwrap();
@@ -755,6 +776,75 @@ mod tests {
             );
             let image = b.read_back(target).unwrap();
             assert_eq!(pixel(&image, 8, 4), [0, 255, 0, 255]);
+        }
+    }
+
+    /// Back-to-back indirect draws sanitize without waiting for the draws before them; a
+    /// command that is not a draw (here a barrier) brings the full wait back. The picture is
+    /// the same either way.
+    #[test]
+    fn consecutive_indirect_draws_chain_their_sanitizer_until_another_command() {
+        use super::super::draw::tests::*;
+        use super::super::indirect::tests::{arguments, signature};
+        use super::super::replay::tests::{rtv, texture};
+        use super::super::replay::VkBackend;
+        use crate::d3d12::command::{Command, RootView};
+        use crate::shader::spirv::tests::stage;
+
+        let _changes = super::super::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        for barrier in [false, true] {
+            let mut b = VkBackend::new(&g);
+            let target = texture(16, 8, 28, 1);
+            let handle = rtv(target);
+            let pipe = pipeline(
+                stage::draw_vs_pulling_from_a_root_buffer(),
+                stage::draw_ps_writing_root_constants(),
+                None,
+            );
+            let args = arguments(&[3, 1, 0, 0]);
+            let signature = signature(&[[0, 0, 0, 0]], 16);
+            let mut list = clear(handle, [0.0, 0.0, 1.0, 1.0]);
+            list.extend(state(pipe, handle));
+            list.extend([
+                Command::RootView {
+                    compute: false,
+                    slot: 0,
+                    view: RootView::Srv,
+                    address: title_memory(&floats(&TRIANGLE)),
+                },
+                constants(1, [0.0, 1.0, 0.0, 1.0]),
+                draw(3),
+            ]);
+            for (n, rect) in [[0, 0, 8, 8], [8, 0, 16, 8], [0, 0, 16, 8]]
+                .into_iter()
+                .enumerate()
+            {
+                if barrier && n == 2 {
+                    list.push(Command::Barriers(vec![]));
+                }
+                list.extend([
+                    Command::Scissors(vec![rect]),
+                    Command::ExecuteIndirect {
+                        signature,
+                        max: 1,
+                        arguments: args,
+                        offset: 0,
+                        count: 0,
+                        count_offset: 0,
+                    },
+                ]);
+            }
+            b.execute(&[list]);
+            assert_eq!(b.stats.drawn, 4, "{:?}", b.stats);
+            assert_eq!(b.stats.indirect_sanitized, 3);
+            // the first call follows a clear; the second only draws; the third follows a
+            // barrier when there is one
+            assert_eq!(b.stats.indirect_chained, if barrier { 1 } else { 2 });
+            let image = b.read_back(target).unwrap();
+            for (x, y) in [(2, 1), (12, 6)] {
+                assert_eq!(pixel(&image, x, y), [0, 255, 0, 255], "barrier {barrier}");
+            }
         }
     }
 }

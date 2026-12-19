@@ -325,6 +325,8 @@ pub struct ReplayStats {
     pub dispatched: u64,
     /// Candidate records passed through GPU sanitization; actual modifications stay on GPU.
     pub indirect_sanitized: u64,
+    /// Sanitizer passes that followed another one with only draws between (no full barrier).
+    pub indirect_chained: u64,
     /// Peak scratch bytes allocated within a submission, without mapping or readback.
     pub indirect_scratch_peak: u64,
     pub dispatch_skips: super::compute::DispatchSkips,
@@ -858,6 +860,7 @@ impl<'g> VkBackend<'g> {
             for list in lists {
                 self.stats.lists += 1;
                 self.draw.reset_list();
+                self.draw.indirect_chain = false;
                 for c in list {
                     long.check();
                     self.stats.commands += 1;
@@ -1722,6 +1725,8 @@ impl<'g> VkBackend<'g> {
             if super::indirect::signature_kind(*signature)
                 .is_some_and(|k| k != super::indirect::Kind::Dispatch))
         {
+            // anything but draws and state may have written the next arguments
+            self.draw.indirect_chain = false;
             self.end_rendering(d, cb);
         }
         match c {
