@@ -33,6 +33,8 @@ use ash::{vk, Device};
 pub struct DispatchSkips {
     /// No pipeline, not a compute pipeline, or one that did not build.
     pub pipeline: u64,
+    /// Of the pipeline skips, structure builder dispatches blocked before recording.
+    pub builder: u64,
     /// An address of the root block is not GPU memory.
     pub memory: u64,
     /// Anything else (bindless set, arena, group counts).
@@ -145,6 +147,13 @@ impl VkBackend<'_> {
             }
             Outcome::Failed(w) => return Err(Skip::Pipeline(w.clone())),
         };
+        // A subset of the structure builder can compile even without ray tracing.
+        // Its stages depend on each other and use unchecked addresses. Block both
+        // direct and indirect dispatches, including cached and deferred pipelines.
+        if crate::shader::io::spilled(&built.rows) {
+            self.stats.dispatch_skips.builder += 1;
+            return Err(Skip::Pipeline("the structure builder is disabled".into()));
+        }
         if matches!(groups, Groups::Direct(g) if g.iter().any(|&g| g > MAX_GROUPS)) {
             return Err(Skip::State(format!(
                 "group counts {groups:?} above {MAX_GROUPS}"
@@ -695,6 +704,52 @@ pub(super) mod tests {
         assert_eq!((b.stats.dispatched, b.stats.dispatch_skips.total()), (1, 0));
         let want: Vec<u32> = (0..16).map(|i| 0xCAFE_0000 | i).collect();
         assert_eq!(words_at(out, 16), want, "the buffer behind the address");
+    }
+
+    #[test]
+    fn spilled_root_buffers_are_refused_even_after_indirect_sanitization() {
+        use crate::shader::spirv::builder::{inst, Module};
+        use spirv::{Capability, ExecutionMode, ExecutionModel, Op};
+
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        // No memory instructions: even a regression can only run an empty group.
+        let mut m = Module::new();
+        m.capability(Capability::Shader);
+        let void = m.global(Op::TypeVoid, None, &[]);
+        let ty = m.global(Op::TypeFunction, None, &[void]);
+        let entry = m.id();
+        let label = m.id();
+        m.entry_point(ExecutionModel::GLCompute, entry, "main", &[]);
+        m.exec_mode(entry, ExecutionMode::LocalSize, &[1, 1, 1]);
+        m.add_function(&inst(Op::Function, &[void, entry, 0, ty]));
+        m.add_function(&inst(Op::Label, &[label]));
+        m.add_function(&inst(Op::Return, &[]));
+        m.add_function(&inst(Op::FunctionEnd, &[]));
+        let pipe = compute_pipeline(Some(&m.finish()));
+        // SAFETY: the object was just made.
+        let serial = unsafe { pipeline_data(pipe) }.unwrap().serial;
+        COMPUTE_MODULES.with(|modules| {
+            modules.borrow_mut().get_mut(&serial).unwrap().1 =
+                vec![row(1, 2, 16, 0), row(0, 1, 18, 1)];
+        });
+        let mut list = dispatch(pipe, title_memory(&[0; 64]), 0, title_memory(&[0; 32]));
+        list.push(Command::ExecuteIndirect {
+            signature: signature(&[[105, 0, 0, 0]], 12),
+            max: 1,
+            arguments: arguments(&[1, 1, 1]),
+            offset: 0,
+            count: 0,
+            count_offset: 0,
+        });
+        b.execute(&[list]);
+        assert_eq!(b.stats.dispatches, 2);
+        assert_eq!(b.stats.indirect_sanitized, 1);
+        assert_eq!(b.stats.dispatched, 0);
+        assert_eq!(b.stats.dispatch_skips.pipeline, 2);
+        assert_eq!(b.stats.dispatch_skips.builder, 2);
+        assert_eq!(b.stats.dispatch_skips.total(), 2);
     }
 
     #[test]

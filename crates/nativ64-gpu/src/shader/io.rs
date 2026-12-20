@@ -820,12 +820,16 @@ fn cs_io(rec: &Record) -> Option<CsIo> {
                 (0..l.user_sgprs.min(64) as u16).map(move |k| first + k)
             })
             .collect(),
-        spill: rec.layout.iter().any(|l| l.first_user_dword >= 16)
-            && !rec
-                .layout
-                .iter()
-                .any(|l| l.first_user_dword < 2 && l.user_sgprs > 0),
+        spill: spilled(&rec.layout),
     })
+}
+
+/// The spilled user-data table needs the first two registers for its address.
+pub(crate) fn spilled(layout: &[super::native::RootLayout]) -> bool {
+    layout.iter().any(|l| l.first_user_dword >= 16)
+        && !layout
+            .iter()
+            .any(|l| l.first_user_dword < 2 && l.user_sgprs > 0)
 }
 
 /// The used table rows (SRV, UAV); `first` is the SGPR of user dword 0 where the layout
