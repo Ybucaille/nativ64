@@ -11,6 +11,13 @@
 //! each timed submission the card is loaded (when idle) and its clocks and bus generation are
 //! read; a submission timed out of the title's state is marked invalid and left out of the
 //! report (`NATIV64_GPU_WARMUP=0` turns this off).
+//!
+//! `NATIV64_SLOW_GPU` (on unless `0`) arms a second, independent instrument the first time a
+//! submission's fence wait reaches a second: from then on, every command of every submission
+//! is timed on its own pool, and each slow execute prints its five longest commands (with the
+//! sanitized arguments of an indirect one, read back after the submission) and the pipelines
+//! skipped while compiling in that execute. The two instruments never share a query pool; with
+//! both off no query is ever written.
 
 use super::warmup::{Gate, State, Verdict};
 use super::Gpu;
@@ -40,6 +47,140 @@ fn calls_of() -> Option<&'static str> {
         .filter(|v| !v.is_empty())
 }
 
+/// `NATIV64_SLOW_GPU=0` turns off the timing armed by the first slow submission.
+fn slow_gpu_on() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("NATIV64_SLOW_GPU").as_deref() != Ok("0"))
+}
+
+/// Whether an execute whose fence waits took `wait_ns` starts timing every submission.
+fn arm_on_slow(wait_ns: u64, already_timed: bool, switch_on: bool) -> bool {
+    switch_on && !already_timed && wait_ns >= super::profile::SLOW_EXECUTE.as_nanos() as u64
+}
+
+/// The sanitized arguments of an indirect command, noted before and read back after the
+/// submission (a copy of the first record lands in this instrument's host buffer).
+#[derive(Clone, Copy)]
+pub(super) struct Note {
+    /// The record buffer and byte offset the GPU ran (the sanitized copy, not the title's
+    /// memory), and the count word (a null buffer when uncounted).
+    pub buffer: vk::Buffer,
+    pub at: u64,
+    pub count_buffer: vk::Buffer,
+    pub count_at: u64,
+    pub max: u32,
+    pub counted: bool,
+    /// Read back once the submission is done: the first record's three words, the count word.
+    pub first: [u32; 3],
+    pub ran: u32,
+}
+
+impl Note {
+    /// From a call ready to record: its sanitized arguments.
+    pub fn of(i: &super::indirect::Indirect) -> Self {
+        Note {
+            buffer: i.buffer,
+            at: i.offset,
+            count_buffer: i.count.map_or(vk::Buffer::null(), |c| c.0),
+            count_at: i.count.map_or(0, |c| c.1),
+            max: i.max,
+            counted: i.count.is_some(),
+            first: [0; 3],
+            ran: 0,
+        }
+    }
+}
+
+/// One timed command of the last collected submission.
+struct Cmd {
+    key: (u64, &'static str),
+    groups: [u32; 3],
+    ticks: u64,
+    note: Option<Note>,
+}
+
+/// The line of a slow submission: its `ticks`, and its 5 longest commands.
+fn slow_submission_line(
+    ticks: u64,
+    cmds: &[Cmd],
+    period: f64,
+    names: &HashMap<u64, String>,
+) -> String {
+    let ms = |t: u64| t as f64 * period / 1e6;
+    let mut top: Vec<&Cmd> = cmds.iter().collect();
+    top.sort_by_key(|c| std::cmp::Reverse(c.ticks));
+    let list: Vec<String> = top
+        .into_iter()
+        .take(5)
+        .map(|c| {
+            let mut s = format!(
+                "{} #{} {} {:.2} ms groups {:?}",
+                c.key.1,
+                c.key.0,
+                names.get(&c.key.0).map_or("", String::as_str),
+                ms(c.ticks),
+                c.groups
+            );
+            if let Some(n) = c.note {
+                s += &format!(
+                    " args first {:?} max {} {}{}",
+                    n.first,
+                    n.max,
+                    if n.counted { "counted" } else { "uncounted" },
+                    if n.counted {
+                        format!(" ran {}", n.ran)
+                    } else {
+                        String::new()
+                    },
+                );
+            }
+            s
+        })
+        .collect();
+    format!(
+        "nativ64-gputime: slow submission {:.1} ms, {} commands; top: {}",
+        ms(ticks),
+        cmds.len(),
+        list.join("; ")
+    )
+}
+
+/// The pipelines whose draws and dispatches were skipped while compiling in one execute:
+/// serial, skips, name (at most `Self::CAP`).
+#[derive(Default)]
+pub(super) struct CompilingSkips(Vec<(u64, u32, String)>);
+
+impl CompilingSkips {
+    const CAP: usize = 16;
+
+    pub(super) fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    pub(super) fn note(&mut self, serial: u64, name: impl FnOnce() -> String) {
+        if let Some(e) = self.0.iter_mut().find(|e| e.0 == serial) {
+            e.1 += 1;
+        } else if self.0.len() < Self::CAP {
+            self.0.push((serial, 1, name()));
+        }
+    }
+
+    pub(super) fn line(&self) -> Option<String> {
+        if self.0.is_empty() {
+            return None;
+        }
+        let l: Vec<String> = self
+            .0
+            .iter()
+            .map(|(s, n, name)| format!("#{s} x{n} {name}"))
+            .collect();
+        Some(format!(
+            "nativ64-gputime: skipped while compiling in this execute: {}",
+            l.join(", ")
+        ))
+    }
+}
+
 /// How many programs a report lists: None when timing is off.
 fn listed() -> Option<usize> {
     static N: OnceLock<Option<usize>> = OnceLock::new();
@@ -54,6 +195,46 @@ fn listed() -> Option<usize> {
             Err(_) => (!v.is_empty()).then_some(20),
         }
     })
+}
+
+/// The host buffer an armed instrument copies the sanitized indirect records to: 16 bytes
+/// per timed command, persistently mapped.
+fn args_buffer(gpu: &Gpu) -> Option<(vk::Buffer, vk::DeviceMemory, *mut u8)> {
+    let d = &gpu.device;
+    let len = u64::from(MAX_TIMED) * 16;
+    // SAFETY: a valid description; the buffer and memory are released by `destroy`.
+    unsafe {
+        let buffer = d
+            .create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(len)
+                    .usage(vk::BufferUsageFlags::TRANSFER_DST),
+                None,
+            )
+            .ok()?;
+        let req = d.get_buffer_memory_requirements(buffer);
+        let ty = gpu.memory_type(
+            req.memory_type_bits,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        )?;
+        let memory = d
+            .allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(ty),
+                None,
+            )
+            .ok()?;
+        if d.bind_buffer_memory(buffer, memory, 0).is_err() {
+            d.destroy_buffer(buffer, None);
+            d.free_memory(memory, None);
+            return None;
+        }
+        let ptr = d
+            .map_memory(memory, 0, len, vk::MemoryMapFlags::empty())
+            .ok()?;
+        Some((buffer, memory, ptr as *mut u8))
+    }
 }
 
 #[derive(Default)]
@@ -127,9 +308,18 @@ pub(super) struct GpuTimes {
     period: f64,
     mask: u64,
     listed: usize,
-    /// The commands of the submission being recorded: pipeline serial, kind and groups (zero
-    /// when unknown on the CPU).
-    pending: Vec<((u64, &'static str), [u32; 3])>,
+    /// The commands of the submission being recorded: pipeline serial, kind, groups (zero
+    /// when unknown on the CPU) and indirect arguments.
+    pending: Vec<Cmd>,
+    /// Timing started by the first slow submission (`NATIV64_SLOW_GPU`): no periodic report,
+    /// and the indirect arguments are copied back to `args`.
+    armed: bool,
+    /// The longest submission collected since `new_execute`: its ticks and commands.
+    last_ticks: u64,
+    last: Vec<Cmd>,
+    /// Host buffer the sanitized indirect records of the armed instrument are copied to
+    /// (16 bytes per timed command: the first record's three words, the count word).
+    args: Option<(vk::Buffer, vk::DeviceMemory, *mut u8)>,
     /// What each pipeline serial timed so far is.
     names: HashMap<u64, String>,
     totals: Totals,
@@ -158,6 +348,36 @@ impl GpuTimes {
         Self::new(gpu, listed()?)
     }
 
+    /// Timing started by a slow submission (no periodic report, its own pool), when the
+    /// switch allows it and it is not armed already.
+    pub(super) fn arm_on_slow(gpu: &Gpu, wait_ns: u64, already_armed: bool) -> Option<Self> {
+        if !arm_on_slow(wait_ns, already_armed, slow_gpu_on()) {
+            return None;
+        }
+        let mut t = Self::new(gpu, 5)?;
+        t.armed = true;
+        t.active = true;
+        t.args = args_buffer(gpu);
+        eprintln!(
+            "nativ64-gputime: timing every submission from now on (a submission waited {} ms; \
+             NATIV64_SLOW_GPU=0 turns this off)",
+            wait_ns / 1_000_000
+        );
+        Some(t)
+    }
+
+    /// At the start of an execute.
+    pub(super) fn new_execute(&mut self) {
+        self.last_ticks = 0;
+        self.last.clear();
+    }
+
+    /// The line of the longest submission of this execute, if one was timed.
+    pub(super) fn slow_line(&self) -> Option<String> {
+        (!self.last.is_empty())
+            .then(|| slow_submission_line(self.last_ticks, &self.last, self.period, &self.names))
+    }
+
     fn new(gpu: &Gpu, listed: usize) -> Option<Self> {
         let (period, bits) = gpu.timestamps();
         if bits == 0 {
@@ -175,6 +395,10 @@ impl GpuTimes {
             mask: u64::MAX >> (64 - bits.min(64)),
             listed,
             pending: Vec::new(),
+            armed: false,
+            last_ticks: 0,
+            last: Vec::new(),
+            args: None,
             names: HashMap::default(),
             totals: Totals::default(),
             frames: 0,
@@ -229,8 +453,8 @@ impl GpuTimes {
         self.gate.recorded();
     }
 
-    /// Before a command of the pipeline `serial` (`kind`: `cs`, `draw`, `mesh`, ...); true when
-    /// `after` must follow it.
+    /// Before a command of the pipeline `serial` (`kind`: `cs`, `draw`, `mesh`, ...), with
+    /// its indirect arguments when it has some; true when `after` must follow it.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn before(
         &mut self,
@@ -239,6 +463,7 @@ impl GpuTimes {
         serial: u64,
         kind: &'static str,
         groups: [u32; 3],
+        indirect: Option<Note>,
         name: impl FnOnce() -> String,
     ) -> bool {
         if !self.active {
@@ -250,7 +475,42 @@ impl GpuTimes {
             return false;
         }
         self.names.entry(serial).or_insert_with(name);
-        self.pending.push(((serial, kind), groups));
+        if self.armed {
+            if let (Some(n), Some((args, _, _))) = (indirect, self.args) {
+                // the sanitized first record (and the count word) copied back for `collect`
+                let slot = u64::from(i) * 16;
+                // SAFETY: `cb` is recording; the source buffers and `args` live until the
+                // submission is waited for, and `args` stays mapped until `destroy`.
+                unsafe {
+                    d.cmd_copy_buffer(
+                        cb,
+                        n.buffer,
+                        args,
+                        &[vk::BufferCopy::default()
+                            .src_offset(n.at)
+                            .dst_offset(slot)
+                            .size(12)],
+                    );
+                    if n.counted {
+                        d.cmd_copy_buffer(
+                            cb,
+                            n.count_buffer,
+                            args,
+                            &[vk::BufferCopy::default()
+                                .src_offset(n.count_at)
+                                .dst_offset(slot + 12)
+                                .size(4)],
+                        );
+                    }
+                }
+            }
+        }
+        self.pending.push(Cmd {
+            key: (serial, kind),
+            groups,
+            ticks: 0,
+            note: indirect,
+        });
         if isolate() && kind.starts_with("cs") {
             let all = [vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
@@ -340,19 +600,38 @@ impl GpuTimes {
                 (cmds as f64 * self.period) as u64,
             );
         }
-        for (i, (key, groups)) in self.pending.drain(..).enumerate() {
+        let longest = self.armed && span(0) >= self.last_ticks;
+        if longest {
+            self.last_ticks = span(0);
+            self.last.clear();
+        }
+        for (i, mut c) in self.pending.drain(..).enumerate() {
+            c.ticks = span(2 + 2 * i);
             if let Some(want) = calls_of() {
-                if let Some(n) = self.names.get(&key.0).filter(|n| n.contains(want)) {
+                if let Some(n) = self.names.get(&c.key.0).filter(|n| n.contains(want)) {
                     eprintln!(
                         "nativ64-gputime: call {} {:?} {:.3} ms {n}{tag}",
-                        key.1,
-                        groups,
-                        span(2 + 2 * i) as f64 * self.period / 1e6
+                        c.key.1,
+                        c.groups,
+                        c.ticks as f64 * self.period / 1e6
                     );
                 }
             }
             if valid {
-                self.totals.add(key, groups, span(2 + 2 * i));
+                self.totals.add(c.key, c.groups, c.ticks);
+            }
+            if longest {
+                if let (Some(n), Some((_, _, ptr))) = (c.note.as_mut(), self.args) {
+                    // SAFETY: the submission is waited for: the copies of this instrument
+                    // landed in its host buffer (coherent, mapped).
+                    let slot = u64::from(i as u32) * 16;
+                    let base = unsafe { (ptr.add(slot as usize)) as *const u32 };
+                    n.first = std::array::from_fn(|k| unsafe { base.add(k).read_volatile() });
+                    if n.counted {
+                        n.ran = unsafe { base.add(3).read_volatile() };
+                    }
+                }
+                self.last.push(c);
             }
         }
     }
@@ -420,7 +699,7 @@ impl GpuTimes {
                 self.gate.loads, self.gate.dispatches
             );
         }
-        if totals.submissions == 0 {
+        if totals.submissions == 0 || self.armed {
             return;
         }
         for l in totals.lines(frames, self.period, self.listed, &self.names) {
@@ -431,6 +710,15 @@ impl GpuTimes {
     pub(super) fn destroy(&self, d: &Device) {
         // SAFETY: the device is idle.
         unsafe { d.destroy_query_pool(self.pool, None) };
+        if let Some((buffer, memory, ptr)) = self.args {
+            // SAFETY: the device is idle; the mapping is ours.
+            unsafe {
+                d.unmap_memory(memory);
+                let _ = ptr;
+                d.destroy_buffer(buffer, None);
+                d.free_memory(memory, None);
+            }
+        }
         self.gate.destroy(d);
     }
 }
@@ -463,6 +751,77 @@ mod tests {
         );
     }
 
+    fn cmd(serial: u64, ticks: u64, note: Option<Note>) -> Cmd {
+        Cmd {
+            key: (serial, "cs-indirect"),
+            groups: [0; 3],
+            ticks,
+            note,
+        }
+    }
+
+    #[test]
+    fn a_slow_wait_arms_the_timing_once_unless_switched_off() {
+        let s = 1_000_000_000;
+        assert!(arm_on_slow(s, false, true));
+        assert!(!arm_on_slow(s - 1, false, true));
+        assert!(!arm_on_slow(s, true, true));
+        assert!(!arm_on_slow(s, false, false));
+    }
+
+    #[test]
+    fn the_slow_line_keeps_the_five_longest_and_shows_the_records() {
+        let names: HashMap<u64, String> = [(3, "compute=ab".to_string())].into_iter().collect();
+        let note = Note {
+            buffer: vk::Buffer::null(),
+            at: 0,
+            count_buffer: vk::Buffer::null(),
+            count_at: 0,
+            max: 64,
+            counted: true,
+            first: [7, 1, 1],
+            ran: 5,
+        };
+        let mut v: Vec<Cmd> = (1..=7).map(|i| cmd(i + 10, i * 1_000_000, None)).collect();
+        v.push(cmd(3, 9_000_000, Some(note)));
+        let l = slow_submission_line(30_000_000, &v, 1.0, &names);
+        assert!(
+            l.starts_with("nativ64-gputime: slow submission 30.0 ms, 8 commands; top: "),
+            "{l}"
+        );
+        let top = l.split("top: ").nth(1).unwrap();
+        assert_eq!(top.split("; ").count(), 5, "{l}");
+        assert!(
+            top.starts_with(
+                "cs-indirect #3 compute=ab 9.00 ms groups [0, 0, 0] args first [7, 1, 1] max 64 counted ran 5"
+            ),
+            "{l}"
+        );
+        assert!(top.contains("#17  7.00 ms") && !top.contains("#11 "), "{l}");
+    }
+
+    #[test]
+    fn skips_while_compiling_count_repeats_and_stop_at_sixteen() {
+        let mut c = CompilingSkips::default();
+        assert!(c.line().is_none());
+        for _ in 0..3 {
+            c.note(5, || "five".into());
+        }
+        for s in 100..130 {
+            c.note(s, || format!("p{s}"));
+        }
+        c.note(5, || unreachable!());
+        assert_eq!(c.0.len(), 16);
+        let l = c.line().unwrap();
+        assert!(
+            l.contains(": #5 x4 five, #100 x1 p100, #101 x1 p101"),
+            "{l}"
+        );
+        assert!(l.ends_with("#114 x1 p114"), "{l}");
+        c.clear();
+        assert!(c.line().is_none());
+    }
+
     #[test]
     fn the_timestamps_of_a_submission_are_collected() {
         let Some(g) = gpu_or_skip() else { return };
@@ -472,7 +831,7 @@ mod tests {
         for _ in 0..2 {
             g.submit_once(|d, cb| {
                 t.begin(d, cb);
-                assert!(t.before(d, cb, 7, "cs", [1, 2, 3], || "cs".into()));
+                assert!(t.before(d, cb, 7, "cs", [1, 2, 3], None, || "cs".into()));
                 t.after(d, cb);
                 t.end(d, cb);
             })
@@ -485,6 +844,68 @@ mod tests {
         t.presented();
         t.report();
         assert!(t.totals.programs.is_empty());
+        t.destroy(&g.device);
+    }
+
+    #[test]
+    fn both_instruments_time_one_submission_on_their_own_pools() {
+        let Some(g) = gpu_or_skip() else { return };
+        let (Some(mut a), Some(mut b)) = (GpuTimes::new(&g, 4), GpuTimes::new(&g, 5)) else {
+            return;
+        };
+        assert_ne!(a.pool, b.pool, "the two instruments never share a pool");
+        g.submit_once(|d, cb| {
+            a.begin(d, cb);
+            b.begin(d, cb);
+            assert!(a.before(d, cb, 7, "cs", [1, 1, 1], None, || "cs".into()));
+            assert!(b.before(d, cb, 7, "cs", [1, 1, 1], None, || "cs".into()));
+            a.after(d, cb);
+            b.after(d, cb);
+            a.end(d, cb);
+            b.end(d, cb);
+        })
+        .unwrap();
+        a.collect(&g.device);
+        b.collect(&g.device);
+        assert_eq!(a.totals.submissions, 1);
+        assert_eq!(b.totals.submissions, 1);
+        a.destroy(&g.device);
+        b.destroy(&g.device);
+    }
+
+    #[test]
+    fn a_slow_submission_in_chunks_is_timed_per_chunk_and_read_once() {
+        let Some(g) = gpu_or_skip() else { return };
+        let Some(mut t) = GpuTimes::new(&g, 5) else {
+            return;
+        };
+        t.armed = true;
+        t.active = true;
+        g.submit_chunked(|d, chunks| {
+            let cb = chunks.cb();
+            t.begin(d, cb);
+            assert!(t.before(d, cb, 7, "cs", [1, 1, 1], None, || "cs".into()));
+            t.after(d, cb);
+            chunks.flush(d);
+            let cb = chunks.cb();
+            assert!(t.before(d, cb, 8, "cs", [2, 1, 1], None, || "cs2".into()));
+            t.after(d, cb);
+            t.end(d, cb);
+        })
+        .unwrap();
+        t.collect(&g.device);
+        assert_eq!(t.totals.submissions, 1);
+        assert_eq!(
+            t.totals.programs.len(),
+            2,
+            "one command timed in each chunk"
+        );
+        assert!(
+            t.slow_line().is_some(),
+            "the whole submission read after the last chunk"
+        );
+        t.new_execute();
+        assert!(t.slow_line().is_none());
         t.destroy(&g.device);
     }
 }

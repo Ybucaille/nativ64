@@ -401,6 +401,11 @@ pub struct VkBackend<'g> {
     pub(super) frames: u64,
     /// `NATIV64_GPU_TIMES`: the timestamps of the dispatches.
     pub(super) times: Option<super::gputime::GpuTimes>,
+    /// `NATIV64_SLOW_GPU`: the same, armed by the first submission whose wait reaches a second
+    /// (its own query pool: the two instruments never reset or reuse each other's).
+    pub(super) slow: Option<super::gputime::GpuTimes>,
+    /// The pipelines skipped while compiling in the execute being replayed.
+    pub(super) compiling: super::gputime::CompilingSkips,
     /// `NATIV64_OVERLAY=1`: the performance panel drawn on the swapchain at present.
     pub(super) overlay: Option<super::overlay::Overlay>,
     /// `NATIV64_DUMP_DRAWS`: the snapshots of the frame being recorded.
@@ -670,6 +675,8 @@ impl<'g> VkBackend<'g> {
             frames: 0,
             line_prev: None,
             times: super::gputime::GpuTimes::from_env(gpu),
+            slow: None,
+            compiling: Default::default(),
             overlay: super::overlay::enabled().then(|| {
                 let mut o = super::overlay::Overlay::new();
                 o.attach_probe(gpu);
@@ -702,6 +709,50 @@ impl<'g> VkBackend<'g> {
         }
     }
 
+    /// Timestamps before a command for both instruments (each on its own pool); the pair says
+    /// for which of them `stamp_after` must follow.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn stamp_before(
+        &mut self,
+        d: &Device,
+        cb: vk::CommandBuffer,
+        serial: u64,
+        kind: &'static str,
+        groups: [u32; 3],
+        indirect: Option<super::gputime::Note>,
+        name: impl Fn() -> String,
+    ) -> (bool, bool) {
+        let t = self
+            .times
+            .as_mut()
+            .is_some_and(|t| t.before(d, cb, serial, kind, groups, indirect, &name));
+        let s = self
+            .slow
+            .as_mut()
+            .is_some_and(|t| t.before(d, cb, serial, kind, groups, indirect, &name));
+        (t, s)
+    }
+
+    /// Closes the timestamps of a command for the instruments `stamp_before` opened.
+    pub(super) fn stamp_after(
+        &mut self,
+        d: &Device,
+        cb: vk::CommandBuffer,
+        timed: bool,
+        slowed: bool,
+    ) {
+        if timed {
+            if let Some(t) = self.times.as_ref() {
+                t.after(d, cb);
+            }
+        }
+        if slowed {
+            if let Some(t) = self.slow.as_ref() {
+                t.after(d, cb);
+            }
+        }
+    }
+
     /// Replay `lists` in order and wait for the GPU to be idle.
     pub fn execute(&mut self, lists: &[Vec<Command>]) {
         let gpu = self.gpu;
@@ -716,6 +767,13 @@ impl<'g> VkBackend<'g> {
         // through `GpuMemory` again (records written in this execute note it as they translate)
         super::capture::note_all(self.draw.view_spans());
         super::profile::exec_take();
+        self.compiling.clear();
+        if let Some(t) = self.times.as_mut() {
+            t.new_execute();
+        }
+        if let Some(t) = self.slow.as_mut() {
+            t.new_execute();
+        }
         let _call = super::profile::call(false, super::profile::Step::Begin);
         let mut staging = Vec::new();
         let t = super::profile::exec_timer(super::profile::Exec::ReapNs);
@@ -858,6 +916,9 @@ impl<'g> VkBackend<'g> {
         if let Some(t) = self.times.as_mut() {
             t.prepare(gpu);
         }
+        if let Some(t) = self.slow.as_mut() {
+            t.prepare(gpu);
+        }
         let t_submit = std::time::Instant::now();
         // chunks: the period between two, and how many commands must be recorded before the first
         let period = self.overlap_period();
@@ -877,6 +938,9 @@ impl<'g> VkBackend<'g> {
                 o.probe_begin(cb);
             }
             if let Some(t) = self.times.as_mut() {
+                t.begin(d, cb);
+            }
+            if let Some(t) = self.slow.as_mut() {
                 t.begin(d, cb);
             }
             if let Some(f) = self
@@ -1037,6 +1101,9 @@ impl<'g> VkBackend<'g> {
             if let Some(t) = self.times.as_mut() {
                 t.end(d, cb);
             }
+            if let Some(t) = self.slow.as_mut() {
+                t.end(d, cb);
+            }
         });
         let done = r.is_ok();
         let s2 = super::device::submit_ns();
@@ -1065,6 +1132,9 @@ impl<'g> VkBackend<'g> {
             }
             Ok(()) => {
                 if let Some(t) = self.times.as_mut() {
+                    t.collect(&gpu.device);
+                }
+                if let Some(t) = self.slow.as_mut() {
                     t.collect(&gpu.device);
                 }
                 let mut sampled = None;
@@ -1136,6 +1206,20 @@ impl<'g> VkBackend<'g> {
                 "nativ64-gpu: {}",
                 super::profile::slow_line(total, sync, passes, record, draws, took)
             );
+        }
+        // the fence wait of this execute's submission(s): chunks share the last fence, so
+        // this is the wait of the whole frame, read once all its chunks are done
+        let wait_ns = super::device::submit_wait_ns();
+        if wait_ns >= super::profile::SLOW_EXECUTE.as_nanos() as u64 {
+            if let Some(l) = self.slow.as_ref().and_then(|t| t.slow_line()) {
+                eprintln!("{l}");
+            }
+            if let Some(l) = self.compiling.line() {
+                eprintln!("{l}");
+            }
+        }
+        if let Some(t) = super::gputime::GpuTimes::arm_on_slow(gpu, wait_ns, self.slow.is_some()) {
+            self.slow = Some(t);
         }
         super::capture::execute_end(lists);
         if let (Some(o), Some(c0)) = (self.overlay.as_mut(), cpu0) {
@@ -2810,6 +2894,9 @@ impl Drop for VkBackend<'_> {
             if let Some(mut t) = self.times.take() {
                 // The frames since the last report (a replayed capture presents a few).
                 t.report();
+                t.destroy(&self.gpu.device);
+            }
+            if let Some(t) = self.slow.take() {
                 t.destroy(&self.gpu.device);
             }
             super::split::finish();

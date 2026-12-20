@@ -825,6 +825,9 @@ impl<'g> VkBackend<'g> {
         match self.try_draw(d, cb, c, indirect, &[]) {
             Ok(()) => self.stats.drawn += 1,
             Err(s) => {
+                if matches!(s, Skip::Compiling(_)) {
+                    self.note_compiling();
+                }
                 let (n, why) = match s {
                     Skip::Pipeline(w) => (&mut self.stats.draw_skips.pipeline, w),
                     Skip::Memory(w) => (&mut self.stats.draw_skips.memory, w),
@@ -869,6 +872,9 @@ impl<'g> VkBackend<'g> {
                 count(Count::MeshReplayed, 1);
             }
             Err(s) => {
+                if matches!(s, Skip::Compiling(_)) {
+                    self.note_compiling();
+                }
                 let (n, why, counter) = match s {
                     Skip::Pipeline(w) => {
                         (&mut self.stats.mesh_skips.pipeline, w, Count::MeshPipeline)
@@ -886,6 +892,15 @@ impl<'g> VkBackend<'g> {
                 super::skiptally::note("mesh", || self.describe_bound_pipeline(), &why);
                 log_once_pattern(format!("mesh dispatch skipped: {why}"));
             }
+        }
+    }
+
+    /// Notes the bound pipeline in this execute's skipped-while-compiling list.
+    pub(super) fn note_compiling(&mut self) {
+        let ptr = self.draw.list.pipeline;
+        // SAFETY: as in `describe_bound_pipeline`.
+        if let Some(pd) = (ptr != 0).then(|| unsafe { pipeline_data(ptr) }).flatten() {
+            self.compiling.note(pd.serial, || graphics_name(pd));
         }
     }
 
@@ -1370,17 +1385,24 @@ impl<'g> VkBackend<'g> {
                     vb.join(" ")
                 )
             });
-            let timed = self.times.as_mut().is_some_and(|t| {
+            let (timed, slowed) = {
                 let kind = match (indirect.is_some(), mesh) {
                     (false, false) => "draw",
                     (false, true) => "mesh",
                     (true, false) => "draw-indirect",
                     (true, true) => "mesh-indirect",
                 };
-                t.before(d, cb, pd.serial, kind, groups.unwrap_or([0; 3]), || {
-                    graphics_name(pd)
-                })
-            });
+                let note = indirect.as_ref().map(super::gputime::Note::of);
+                self.stamp_before(
+                    d,
+                    cb,
+                    pd.serial,
+                    kind,
+                    groups.unwrap_or([0; 3]),
+                    note,
+                    || graphics_name(pd),
+                )
+            };
             match (c, index) {
                 (_, _) if indirect.is_some() => {
                     let i = indirect.expect("checked");
@@ -1457,9 +1479,7 @@ impl<'g> VkBackend<'g> {
                 }
                 _ => unreachable!("draw_command is called for draws"),
             }
-            if let Some(t) = self.times.as_ref().filter(|_| timed) {
-                t.after(d, cb);
-            }
+            self.stamp_after(d, cb, timed, slowed);
         }
         Ok(())
     }

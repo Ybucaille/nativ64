@@ -97,6 +97,9 @@ impl VkBackend<'_> {
         match self.try_dispatch(d, cb, groups) {
             Ok(()) => self.stats.dispatched += 1,
             Err(s) => {
+                if matches!(s, Skip::Compiling(_)) {
+                    self.note_compiling();
+                }
                 let (n, why) = match s {
                     Skip::Pipeline(w) => (&mut self.stats.dispatch_skips.pipeline, w),
                     Skip::Memory(w) => (&mut self.stats.dispatch_skips.memory, w),
@@ -224,27 +227,23 @@ impl VkBackend<'_> {
             });
             match groups {
                 Groups::Direct(g) => {
-                    let timed = self
-                        .times
-                        .as_mut()
-                        .is_some_and(|t| t.before(d, cb, pd.serial, "cs", g, || program_name(pd)));
+                    let (timed, slowed) =
+                        self.stamp_before(d, cb, pd.serial, "cs", g, None, || program_name(pd));
                     d.cmd_dispatch(cb, g[0], g[1], g[2]);
-                    if let Some(t) = self.times.as_ref().filter(|_| timed) {
-                        t.after(d, cb);
-                    }
+                    self.stamp_after(d, cb, timed, slowed);
                 }
                 // D3D12 puts no barrier between the records of one execution; an indirect
                 // execution is timed as a whole (its group counts live in GPU memory).
                 Groups::Indirect(i) => {
-                    let timed = self.times.as_mut().is_some_and(|t| {
-                        t.before(d, cb, pd.serial, "cs-indirect", [0; 3], || program_name(pd))
-                    });
+                    let note = Some(super::gputime::Note::of(&i));
+                    let (timed, slowed) =
+                        self.stamp_before(d, cb, pd.serial, "cs-indirect", [0; 3], note, || {
+                            program_name(pd)
+                        });
                     for k in 0..u64::from(i.max) {
                         d.cmd_dispatch_indirect(cb, i.buffer, i.offset + k * u64::from(i.stride));
                     }
-                    if let Some(t) = self.times.as_ref().filter(|_| timed) {
-                        t.after(d, cb);
-                    }
+                    self.stamp_after(d, cb, timed, slowed);
                 }
             }
         }
