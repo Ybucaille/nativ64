@@ -24,6 +24,7 @@ use super::log_once;
 use super::pipeline::Outcome;
 use super::replay::{global_barrier, VkBackend};
 use super::rootblock::{self, RootArgs};
+use super::stale::Range;
 use crate::d3d12::command::Command;
 use crate::d3d12::pipeline::PipelineData;
 use ash::{vk, Device};
@@ -41,11 +42,14 @@ pub struct DispatchSkips {
     pub state: u64,
     /// The pipeline is being compiled by the slow compiler thread (not a refusal).
     pub compiling: u64,
+    /// Skipped because they read or write memory a skipped compiling program would have
+    /// written (`stale.rs`).
+    pub stale: u64,
 }
 
 impl DispatchSkips {
     pub fn total(&self) -> u64 {
-        self.pipeline + self.memory + self.state + self.compiling
+        self.pipeline + self.memory + self.state + self.compiling + self.stale
     }
 }
 
@@ -105,6 +109,7 @@ impl VkBackend<'_> {
                     Skip::Memory(w) => (&mut self.stats.dispatch_skips.memory, w),
                     Skip::Target(w) | Skip::State(w) => (&mut self.stats.dispatch_skips.state, w),
                     Skip::Compiling(w) => (&mut self.stats.dispatch_skips.compiling, w),
+                    Skip::Stale(w) => (&mut self.stats.dispatch_skips.stale, w),
                 };
                 *n += 1;
                 self.pm.note_skip(&why);
@@ -144,12 +149,16 @@ impl VkBackend<'_> {
         let built = match draw.pipelines.get(bl, &mut draw.samplers, pd, false, &[]) {
             Outcome::Built(b) => b.clone(),
             Outcome::Pending(_) => {
+                self.stale_start(pd);
                 return Err(Skip::Compiling(
                     "the pipeline is still being compiled".into(),
-                ))
+                ));
             }
             Outcome::Failed(w) => return Err(Skip::Pipeline(w.clone())),
         };
+        if !self.stale.is_empty() {
+            self.stale_check(pd)?;
+        }
         // A subset of the structure builder can compile even without ray tracing.
         // Its stages depend on each other and use unchecked addresses. Block both
         // direct and indirect dispatches, including cached and deferred pipelines.
@@ -248,7 +257,45 @@ impl VkBackend<'_> {
             }
         }
         global_barrier(d, cb);
+        self.stale.ran(pd.serial);
         Ok(())
+    }
+
+    /// The buffers a dispatch of `pd` may write (`stale.rs`).
+    fn stale_writes(&mut self, pd: &PipelineData) -> Vec<Range> {
+        let Some(blob) = pd.stages.first() else {
+            return Vec::new();
+        };
+        let used = self.stale.used_of(pd.serial, &blob.bytes);
+        super::stale::dispatch_writes(&used, &self.draw.list.croot, &mut self.draw.mem)
+    }
+
+    /// A dispatch is skipped while its pipeline compiles: what it would write is stale.
+    fn stale_start(&mut self, pd: &PipelineData) {
+        if !super::stale::enabled() {
+            return;
+        }
+        let writes = self.stale_writes(pd);
+        if writes.is_empty() {
+            return;
+        }
+        log_once(format!(
+            "dispatches that read memory pipeline {} writes are skipped while it compiles",
+            pd.serial
+        ));
+        self.stale.on_compiling(pd.serial, &writes);
+    }
+
+    /// Skips a built pipeline's dispatch that would write memory a skipped program would
+    /// have written.
+    fn stale_check(&mut self, pd: &PipelineData) -> Result<(), Skip> {
+        let writes = self.stale_writes(pd);
+        match self.stale.check(pd.serial, &writes) {
+            Some(roots) => Err(Skip::Stale(format!(
+                "it uses memory written by skipped pipeline {roots:?}"
+            ))),
+            None => Ok(()),
+        }
     }
 }
 

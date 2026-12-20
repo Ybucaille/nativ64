@@ -50,6 +50,9 @@ pub(super) enum Skip {
     State(String),
     /// The pipeline is being made by the slow compiler thread (not a refusal).
     Compiling(String),
+    /// A compute dispatch that reads or writes memory a skipped program would have written
+    /// (`stale.rs`).
+    Stale(String),
 }
 
 /// Draws skipped, by reason.
@@ -832,7 +835,7 @@ impl<'g> VkBackend<'g> {
                     Skip::Pipeline(w) => (&mut self.stats.draw_skips.pipeline, w),
                     Skip::Memory(w) => (&mut self.stats.draw_skips.memory, w),
                     Skip::Target(w) => (&mut self.stats.draw_skips.target, w),
-                    Skip::State(w) => (&mut self.stats.draw_skips.state, w),
+                    Skip::State(w) | Skip::Stale(w) => (&mut self.stats.draw_skips.state, w),
                     Skip::Compiling(w) => (&mut self.stats.draw_skips.compiling, w),
                 };
                 *n += 1;
@@ -881,7 +884,9 @@ impl<'g> VkBackend<'g> {
                     }
                     Skip::Memory(w) => (&mut self.stats.mesh_skips.memory, w, Count::MeshMemory),
                     Skip::Target(w) => (&mut self.stats.mesh_skips.target, w, Count::MeshTarget),
-                    Skip::State(w) => (&mut self.stats.mesh_skips.state, w, Count::MeshState),
+                    Skip::State(w) | Skip::Stale(w) => {
+                        (&mut self.stats.mesh_skips.state, w, Count::MeshState)
+                    }
                     Skip::Compiling(w) => {
                         (&mut self.stats.mesh_skips.compiling, w, Count::MeshState)
                     }

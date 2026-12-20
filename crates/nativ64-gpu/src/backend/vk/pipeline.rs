@@ -1404,6 +1404,15 @@ impl<'g> Pipelines<'g> {
             .count()
     }
 
+    /// The serials of the pipelines the slow compiler has not finished.
+    pub fn pending_serials(&self) -> crate::fx::HashSet<u64> {
+        self.map
+            .iter()
+            .filter(|(_, e)| matches!(e.outcome, Outcome::Pending(_)))
+            .map(|(k, _)| k.0)
+            .collect()
+    }
+
     /// How many pipelines the slow compiler has not finished (tests).
     #[cfg(test)]
     pub fn pending(&self) -> usize {

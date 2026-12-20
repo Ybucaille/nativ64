@@ -60,6 +60,7 @@ pub(crate) mod skiptally;
 mod split;
 mod spool;
 mod staging;
+mod stale;
 pub(crate) mod subgroup;
 mod swapchain;
 mod tcache;

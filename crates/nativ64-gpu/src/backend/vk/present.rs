@@ -491,6 +491,10 @@ impl<'g> VkBackend<'g> {
         let remaps = crate::xmem::gpu_submission();
         self.draw.mem.drop_changed();
         self.frames += 1;
+        if !self.stale.is_empty() {
+            let pending = self.draw.pipelines.pending_serials();
+            self.stale.prune(|s| pending.contains(&s));
+        }
         self.draw.mem.end_frame();
         note_present_time(self.frames);
         note_timed_dump(self.frames);

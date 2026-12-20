@@ -406,6 +406,8 @@ pub struct VkBackend<'g> {
     pub(super) slow: Option<super::gputime::GpuTimes>,
     /// The pipelines skipped while compiling in the execute being replayed.
     pub(super) compiling: super::gputime::CompilingSkips,
+    /// Memory that skipped compute programs would have written (`stale.rs`).
+    pub(super) stale: super::stale::StaleChain,
     /// `NATIV64_OVERLAY=1`: the performance panel drawn on the swapchain at present.
     pub(super) overlay: Option<super::overlay::Overlay>,
     /// `NATIV64_DUMP_DRAWS`: the snapshots of the frame being recorded.
@@ -677,6 +679,7 @@ impl<'g> VkBackend<'g> {
             times: super::gputime::GpuTimes::from_env(gpu),
             slow: None,
             compiling: Default::default(),
+            stale: Default::default(),
             overlay: super::overlay::enabled().then(|| {
                 let mut o = super::overlay::Overlay::new();
                 o.attach_probe(gpu);
@@ -1860,6 +1863,7 @@ impl<'g> VkBackend<'g> {
                 ("memory", s.dispatch_skips.memory),
                 ("state", s.dispatch_skips.state),
                 ("compiling", s.dispatch_skips.compiling),
+                ("stale", s.dispatch_skips.stale),
             ]),
             s.indirect_sanitized,
             s.indirect_scratch_peak >> 10,
