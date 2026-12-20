@@ -713,51 +713,111 @@ fn module_hash(words: &[u32]) -> u64 {
     h
 }
 
-/// The module hashes whose helper blob is in the persistent cache, loaded from the sidecar
-/// file beside `pipelines.bin` (`<file>.helpers`, one u64 LE per line entry).
-fn helper_sidecar() -> &'static Mutex<(HashSet<u64>, Option<std::path::PathBuf>)> {
-    static S: std::sync::OnceLock<Mutex<(HashSet<u64>, Option<std::path::PathBuf>)>> =
-        std::sync::OnceLock::new();
+/// The sidecar of the cache file beside `pipelines.bin` (`<file>.helpers`, one u64 LE per
+/// entry): `persisted` holds the module hashes whose helper blob is in the cache file, read from
+/// the file at start and written back by `persist_sidecar`; `pending` those merged into the live
+/// cache since the last save. `generation` counts the replacements of the live cache handle: a
+/// merge is recorded only if the handle it merged into is still the live one. A hash reaches the
+/// file only after the cache file that holds its blob was written, so a crash leaves a sidecar
+/// that lists too little, never too much.
+struct Sidecar {
+    persisted: HashSet<u64>,
+    pending: HashSet<u64>,
+    file: Option<std::path::PathBuf>,
+    generation: u64,
+}
+
+fn helper_sidecar() -> &'static Mutex<Sidecar> {
+    static S: std::sync::OnceLock<Mutex<Sidecar>> = std::sync::OnceLock::new();
     S.get_or_init(|| {
         let file = super::pipecache::helper_module_file();
-        let mut set = HashSet::default();
+        let mut persisted = HashSet::default();
         if let Some(f) = &file {
             if let Ok(data) = std::fs::read(f) {
                 for c in data.as_chunks::<8>().0 {
-                    set.insert(u64::from_le_bytes(*c));
+                    persisted.insert(u64::from_le_bytes(*c));
                 }
             }
         }
-        Mutex::new((set, file))
+        Mutex::new(Sidecar {
+            persisted,
+            pending: HashSet::default(),
+            file,
+            generation: 0,
+        })
     })
 }
 
+/// Writes the sidecar file atomically: beside itself, renamed over.
+fn persist_sidecar(g: &mut Sidecar) {
+    let Some(f) = &g.file else { return };
+    let mut data = Vec::with_capacity(g.persisted.len() * 8);
+    for h in &g.persisted {
+        data.extend_from_slice(&h.to_le_bytes());
+    }
+    let tmp = f.with_extension(format!("helpers.{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, &data)
+        .and_then(|_| std::fs::rename(&tmp, f))
+        .is_err()
+    {
+        log_once("the helper module sidecar could not be written".into());
+    }
+}
+
 fn helper_cache_contains(hash: u64) -> bool {
+    let g = helper_sidecar().lock().unwrap_or_else(|e| e.into_inner());
+    g.persisted.contains(&hash) || g.pending.contains(&hash)
+}
+
+/// The generation of the live cache handle, to be compared around a merge and its record.
+fn helper_cache_generation() -> u64 {
     helper_sidecar()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .0
-        .contains(&hash)
+        .generation
 }
 
-fn helper_cache_record(hash: u64) {
+/// Records that the helper's blob of `hash` merged into the live cache of generation
+/// `generation`: a merge into a handle the swap replaced is not listed. The hash stays in
+/// memory until the save that writes the cache file holding the blob.
+fn helper_cache_record(hash: u64, generation: u64) {
     let mut g = helper_sidecar().lock().unwrap_or_else(|e| e.into_inner());
-    if !g.0.insert(hash) {
+    if g.generation != generation {
         return;
     }
-    if let Some(f) = &g.1 {
-        let mut data = Vec::with_capacity(g.0.len() * 8);
-        for h in &g.0 {
-            data.extend_from_slice(&h.to_le_bytes());
-        }
-        let tmp = f.with_extension(format!("helpers.{}.tmp", std::process::id()));
-        if std::fs::write(&tmp, &data)
-            .and_then(|_| std::fs::rename(&tmp, f))
-            .is_err()
-        {
-            log_once("the helper module sidecar could not be written".into());
-        }
+    g.pending.insert(hash);
+}
+
+/// Called by the pipeline cache after it wrote the cache file: the pending merges are in that
+/// file now, so they are listed in the sidecar file — after the cache file, never before.
+pub(crate) fn helper_sidecar_commit() {
+    let mut g = helper_sidecar().lock().unwrap_or_else(|e| e.into_inner());
+    if g.pending.is_empty() {
+        return;
     }
+    let pending = std::mem::take(&mut g.pending);
+    g.persisted.extend(pending);
+    persist_sidecar(&mut g);
+}
+
+/// Called when the live cache handle is replaced by a fresh one: nothing merged into the old
+/// handle is in the fresh one, so the sidecar is emptied (memory and file) here, before the
+/// fresh cache is ever written; a merge racing the swap is dropped by the generation check.
+pub(crate) fn helper_sidecar_restart() {
+    let mut g = helper_sidecar().lock().unwrap_or_else(|e| e.into_inner());
+    g.generation += 1;
+    g.persisted.clear();
+    g.pending.clear();
+    persist_sidecar(&mut g);
+}
+
+/// Called when the run starts without the cache file (absent, rejected or over the limit): the
+/// sidecar is not trusted, it is emptied.
+pub(crate) fn helper_sidecar_forget() {
+    let mut g = helper_sidecar().lock().unwrap_or_else(|e| e.into_inner());
+    g.persisted.clear();
+    g.pending.clear();
+    persist_sidecar(&mut g);
 }
 
 /// Jobs at least this many words are named when the driver starts on them: a compile that
@@ -884,10 +944,13 @@ fn compile_compute(
                     words.len(),
                     rss_kib >> 10
                 );
+                // the generation of the handle the blob merges into: a swap in between makes
+                // the record drop the hash
+                let generation = helper_cache_generation();
                 match stage.from_blob(&blob) {
                     Ok((p, hit)) => {
                         if hit {
-                            helper_cache_record(hash);
+                            helper_cache_record(hash, generation);
                         } else {
                             log_once("the helper's blob was not a verified cache hit".into());
                         }
@@ -3697,6 +3760,108 @@ mod size_tests {
 
 #[cfg(test)]
 mod tests {
+    /// The sidecar is a process-wide static: these tests install their own file into it, one at
+    /// a time.
+    static SIDECAR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn install_sidecar(file: &std::path::Path, hashes: &[u64]) {
+        let mut g = super::helper_sidecar()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        g.file = Some(file.to_path_buf());
+        g.persisted = hashes.iter().copied().collect();
+        g.pending.clear();
+        g.generation = 1;
+        super::persist_sidecar(&mut g);
+    }
+
+    fn sidecar_file_hashes(file: &std::path::Path) -> Vec<u64> {
+        let data = std::fs::read(file).unwrap();
+        let mut v: Vec<u64> = data
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| u64::from_le_bytes(*c))
+            .collect();
+        v.sort_unstable();
+        v
+    }
+
+    fn sidecar_dir(what: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("n64-sidecar-{what}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn a_replaced_live_cache_empties_the_sidecar_and_a_stale_merge_is_not_listed() {
+        let _s = SIDECAR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = sidecar_dir("restart");
+        let f = dir.join("pipelines.bin.helpers");
+        install_sidecar(&f, &[0x1111]);
+        assert!(super::helper_cache_contains(0x1111));
+        // a merge into the live handle is listed in memory only, until the save writes the file
+        super::helper_cache_record(0x2222, 1);
+        assert!(super::helper_cache_contains(0x2222));
+        assert_eq!(sidecar_file_hashes(&f), vec![0x1111]);
+        // the live cache is replaced: the sidecar is emptied at once, in memory and on disk
+        super::helper_sidecar_restart();
+        assert!(!super::helper_cache_contains(0x1111));
+        assert!(!super::helper_cache_contains(0x2222));
+        assert!(sidecar_file_hashes(&f).is_empty());
+        // a merge that went into the old handle is not listed; one into the fresh one is
+        super::helper_cache_record(0x3333, 1);
+        super::helper_cache_record(0x4444, 2);
+        assert!(!super::helper_cache_contains(0x3333));
+        assert!(super::helper_cache_contains(0x4444));
+        assert!(sidecar_file_hashes(&f).is_empty());
+        // the next save wrote the fresh cache: only now is the merged module listed
+        super::helper_sidecar_commit();
+        assert_eq!(sidecar_file_hashes(&f), vec![0x4444]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_run_that_started_without_the_cache_file_does_not_trust_the_sidecar() {
+        let _s = SIDECAR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = sidecar_dir("untrusted");
+        let f = dir.join("pipelines.bin.helpers");
+        install_sidecar(&f, &[0xaaaa, 0xbbbb]);
+        assert!(super::helper_cache_contains(0xaaaa));
+        // absent, rejected or over the limit at start: emptied
+        super::super::pipecache::PipelineCache::note_loaded(0);
+        assert!(!super::helper_cache_contains(0xaaaa));
+        assert!(!super::helper_cache_contains(0xbbbb));
+        assert!(sidecar_file_hashes(&f).is_empty());
+        // the file was loaded: trusted
+        install_sidecar(&f, &[0xcccc]);
+        super::super::pipecache::PipelineCache::note_loaded(2048);
+        assert!(super::helper_cache_contains(0xcccc));
+        assert_eq!(sidecar_file_hashes(&f), vec![0xcccc]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_sidecar_is_written_only_after_the_cache_file_that_holds_the_blob() {
+        let _s = SIDECAR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = sidecar_dir("order");
+        let f = dir.join("pipelines.bin.helpers");
+        install_sidecar(&f, &[0x1]);
+        // a crash between the merge and the save must leave the sidecar too little: the merge
+        // alone does not touch the file
+        super::helper_cache_record(0x2, 1);
+        assert_eq!(sidecar_file_hashes(&f), vec![0x1]);
+        // the save wrote the cache file: now the sidecar lists the merged module
+        super::helper_sidecar_commit();
+        assert_eq!(sidecar_file_hashes(&f), vec![0x1, 0x2]);
+        // a replacement empties the file before the fresh cache is written: a crash between
+        // the two writes leaves an empty sidecar, never a full one
+        super::helper_sidecar_restart();
+        assert!(sidecar_file_hashes(&f).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_long_graphics_pipeline_has_a_lane_of_its_own() {
         assert_eq!(super::lane(true, 477_367), 2);

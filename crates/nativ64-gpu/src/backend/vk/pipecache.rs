@@ -369,6 +369,9 @@ impl Shared {
                 Ok(fresh) => {
                     let old = std::mem::replace(&mut *lock(&self.handle), fresh);
                     lock(&self.retired).push(old);
+                    // nothing merged into the old handle is in the fresh one: the sidecar is
+                    // emptied here, before the fresh cache is ever written
+                    super::pipeline::helper_sidecar_restart();
                     eprintln!(
                         "nativ64-gpu: pipeline cache is {} MiB, over the {} MiB limit: switched to a fresh cache, the next save writes only the pipelines created from now on",
                         size >> 20,
@@ -408,6 +411,9 @@ impl Shared {
                 self.saved_size.store(size as u64, Ordering::Relaxed);
                 self.saved_ms
                     .store(self.epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
+                // the file was written: the helper blobs merged into this cache are in it,
+                // so the sidecar may list them now — after the cache file, never before
+                super::pipeline::helper_sidecar_commit();
                 eprintln!(
                     "nativ64-gpu: pipeline cache saved: {} KiB, {new} new pipelines, {} ms",
                     size >> 10,
@@ -524,6 +530,7 @@ impl PipelineCache {
             file.display(),
             loaded >> 10
         );
+        Self::note_loaded(loaded);
         let shared = Arc::new(Shared {
             device: device.clone(),
             handle: Mutex::new(handle),
@@ -555,6 +562,14 @@ impl PipelineCache {
 
     pub fn handle(&self) -> vk::PipelineCache {
         *lock(&self.shared.handle)
+    }
+
+    /// The sidecar is trusted only when the cache file was loaded; absent, rejected or over
+    /// the limit at start, the modules it lists are compiled by the helper again.
+    pub(crate) fn note_loaded(loaded: usize) {
+        if loaded == 0 {
+            super::pipeline::helper_sidecar_forget();
+        }
     }
 
     /// Counts a pipeline created with the cache.
