@@ -918,13 +918,16 @@ impl Default for Host {
 }
 
 /// Which wave64 compute programs run in the paired form. `Only` holds up to 8 hash
-/// prefixes, each packed as `(shift << 58) | value`, the value being the low
-/// `64 - shift` bits of the prefix.
+/// prefixes. Keep the shifts separate, as a full hash uses all 64 bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PairWaves {
     Off,
     All,
-    Only { n: u8, prefixes: [u64; 8] },
+    Only {
+        n: u8,
+        prefixes: [u64; 8],
+        shifts: [u8; 8],
+    },
 }
 
 impl PairWaves {
@@ -933,15 +936,11 @@ impl PairWaves {
         match self {
             PairWaves::Off => false,
             PairWaves::All => true,
-            PairWaves::Only { n, prefixes } => prefixes[..n as usize].iter().any(|&p| {
-                let shift = p >> 58;
-                let mask = if shift == 0 {
-                    u64::MAX
-                } else {
-                    (1u64 << (64 - shift)) - 1
-                };
-                (hash >> shift) == (p & mask)
-            }),
+            PairWaves::Only {
+                n,
+                prefixes,
+                shifts,
+            } => (0..n as usize).any(|i| hash >> shifts[i] == prefixes[i]),
         }
     }
 }
@@ -954,6 +953,7 @@ pub fn parse_pair_waves(value: &str) -> PairWaves {
         return PairWaves::All;
     }
     let mut prefixes = [0u64; 8];
+    let mut shifts = [0u8; 8];
     let mut n = 0usize;
     for part in value.split(',') {
         let t = part.trim();
@@ -962,14 +962,8 @@ pub fn parse_pair_waves(value: &str) -> PairWaves {
             continue;
         }
         if n < prefixes.len() {
-            let v = u64::from_str_radix(t, 16).unwrap_or(0);
-            let shift = 64 - 4 * digits as u64;
-            let mask = if shift == 0 {
-                u64::MAX
-            } else {
-                (1u64 << (64 - shift)) - 1
-            };
-            prefixes[n] = (shift << 58) | (v & mask);
+            prefixes[n] = u64::from_str_radix(t, 16).unwrap_or(0);
+            shifts[n] = 64 - 4 * digits as u8;
             n += 1;
         }
     }
@@ -979,6 +973,7 @@ pub fn parse_pair_waves(value: &str) -> PairWaves {
         PairWaves::Only {
             n: n as u8,
             prefixes,
+            shifts,
         }
     }
 }
@@ -3555,6 +3550,20 @@ impl Tr<'_> {
 #[cfg(test)]
 mod pair_waves_tests {
     use super::*;
+
+    #[test]
+    fn pair_waves_preserves_high_bits_at_every_prefix_length() {
+        let hash = 0xf487_8819_ab94_8e0a_u64;
+        let hex = format!("{hash:016x}");
+        for digits in 8..=16 {
+            let list = parse_pair_waves(&hex[..digits]);
+            assert!(list.pairs(hash), "{digits} digits");
+            assert!(!list.pairs(hash ^ (1 << 63)));
+            let shift = 4 * (16 - digits);
+            assert!(!list.pairs(hash ^ (1 << shift)));
+            assert_eq!(list.pairs(hash ^ 1), digits < 16);
+        }
+    }
 
     #[test]
     fn pair_waves_values_parse() {
