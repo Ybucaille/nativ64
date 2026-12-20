@@ -8,8 +8,10 @@
 //! it, so a save briefly blocks pipeline creation), and
 //! again when the process leaves through `exit` or the cache is dropped. A run ended by `_exit`
 //! or a crash loses what was built since the last save. The driver's data is opaque, so no entry
-//! can be evicted: a cache grown past `MAX_BYTES` is not written and the previous file (under the
-//! limit) stays, so later runs still find what it held; a file over the limit is not loaded.
+//! can be evicted: a cache grown past `MAX_BYTES` is not written; instead the live cache is
+//! replaced by a fresh one that collects only the pipelines created from then on, and the next
+//! save writes that one (under the limit), so the file is never frozen; a file over the limit
+//! is not loaded.
 //! The size is asked of the driver before its data, so an oversized cache is never copied. The
 //! file is written beside itself and renamed over. The driver reads and writes the cache
 //! straight through a file-backed mapping of the file: the copy is page cache (reclaimable
@@ -119,6 +121,23 @@ fn quiet_enough(new: usize, since_last_new: Duration, since_save: Duration, size
     new > 0
         && (since_last_new >= SAVE_QUIET || since_save >= SAVE_PENDING)
         && since_save >= Duration::from_secs(size / SPACING_BYTES)
+}
+
+/// What a save does with a cache whose serialized size is `size` bytes under a `cap`: written
+/// as it is when it fits (at the cap too), or — over the cap — not written at all: the live
+/// cache is replaced by a fresh one, and the next save writes that one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SavePlan {
+    Write,
+    Restart,
+}
+
+fn save_plan(size: usize, cap: u64) -> SavePlan {
+    if size as u64 > cap {
+        SavePlan::Restart
+    } else {
+        SavePlan::Write
+    }
 }
 
 /// A read-only mapping of a file: the driver reads the cache straight from the page cache,
@@ -291,7 +310,12 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// What the saver thread and the owner share.
 struct Shared {
     device: Device,
-    handle: vk::PipelineCache,
+    /// The cache pipeline creations use. Replaced by a fresh one when the serialized data
+    /// grows past `MAX_BYTES` (no entry can be evicted from the driver's opaque data).
+    handle: Mutex<vk::PipelineCache>,
+    /// Caches replaced by a fresh one; destroyed when the `PipelineCache` is dropped (a cache
+    /// still in use by a creation must not be destroyed).
+    retired: Mutex<Vec<vk::PipelineCache>>,
     file: PathBuf,
     /// Pipelines created since the last save.
     new: AtomicUsize,
@@ -319,22 +343,48 @@ impl Shared {
             return;
         }
         let t0 = Instant::now();
+        let cache = *lock(&self.handle);
         let mut size = 0usize;
         // SAFETY: the cache lives until the saver is joined; it is not externally
         // synchronised, so creations may use it meanwhile. A null pointer asks the size only.
         let asked = unsafe {
             (self.device.fp_v1_0().get_pipeline_cache_data)(
                 self.device.handle(),
-                self.handle,
+                cache,
                 &mut size,
                 std::ptr::null_mut(),
             )
         };
+        if asked == vk::Result::SUCCESS && save_plan(size, MAX_BYTES) == SavePlan::Restart {
+            // Over the limit the cache is never written, so it would stay over the limit for
+            // ever and every later run would compile everything again. A `VkPipelineCache`
+            // cannot drop single entries, so the live cache is replaced by a fresh one that
+            // collects the pipelines created from now on; the next save writes it. Only the
+            // size of the old cache is asked of the driver, its 2 GiB are never copied.
+            // SAFETY: a valid device.
+            match unsafe {
+                self.device
+                    .create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)
+            } {
+                Ok(fresh) => {
+                    let old = std::mem::replace(&mut *lock(&self.handle), fresh);
+                    lock(&self.retired).push(old);
+                    eprintln!(
+                        "nativ64-gpu: pipeline cache is {} MiB, over the {} MiB limit: switched to a fresh cache, the next save writes only the pipelines created from now on",
+                        size >> 20,
+                        MAX_BYTES >> 20
+                    );
+                }
+                Err(e) => log_once(format!(
+                    "the pipeline cache over the limit is not replaced: vkCreatePipelineCache: {e}"
+                )),
+            }
+            return;
+        }
         let result = if asked != vk::Result::SUCCESS {
             Err(format!("vkGetPipelineCacheData: {asked}"))
         } else {
             let device = self.device.handle();
-            let cache = self.handle;
             write_capped_mapped(&self.file, size, MAX_BYTES, |ptr, len| {
                 let mut n = len;
                 // SAFETY: as above; the mapping is len bytes, readable and writable.
@@ -476,7 +526,8 @@ impl PipelineCache {
         );
         let shared = Arc::new(Shared {
             device: device.clone(),
-            handle,
+            handle: Mutex::new(handle),
+            retired: Mutex::new(Vec::new()),
             file,
             new: AtomicUsize::new(0),
             epoch: Instant::now(),
@@ -503,7 +554,7 @@ impl PipelineCache {
     }
 
     pub fn handle(&self) -> vk::PipelineCache {
-        self.shared.handle
+        *lock(&self.shared.handle)
     }
 
     /// Counts a pipeline created with the cache.
@@ -546,9 +597,11 @@ impl Drop for PipelineCache {
         }
         // SAFETY: the saver is gone and the owner drops this before its device.
         unsafe {
-            self.shared
-                .device
-                .destroy_pipeline_cache(self.shared.handle, None)
+            let device = &self.shared.device;
+            device.destroy_pipeline_cache(*lock(&self.shared.handle), None);
+            for h in lock(&self.shared.retired).drain(..) {
+                device.destroy_pipeline_cache(h, None);
+            }
         };
     }
 }
@@ -691,6 +744,49 @@ mod tests {
             1,
             "no temporary file is left behind"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_save_plan_writes_under_and_at_the_limit_and_restarts_over_it() {
+        assert_eq!(save_plan(0, MAX_BYTES), SavePlan::Write);
+        assert_eq!(save_plan(1, MAX_BYTES), SavePlan::Write);
+        assert_eq!(save_plan(MAX_BYTES as usize, MAX_BYTES), SavePlan::Write);
+        assert_eq!(
+            save_plan(MAX_BYTES as usize + 1, MAX_BYTES),
+            SavePlan::Restart
+        );
+    }
+
+    #[test]
+    fn a_write_under_or_at_the_limit_replaces_the_file_and_a_failed_one_keeps_it() {
+        let dir = dir("plan");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("pipelines.bin");
+        std::fs::write(&file, [1u8; 8]).unwrap();
+        let fill = |b: u8| {
+            move |ptr: *mut u8, len: usize| -> Result<usize, String> {
+                // SAFETY: the mapping is len bytes in the test too.
+                unsafe { std::ptr::write_bytes(ptr, b, len) };
+                Ok(len)
+            }
+        };
+        // under the limit
+        assert_eq!(write_capped_mapped(&file, 4, 8, fill(2)), Ok(Some(4)));
+        assert_eq!(std::fs::read(&file).unwrap(), [2u8; 4]);
+        // at the limit
+        assert_eq!(write_capped_mapped(&file, 8, 8, fill(3)), Ok(Some(8)));
+        assert_eq!(std::fs::read(&file).unwrap(), [3u8; 8]);
+        // over the limit: not written, the previous file stays
+        assert_eq!(write_capped_mapped(&file, 9, 8, fill(4)), Ok(None));
+        assert_eq!(std::fs::read(&file).unwrap(), [3u8; 8]);
+        // a failed write keeps the previous file, no temporary is left
+        assert_eq!(
+            write_capped_mapped(&file, 4, 8, |_, _| Err("disk full".into())),
+            Err("disk full".into())
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), [3u8; 8]);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
