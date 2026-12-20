@@ -355,16 +355,47 @@ impl Stamps {
 #[derive(Default)]
 struct Seen {
     last: std::collections::HashMap<u64, Vec<u8>>,
+    /// The granule addresses worth a copy: those the capture holds more than once. None keeps
+    /// every one. A capture of all the memory of a title is gigabytes of granules that appear
+    /// once: a copy of each would double the memory the replay takes.
+    repeated: Option<std::collections::HashSet<u64>>,
+    /// The memory is as `reserve` made it (zero): the first repetition only.
+    fresh: bool,
 }
 
 impl Seen {
+    /// A `Seen` for `reader`'s capture: copies only the granules that come again.
+    fn for_capture(reader: &CaptureReader, fresh: bool) -> Seen {
+        let mut once = std::collections::HashSet::new();
+        let mut repeated = std::collections::HashSet::new();
+        for id in 0..reader.granule_count() {
+            if let Some((addr, _)) = reader.granule_at(id) {
+                if !once.insert(addr) {
+                    repeated.insert(addr);
+                }
+            }
+        }
+        Seen {
+            last: Default::default(),
+            repeated: Some(repeated),
+            fresh,
+        }
+    }
+
     /// Writes `g` into memory: all of it the first time, afterwards the bytes that differ from
     /// the previous capture of the granule. Returns the number of bytes written.
     fn write(&mut self, g: &Granule) -> usize {
         let Some(prev) = self.last.get_mut(&g.addr) else {
-            write_granule(g);
-            self.last.insert(g.addr, g.data.clone());
-            return GRANULE;
+            // fresh memory is zero already: a granule of zeros needs no write (nor the
+            // pages it would make resident)
+            let zero = self.fresh && g.data.iter().all(|&b| b == 0);
+            if !zero {
+                write_granule(g);
+            }
+            if self.repeated.as_ref().is_none_or(|r| r.contains(&g.addr)) {
+                self.last.insert(g.addr, g.data.clone());
+            }
+            return if zero { 0 } else { GRANULE };
         };
         let base = g.addr as usize;
         let mut n = 0;
@@ -591,7 +622,7 @@ pub fn replay(
         .unwrap_or_default();
     let mut report = Report::default();
     for rep in 0..opts.repeat {
-        let mut seen = Seen::default();
+        let mut seen = Seen::for_capture(reader, rep == 0);
         if let Some(passes) = &selection {
             b.select_replay_passes(passes);
         }
