@@ -150,6 +150,8 @@ type Key = (u64, bool, Vec<u32>, u32);
 struct Slow {
     /// The worker holds a helper budget permit for it, not an in-process one.
     helper_slot: bool,
+    /// A dispatch of the title waits for it (`Pipelines::urge`): taken before the others.
+    urgent: bool,
     key: Key,
     work: Work,
     layout: vk::PipelineLayout,
@@ -229,6 +231,12 @@ pub fn queued() -> (usize, usize) {
 #[cfg(test)]
 type CompileGate = Arc<(Mutex<bool>, Condvar)>;
 
+/// The queued job a compile thread takes next, from each one's `(urgent, words)`: an urgent
+/// one first (a dispatch waits for it), the smallest module among equals.
+fn next_job(jobs: &[(bool, usize)]) -> Option<usize> {
+    (0..jobs.len()).min_by_key(|&i| (!jobs[i].0, jobs[i].1))
+}
+
 struct Worker {
     queue: Arc<Queue>,
     done: Receiver<Done>,
@@ -273,7 +281,9 @@ impl Worker {
                                 if g.1 || halt.load(Ordering::Acquire) {
                                     return;
                                 }
-                                let at = (0..g.0.len()).min_by_key(|&i| g.0[i].work.size());
+                                let plan: Vec<(bool, usize)> =
+                                    g.0.iter().map(|j| (j.urgent, j.work.size())).collect();
+                                let at = next_job(&plan);
                                 if let Some(at) = at {
                                     let job = g.0.swap_remove(at);
                                     QUEUED[0].fetch_sub(1, Ordering::Relaxed);
@@ -360,6 +370,17 @@ impl Worker {
             #[cfg(test)]
             gate,
         })
+    }
+
+    /// Marks every queued job of the pipeline `serial` urgent; whether one was found.
+    fn urge(&self, serial: u64) -> bool {
+        let mut g = self.queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut found = false;
+        for j in g.0.iter_mut().filter(|j| j.key.0 == serial) {
+            j.urgent = true;
+            found = true;
+        }
+        found
     }
 
     /// Queues a job; false when no thread is left to take it. Never blocks: a giant module
@@ -1086,6 +1107,31 @@ impl<'g> Pipelines<'g> {
         self.waited += t0.elapsed().as_millis();
     }
 
+    /// Moves the queued compile of the pipeline `serial` to the front of every queue.
+    pub fn urge(&self, serial: u64) -> bool {
+        let mut found = false;
+        for w in self.worker.iter().flatten() {
+            found |= w.urge(serial);
+        }
+        found
+    }
+
+    /// Waits until `deadline` for the compute pipeline of `pd` (as `get` keys it) to be built;
+    /// whether it is. The title's hang watchdog forgives this wait.
+    pub fn wait_built(&mut self, pd: &PipelineData, deadline: Instant) -> bool {
+        let key = (pd.serial, false, Vec::new(), self.gpu.subgroups.size);
+        let _busy = nativ64::stall::busy();
+        loop {
+            match self.map.get(&key).map(|e| &e.outcome) {
+                Some(Outcome::Built(_)) => return true,
+                Some(Outcome::Pending(_)) if Instant::now() < deadline => {}
+                _ => return false,
+            }
+            std::thread::sleep(Duration::from_millis(1));
+            self.drain();
+        }
+    }
+
     /// The outcome of a build; a deferred compute module goes to the worker.
     fn settle(
         &mut self,
@@ -1132,6 +1178,7 @@ impl<'g> Pipelines<'g> {
                 }
                 let job = Slow {
                     helper_slot: false,
+                    urgent: false,
                     key: key.clone(),
                     work,
                     layout: vk::PipelineLayout::null(),
@@ -1175,6 +1222,7 @@ impl<'g> Pipelines<'g> {
                 }
                 let job = Slow {
                     helper_slot: false,
+                    urgent: false,
                     key: key.clone(),
                     work,
                     layout: b.layouts.layout,
@@ -3236,6 +3284,7 @@ fn build_compute(
     }
     let job = Slow {
         helper_slot: false,
+        urgent: false,
         key: (pd.serial, false, Vec::new(), 0),
         work,
         layout: built.layouts.layout,
@@ -4034,6 +4083,16 @@ mod tests {
         crate::backend::vk::bindless::Bindless::new(gpu).expect("the bindless layout")
     }
 
+    /// An urgent job is taken before a smaller plain one, the smallest among the urgent ones.
+    #[test]
+    fn next_job_takes_the_urgent_first_then_the_smallest() {
+        use super::next_job;
+        assert_eq!(next_job(&[]), None);
+        assert_eq!(next_job(&[(false, 10), (true, 900)]), Some(1));
+        assert_eq!(next_job(&[(false, 10), (true, 900), (true, 500)]), Some(2));
+        assert_eq!(next_job(&[(false, 30), (false, 10), (false, 20)]), Some(1));
+    }
+
     fn compute_job(
         gpu: &super::Gpu,
         layout: vk::PipelineLayout,
@@ -4042,6 +4101,7 @@ mod tests {
     ) -> Slow {
         Slow {
             helper_slot: false,
+            urgent: false,
             key,
             work: Work::Compute {
                 words,

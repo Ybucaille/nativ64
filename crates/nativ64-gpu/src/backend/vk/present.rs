@@ -495,6 +495,13 @@ impl<'g> VkBackend<'g> {
             let pending = self.draw.pipelines.pending_serials();
             self.stale.prune(|s| pending.contains(&s));
         }
+        let waits = self.writer_wait.new_frame();
+        if waits.waits > 0 {
+            eprintln!(
+                "nativ64-gpu: writer waits at frame {}: {} waits, {} ran, {} gave up, {} ms",
+                self.frames, waits.waits, waits.ran, waits.gave_up, waits.ms
+            );
+        }
         self.draw.mem.end_frame();
         note_present_time(self.frames);
         note_timed_dump(self.frames);

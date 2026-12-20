@@ -68,6 +68,7 @@ mod tex_plan;
 mod textures;
 mod twin;
 mod watch;
+mod writerwait;
 
 use crate::fx::HashSet;
 use ash::vk;

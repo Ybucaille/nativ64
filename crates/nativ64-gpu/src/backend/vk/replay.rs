@@ -408,6 +408,8 @@ pub struct VkBackend<'g> {
     pub(super) compiling: super::gputime::CompilingSkips,
     /// Memory that skipped compute programs would have written (`stale.rs`).
     pub(super) stale: super::stale::StaleChain,
+    /// The time this frame may still spend waiting for compiling writers (`writerwait.rs`).
+    pub(super) writer_wait: super::writerwait::Budget,
     /// `NATIV64_OVERLAY=1`: the performance panel drawn on the swapchain at present.
     pub(super) overlay: Option<super::overlay::Overlay>,
     /// `NATIV64_DUMP_DRAWS`: the snapshots of the frame being recorded.
@@ -680,6 +682,7 @@ impl<'g> VkBackend<'g> {
             slow: None,
             compiling: Default::default(),
             stale: Default::default(),
+            writer_wait: Default::default(),
             overlay: super::overlay::enabled().then(|| {
                 let mut o = super::overlay::Overlay::new();
                 o.attach_probe(gpu);

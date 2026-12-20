@@ -146,15 +146,39 @@ impl VkBackend<'_> {
             return Err(Skip::State("no bindless descriptor set".into()));
         };
         let set = bl.set;
-        let built = match draw.pipelines.get(bl, &mut draw.samplers, pd, false, &[]) {
-            Outcome::Built(b) => b.clone(),
-            Outcome::Pending(_) => {
-                self.stale_start(pd);
-                return Err(Skip::Compiling(
-                    "the pipeline is still being compiled".into(),
-                ));
-            }
+        let mut pending = match draw.pipelines.get(bl, &mut draw.samplers, pd, false, &[]) {
+            Outcome::Built(b) => Some(b.clone()),
+            Outcome::Pending(_) => None,
             Outcome::Failed(w) => return Err(Skip::Pipeline(w.clone())),
+        };
+        if pending.is_none() {
+            // A program that writes persistent state is waited for, within the frame's
+            // budget (`writerwait.rs`); the rest, and what the budget cannot cover, is skipped.
+            if self.writer_wait.on() && !self.stale_writes(pd).is_empty() {
+                self.draw.pipelines.urge(pd.serial);
+                let left = self.writer_wait.remaining();
+                if !left.is_zero() {
+                    let t0 = std::time::Instant::now();
+                    let ok = self.draw.pipelines.wait_built(pd, t0 + left);
+                    self.writer_wait.charge(t0.elapsed(), ok);
+                    if ok {
+                        let draw = &mut self.draw;
+                        if let Some(Some(bl)) = draw.bindless.as_mut() {
+                            if let Outcome::Built(b) =
+                                draw.pipelines.get(bl, &mut draw.samplers, pd, false, &[])
+                            {
+                                pending = Some(b.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let Some(built) = pending else {
+            self.stale_start(pd);
+            return Err(Skip::Compiling(
+                "the pipeline is still being compiled".into(),
+            ));
         };
         if !self.stale.is_empty() {
             self.stale_check(pd)?;
