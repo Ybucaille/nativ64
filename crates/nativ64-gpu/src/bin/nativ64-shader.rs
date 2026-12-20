@@ -935,6 +935,7 @@ fn synthetic_exporter(ps: &shader::ParsedShader) -> Result<shader::ParsedShader,
         outputs,
     });
     Ok(shader::ParsedShader {
+        hash: 0,
         kind: ProgramKind::Vertex,
         program_version: ps.program_version,
         dxil_version: ps.dxil_version,
@@ -1060,7 +1061,11 @@ fn paired_refusal(args: &[String]) -> Option<&'static str> {
 /// The default host, with the paired form of wave64 compute when `--paired` asks for it.
 fn host(paired: bool) -> shader::spirv::Host {
     shader::spirv::Host {
-        paired_waves: paired,
+        paired_waves: if paired {
+            shader::spirv::PairWaves::All
+        } else {
+            shader::spirv::PairWaves::Off
+        },
         typed_store_cas: shader::spirv::emit::typed_store_cas_env(),
         ..Default::default()
     }
@@ -1567,6 +1572,7 @@ mod linked_stats_tests {
                 }),
             };
             let ps = shader::ParsedShader {
+                hash: 0,
                 kind: ProgramKind::Pixel,
                 program_version: (6, 0),
                 dxil_version: 0,

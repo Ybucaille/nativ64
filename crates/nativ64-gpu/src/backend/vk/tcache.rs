@@ -873,6 +873,32 @@ pub(super) fn translate_pair(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shader::spirv::PairWaves;
+
+    #[test]
+    fn stage_key_tells_the_pairwave_cases_apart() {
+        let blob = b"blob";
+        let off = stage_key(blob, 32, Host::default());
+        let all = stage_key(
+            blob,
+            32,
+            Host {
+                paired_waves: PairWaves::All,
+                ..Default::default()
+            },
+        );
+        let list = stage_key(
+            blob,
+            32,
+            Host {
+                paired_waves: crate::shader::spirv::emit::parse_pair_waves("f48788199a,0123abcd"),
+                ..Default::default()
+            },
+        );
+        assert_ne!(off, all);
+        assert_ne!(off, list);
+        assert_ne!(all, list);
+    }
 
     fn tr(seed: u32) -> Translated {
         Translated {

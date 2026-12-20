@@ -888,8 +888,9 @@ pub struct Host {
     pub branchless_below_words: usize,
     /// A wave64 compute program the other paths refuse on 32-lane subgroups may run in
     /// the paired form (`structure::pair_waves`): `NATIV64_PAIRWAVE=1` on a device that
-    /// can require full subgroups of 32. Off by default.
-    pub paired_waves: bool,
+    /// can require full subgroups of 32, or `NATIV64_PAIRWAVE=<hash>,...` to pair only
+    /// those programs. Off by default.
+    pub paired_waves: PairWaves,
     /// The device can require compute subgroups of 64. A wave64 program with a rank in a
     /// mask is then retranslated as native 64 by the pipeline, so it is not paired.
     pub full_waves_64: bool,
@@ -910,16 +911,86 @@ impl Default for Host {
             integer_dot: true,
             branched_loads: BRANCHED_LOADS,
             branchless_below_words: BRANCHLESS_BELOW_WORDS,
-            paired_waves: false,
+            paired_waves: PairWaves::Off,
             full_waves_64: false,
         }
     }
 }
 
-/// `NATIV64_PAIRWAVE=1` (read once): `Host::paired_waves` for the run.
-pub fn paired_waves_env() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("NATIV64_PAIRWAVE").as_deref() == Ok("1"))
+/// Which wave64 compute programs run in the paired form. `Only` holds up to 8 hash
+/// prefixes, each packed as `(shift << 58) | value`, the value being the low
+/// `64 - shift` bits of the prefix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PairWaves {
+    Off,
+    All,
+    Only { n: u8, prefixes: [u64; 8] },
+}
+
+impl PairWaves {
+    /// Whether the program with this blob hash is paired.
+    pub fn pairs(self, hash: u64) -> bool {
+        match self {
+            PairWaves::Off => false,
+            PairWaves::All => true,
+            PairWaves::Only { n, prefixes } => prefixes[..n as usize].iter().any(|&p| {
+                let shift = p >> 58;
+                let mask = if shift == 0 {
+                    u64::MAX
+                } else {
+                    (1u64 << (64 - shift)) - 1
+                };
+                (hash >> shift) == (p & mask)
+            }),
+        }
+    }
+}
+
+/// Parses the value of `NATIV64_PAIRWAVE`: `1` pairs every program, a comma-separated
+/// list of hex prefixes (8 to 16 digits of the program's 64-bit blob hash) pairs only
+/// the matching programs, anything else pairs none.
+pub fn parse_pair_waves(value: &str) -> PairWaves {
+    if value == "1" {
+        return PairWaves::All;
+    }
+    let mut prefixes = [0u64; 8];
+    let mut n = 0usize;
+    for part in value.split(',') {
+        let t = part.trim();
+        let digits = t.len();
+        if !(8..=16).contains(&digits) || !t.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        if n < prefixes.len() {
+            let v = u64::from_str_radix(t, 16).unwrap_or(0);
+            let shift = 64 - 4 * digits as u64;
+            let mask = if shift == 0 {
+                u64::MAX
+            } else {
+                (1u64 << (64 - shift)) - 1
+            };
+            prefixes[n] = (shift << 58) | (v & mask);
+            n += 1;
+        }
+    }
+    if n == 0 {
+        PairWaves::Off
+    } else {
+        PairWaves::Only {
+            n: n as u8,
+            prefixes,
+        }
+    }
+}
+
+/// `NATIV64_PAIRWAVE` (read once): `Host::paired_waves` for the run.
+pub fn pair_waves_env() -> PairWaves {
+    static ON: std::sync::OnceLock<PairWaves> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("NATIV64_PAIRWAVE")
+            .map(|v| parse_pair_waves(&v))
+            .unwrap_or(PairWaves::Off)
+    })
 }
 
 /// `NATIV64_MESH_ALLOC_COUNTS=1` (read once): `Host::mesh_alloc_counts` for the run.
@@ -3478,6 +3549,31 @@ impl Tr<'_> {
                 Ok(())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod pair_waves_tests {
+    use super::*;
+
+    #[test]
+    fn pair_waves_values_parse() {
+        assert_eq!(parse_pair_waves("1"), PairWaves::All);
+        assert_eq!(parse_pair_waves(""), PairWaves::Off);
+        assert_eq!(parse_pair_waves("0"), PairWaves::Off);
+        assert_eq!(parse_pair_waves("zz"), PairWaves::Off);
+        assert_eq!(parse_pair_waves("f4878"), PairWaves::Off); // too short
+        let list = parse_pair_waves("f48788199a, 0123abcd,nothex");
+        assert!(matches!(list, PairWaves::Only { n: 2, .. }));
+        assert!(list.pairs(0xf487_8819_9a00_0000));
+        assert!(list.pairs(0x0123_abcd_ffff_ffff));
+        assert!(!list.pairs(0xf487_8819_9b00_0000));
+        assert!(!list.pairs(0x0123_abce_0000_0000));
+        assert!(!PairWaves::Off.pairs(0xf487_8819_9a00_0000));
+        assert!(PairWaves::All.pairs(0));
+        let full = parse_pair_waves("0123456789abcdef");
+        assert!(full.pairs(0x0123_4567_89ab_cdef));
+        assert!(!full.pairs(0x0123_4567_89ab_cdee));
     }
 }
 

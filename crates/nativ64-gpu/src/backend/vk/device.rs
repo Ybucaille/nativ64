@@ -412,22 +412,24 @@ impl Gpu {
         }
     }
 
-    /// `NATIV64_PAIRWAVE=1` on a device that can run the paired form (`Subgroups::can_pair`):
-    /// it is never emitted otherwise.
-    fn paired_waves(&self) -> bool {
-        if !crate::shader::spirv::emit::paired_waves_env() {
-            return false;
+    /// `NATIV64_PAIRWAVE` (to `1` or a hash list) on a device that can run the paired
+    /// form (`Subgroups::can_pair`): off otherwise. Which programs are paired is
+    /// decided per program in `io::translate_stage_on`.
+    fn paired_waves(&self) -> crate::shader::spirv::PairWaves {
+        let asked = crate::shader::spirv::emit::pair_waves_env();
+        if matches!(asked, crate::shader::spirv::PairWaves::Off) {
+            return asked;
         }
-        let able = self.subgroups.can_pair();
-        if !able {
+        if !self.subgroups.can_pair() {
             static TOLD: std::sync::Once = std::sync::Once::new();
             TOLD.call_once(|| {
                 eprintln!(
                     "nativ64-gpu: NATIV64_PAIRWAVE ignored: it needs compute subgroups of 32 by default that can be required full"
                 );
             });
+            return crate::shader::spirv::PairWaves::Off;
         }
-        able
+        asked
     }
 
     /// Keeps the pipelines built on this device in the run's cache file

@@ -1580,7 +1580,7 @@ fn translate_stage_blend_on(
     let func = ir::build(&code, gfx10::ENTRY, rec.wave32(), &regs).map_err(StageError::Ir)?;
     let (func, mut st) =
         structure::structure_stage(func, &rec.data).map_err(StageError::Structure)?;
-    let paired = host.paired_waves
+    let paired = host.paired_waves.pairs(p.hash)
         && !(host.full_waves_64 && native_wave64_takes(&func, &st, subgroup_size, rec));
     prepare_stage_wave(&func, &mut st, subgroup_size, rec, paired).map_err(StageError::Spirv)?;
     spirv::translate_io(&func, &st, &io, host).map_err(StageError::Spirv)

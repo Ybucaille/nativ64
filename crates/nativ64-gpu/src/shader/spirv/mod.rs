@@ -14,7 +14,7 @@ pub mod indirect;
 pub mod rect;
 
 pub use alu::Unsupported;
-pub use emit::{translate, translate_io, ComputeDerivatives, Host, Probe, SpirvError};
+pub use emit::{translate, translate_io, ComputeDerivatives, Host, PairWaves, Probe, SpirvError};
 
 #[cfg(test)]
 mod gpu;

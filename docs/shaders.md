@@ -1789,6 +1789,12 @@ encodings, cmpx EXEC, modifiers, inline/literal inputs, zeros, infinities and su
   report: programs translated, first error per program grouped by message.
 - **Runtime check**: `NATIV64_SHADER_VALIDATE=1` runs `spirv-val` on each new module and
   prints the error with the program's hash.
+- **Paired wave64 compute**: on a device whose compute subgroups are 32 and can be required
+  full, `NATIV64_PAIRWAVE=1` retranslates every wave64 compute program the other paths refuse
+  in the paired form (two 32-lane subgroups per wave); `NATIV64_PAIRWAVE=<h1>,<h2>,...`
+  pairs only the listed programs, each hash given as a prefix of 8 to 16 hex digits of the
+  program's 64-bit blob hash (`{:016x}` in the logs), every other program behaving as
+  without the variable. Unset: off. The translation cache key tells the three cases apart.
 - **Cache**: `$XDG_CACHE_HOME/nativ64/shaders/<hash>.spv` (fallback `~/.cache`). Key = 64-bit
   FNV-1a hash (in-repo, no new crate) of {translator version, each stage blob, linking
   inputs: RT format classes, input layout}. The file starts with a header: magic, translator

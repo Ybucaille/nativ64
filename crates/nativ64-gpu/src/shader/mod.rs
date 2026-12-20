@@ -58,6 +58,8 @@ impl std::error::Error for ShaderError {}
 /// A parsed shader blob.
 #[derive(Debug)]
 pub struct ParsedShader {
+    /// 64-bit FNV-1a of the whole blob this was parsed from.
+    pub hash: u64,
     pub kind: ProgramKind,
     pub program_version: (u8, u8),
     pub dxil_version: u32,
@@ -93,6 +95,7 @@ pub fn parse(bytes: &[u8]) -> Result<ParsedShader, ShaderError> {
     let c = Container::parse(bytes)?;
     if let (None, Some(accc)) = (c.part(b"DXIL"), c.part(b"ACCC")) {
         return Ok(ParsedShader {
+            hash: fnv1a64(bytes),
             kind: ProgramKind::Compute,
             program_version: (0, 0),
             dxil_version: 0,
@@ -123,6 +126,7 @@ pub fn parse(bytes: &[u8]) -> Result<ParsedShader, ShaderError> {
             "native program with a record for the stage",
         ))?;
     Ok(ParsedShader {
+        hash: fnv1a64(bytes),
         kind: dxil.kind,
         program_version: (dxil.major, dxil.minor),
         dxil_version: dxil.dxil_version,

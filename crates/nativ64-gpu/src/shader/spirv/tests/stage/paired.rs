@@ -1,4 +1,5 @@
 use super::*;
+use crate::shader::spirv::PairWaves;
 use crate::shader::structure::{pair_waves, LaneUse};
 
 /// A console wave per value of `v2`; lane `n` loops `(n & 63) / 8 + wave` more times than
@@ -73,7 +74,7 @@ fn paired(p: &ParsedShader) -> Result<Translated, String> {
     io::prepare_paired(&f, &mut s, 32, p.record().unwrap())
         .map_err(|(at, why)| format!("{why} (at +{at:#x})"))?;
     let host = crate::shader::spirv::Host {
-        paired_waves: true,
+        paired_waves: PairWaves::All,
         ..Default::default()
     };
     let io = io::stage_io(p, &[], None).unwrap();
@@ -236,7 +237,7 @@ fn gated(p: &ParsedShader) -> Translated {
         .unwrap_or_else(|e| panic!("{e}"));
     assert!(s.paired, "another path took the program");
     let host = crate::shader::spirv::Host {
-        paired_waves: true,
+        paired_waves: PairWaves::All,
         ..Default::default()
     };
     let io = io::stage_io(p, &[], None).unwrap();
@@ -660,7 +661,7 @@ fn paired_leaves_a_mask_rank_to_native_wave64() {
     let p = cs_blob(&lines, &CsSpec::new(4 << 1, [128, 1, 1]));
     let at = |size, full_waves_64| {
         let host = crate::shader::spirv::Host {
-            paired_waves: true,
+            paired_waves: PairWaves::All,
             full_waves_64,
             ..Default::default()
         };
