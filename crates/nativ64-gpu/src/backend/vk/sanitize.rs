@@ -350,11 +350,8 @@ impl<'g> Block<'g> {
                         vk::BufferUsageFlags::STORAGE_BUFFER
                             | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
                             | vk::BufferUsageFlags::INDIRECT_BUFFER
-                            | if cfg!(test) {
-                                vk::BufferUsageFlags::TRANSFER_SRC
-                            } else {
-                                vk::BufferUsageFlags::empty()
-                            },
+                            // the slow-submission timing copies the records back (`gputime.rs`)
+                            | vk::BufferUsageFlags::TRANSFER_SRC,
                     ),
                     None,
                 )

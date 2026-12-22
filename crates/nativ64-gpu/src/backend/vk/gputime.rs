@@ -472,6 +472,24 @@ impl GpuTimes {
             return;
         }
         self.stamp(d, cb, 1);
+        if self.armed {
+            // the records copied back are read by the host after the fence
+            let copied = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::HOST_READ)];
+            // SAFETY: `cb` is recording outside a rendering instance.
+            unsafe {
+                d.cmd_pipeline_barrier(
+                    cb,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::HOST,
+                    vk::DependencyFlags::empty(),
+                    &copied,
+                    &[],
+                    &[],
+                )
+            };
+        }
         if let Some(g) = self.gate.as_mut() {
             g.recorded();
         }
@@ -503,9 +521,24 @@ impl GpuTimes {
             if let (Some(n), Some((args, _, _))) = (indirect, self.args) {
                 // the sanitized first record (and the count word) copied back for `collect`
                 let slot = u64::from(i) * 16;
-                // SAFETY: `cb` is recording; the source buffers and `args` live until the
-                // submission is waited for, and `args` stays mapped until `destroy`.
+                // the barrier after the sanitizer covers the indirect read only: this one makes
+                // what it wrote (or the title's own writes of the records) visible to the copy
+                let written = [vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ)];
+                // SAFETY: `cb` is recording outside a rendering instance (`reads_back`); the
+                // source buffers have `TRANSFER_SRC` and, like `args`, live until the
+                // submission is waited for; `args` stays mapped until `destroy`.
                 unsafe {
+                    d.cmd_pipeline_barrier(
+                        cb,
+                        vk::PipelineStageFlags::ALL_COMMANDS,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::DependencyFlags::empty(),
+                        &written,
+                        &[],
+                        &[],
+                    );
                     d.cmd_copy_buffer(
                         cb,
                         n.buffer,
