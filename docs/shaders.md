@@ -2234,8 +2234,8 @@ it says otherwise.
    leaves its neighbors alone. A relaxed device-scope compare-exchange loop remains for
    10:10:10:2, for a 16-bit component at an odd address and for devices without that
    storage: title memory is on the other side of the bus, where each atomic is a round trip.
-   `NATIV64_TYPED_STORE_CAS=1` brings the loop back for every component below a dword, to
-   compare. Bounds and EXEC guard each write.
+   A run keeps the loop for every component below a dword: the plain stores brought no
+   measured gain on an RTX 2070. `NATIV64_TYPED_STORE_CAS=0` turns them on, to compare. Bounds and EXEC guard each write.
 - A vertex or mesh program declares its position invariant and forbids the contraction of its
   f32 sums and products. `NATIV64_FUSED_POSITION=1` drops both, to compare.
    Other format-store widths remain refused. `buffer_store_format_d16_xyzw` and

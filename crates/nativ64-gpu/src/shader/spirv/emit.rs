@@ -886,7 +886,7 @@ pub struct Host {
     /// (`NATIV64_MESH_ALLOC_COUNTS=1`, `emit::mesh`): the old path, kept for A/B runs.
     pub mesh_alloc_counts: bool,
     /// Force the old per-component CAS lowering of `buffer_store_format_xyzw`
-    /// (`NATIV64_TYPED_STORE_CAS=1`): the old path, kept for A/B runs.
+    /// (the default of a run; `NATIV64_TYPED_STORE_CAS=0` turns it off).
     pub typed_store_cas: bool,
     /// Let the host fuse and reorder position arithmetic as it likes
     /// (`NATIV64_FUSED_POSITION=1`): the old output, kept for A/B runs.
@@ -1010,11 +1010,11 @@ pub fn mesh_alloc_counts_env() -> bool {
     *ON.get_or_init(|| std::env::var("NATIV64_MESH_ALLOC_COUNTS").as_deref() == Ok("1"))
 }
 
-/// `NATIV64_TYPED_STORE_CAS=1` (read once): `Host::typed_store_cas` for the run, the old
-/// per-component CAS path for `buffer_store_format_xyzw`.
+/// `Host::typed_store_cas` for the run (read once): the per-component CAS path for
+/// `buffer_store_format_xyzw`, unless `NATIV64_TYPED_STORE_CAS=0` asks for plain stores.
 pub fn typed_store_cas_env() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("NATIV64_TYPED_STORE_CAS").as_deref() == Ok("1"))
+    *ON.get_or_init(|| std::env::var("NATIV64_TYPED_STORE_CAS").as_deref() != Ok("0"))
 }
 
 /// `NATIV64_FUSED_POSITION=1` (read once): `Host::fused_positions` for the run.
