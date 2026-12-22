@@ -150,7 +150,8 @@ type Key = (u64, bool, Vec<u32>, u32);
 struct Slow {
     /// The worker holds a helper budget permit for it, not an in-process one.
     helper_slot: bool,
-    /// A dispatch of the title waits for it (`Pipelines::urge`): taken before the others.
+    /// A dispatch of the title waits for it, or it draws a pass over a whole image
+    /// (`Pipelines::urge`): taken before the others.
     urgent: bool,
     key: Key,
     work: Work,
@@ -1066,6 +1067,9 @@ pub struct Pipelines<'g> {
     /// by `get` since the last `prefetch` started.
     budget: Option<Duration>,
     spent: Duration,
+    /// Test-only: the serials `urge` was called with.
+    #[cfg(test)]
+    pub(super) urged: std::cell::RefCell<Vec<u64>>,
 }
 
 impl<'g> Pipelines<'g> {
@@ -1090,6 +1094,8 @@ impl<'g> Pipelines<'g> {
             evicted: HashSet::default(),
             resident_words: 0,
             resident_count: 0,
+            #[cfg(test)]
+            urged: std::cell::RefCell::default(),
             known_empty_at: None,
             // `NATIV64_ASYNC_COMPILE=0` compiles everything on the replay thread: nothing
             // is deferred, whatever the translation time
@@ -1192,6 +1198,8 @@ impl<'g> Pipelines<'g> {
 
     /// Moves the queued compile of the pipeline `serial` to the front of every queue.
     pub fn urge(&self, serial: u64) -> bool {
+        #[cfg(test)]
+        self.urged.borrow_mut().push(serial);
         let mut found = false;
         for w in self.worker.iter().flatten() {
             found |= w.urge(serial);

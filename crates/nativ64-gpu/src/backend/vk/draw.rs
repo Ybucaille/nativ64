@@ -579,6 +579,25 @@ pub(super) const QUADS: u32 = 19;
 /// The rectangle list: three corners per rectangle, the fourth made by a geometry stage.
 const RECTANGLES: u32 = 17;
 
+/// Whether `c` draws no more than a rectangle, once: how a title runs a pass over a whole
+/// image (tone mapping, the copy to the displayed image). Without the pipeline of such a pass
+/// everything drawn before it is lost, while a skipped object only lacks itself: its compile
+/// goes before theirs.
+fn covers_a_target(c: &Command) -> bool {
+    let (count, instances) = match *c {
+        Command::Draw {
+            vertices,
+            instances,
+            ..
+        } => (vertices, instances),
+        Command::DrawIndexed {
+            indices, instances, ..
+        } => (indices, instances),
+        _ => return false,
+    };
+    (3..=6).contains(&count) && instances == 1
+}
+
 /// The area a rendering instance covers once `next` joins the attachments covering `area`: all
 /// of them must hold it (a depth buffer smaller than the colour target faults the GPU).
 fn shared_extent(area: Option<(u32, u32)>, next: (u32, u32)) -> (u32, u32) {
@@ -984,6 +1003,9 @@ impl<'g> VkBackend<'g> {
         let built = match draw.pipelines.get(bl, &mut draw.samplers, pd, rects, over) {
             Outcome::Built(b) => b.clone(),
             Outcome::Pending(_) => {
+                if indirect.is_none() && covers_a_target(c) {
+                    draw.pipelines.urge(pd.serial);
+                }
                 return skip(Skip::Compiling(
                     "the pipeline is still being compiled".into(),
                 ));
@@ -2138,6 +2160,50 @@ pub(super) mod tests {
         assert_eq!(b.draw.pipelines.pending(), 0);
         let r = b.read_back(target).unwrap();
         assert_eq!(pixel(&r, 8, 4), [255, 0, 0, 255]);
+    }
+
+    /// The compile of a pass over a whole image goes before those of the objects.
+    #[test]
+    fn a_skipped_pass_over_an_image_is_compiled_before_the_objects() {
+        use super::super::pipeline::{hold_compile_budget, TEST_ASYNC_WORDS};
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        TEST_ASYNC_WORDS.with(|c| c.set(0));
+        let mut b = VkBackend::new(&g);
+        TEST_ASYNC_WORDS.with(|c| c.set(usize::MAX));
+        let handle = rtv(texture(16, 8, 28, 1));
+        let verts = title_memory(&floats(&QUAD));
+        let (object, pass) = (quad_pipeline(), quad_pipeline());
+        // nothing is built while this is held
+        let permit = hold_compile_budget();
+        let mut objects = quad_list(object, handle, verts, 19);
+        objects.push(draw(400));
+        let mut over = quad_list(pass, handle, verts, 19);
+        over.push(draw(4));
+        b.execute(&[objects, over]);
+        // SAFETY: both are live pipeline objects of ours.
+        let serial = |p| unsafe { pipeline_data(p) }.unwrap().serial;
+        assert_eq!(b.stats.drawn, 0, "{:?}", b.stats);
+        assert_eq!(*b.draw.pipelines.urged.borrow(), [serial(pass)]);
+        drop(permit);
+    }
+
+    #[test]
+    fn only_a_single_rectangle_covers_a_target() {
+        let indexed = |indices, instances| Command::DrawIndexed {
+            indices,
+            instances,
+            first_index: 0,
+            base_vertex: 0,
+            first_instance: 0,
+        };
+        for n in [3, 4, 6] {
+            assert!(covers_a_target(&draw(n)), "{n}");
+            assert!(covers_a_target(&indexed(n, 1)), "{n}");
+        }
+        assert!(!covers_a_target(&draw(0)));
+        assert!(!covers_a_target(&draw(7)));
+        assert!(!covers_a_target(&indexed(6, 40)), "particles");
     }
 
     /// A driver compile that does not end holds the whole compile budget: the replay thread,
