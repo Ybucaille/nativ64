@@ -349,6 +349,9 @@ impl Stamps {
     }
 }
 
+/// The unit in which a later copy of a granule is written: that of shader stores.
+const WORD: usize = 4;
+
 /// The last captured bytes of every granule written so far: what the next copy of the same
 /// granule is compared with, so that only what the game changed in between is written (the bytes
 /// the replayed GPU wrote in the meantime are not the capture's to take back).
@@ -382,8 +385,11 @@ impl Seen {
         }
     }
 
-    /// Writes `g` into memory: all of it the first time, afterwards the bytes that differ from
-    /// the previous capture of the granule. Returns the number of bytes written.
+    /// Writes `g` into memory: all of it the first time, afterwards the words that differ from
+    /// the previous capture of the granule, unless the replayed GPU wrote them in between: the
+    /// live GPU then wrote them too, and its results, rounded its own way, over the replay's
+    /// would give the passes before and after this copy two versions of the same data (a depth
+    /// prepass and its colour pass no longer meet). Returns the number of bytes written.
     fn write(&mut self, g: &Granule) -> usize {
         let Some(prev) = self.last.get_mut(&g.addr) else {
             // fresh memory is zero already: a granule of zeros needs no write (nor the
@@ -397,29 +403,21 @@ impl Seen {
             }
             return if zero { 0 } else { GRANULE };
         };
-        let base = g.addr as usize;
         let mut n = 0;
-        let mut i = 0;
-        while i < GRANULE {
-            if g.data[i] == prev[i] {
-                i += 1;
+        for i in (0..GRANULE).step_by(WORD) {
+            let (new, old) = (&g.data[i..i + WORD], &prev[i..i + WORD]);
+            if new == old {
                 continue;
-            }
-            let first = i;
-            while i < GRANULE && g.data[i] != prev[i] {
-                i += 1;
             }
             // SAFETY: `reserve` committed the pages of every captured granule, read-write; a
             // page that differs from the previous copy was captured, so it is in the bitmap
-            // of one of the copies.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    g.data[first..].as_ptr(),
-                    (base + first) as *mut u8,
-                    i - first,
-                );
+            // of one of the copies. Every submission was waited for: the GPU writes nothing.
+            let now =
+                unsafe { std::slice::from_raw_parts_mut((g.addr as usize + i) as *mut u8, WORD) };
+            if now == old {
+                now.copy_from_slice(new);
+                n += WORD;
             }
-            n += i - first;
         }
         prev.copy_from_slice(&g.data);
         n
@@ -1136,13 +1134,16 @@ mod tests {
         // the game changed byte 20 only
         let mut second = first.clone();
         second[20] = 5;
-        assert_eq!(seen.write(&gr(second)), 1);
+        // and the live GPU wrote its own result where the replayed one wrote
+        second[100] = 8;
+        assert_eq!(seen.write(&gr(second)), WORD);
         // SAFETY: as above.
         let now = unsafe { std::slice::from_raw_parts(a as *const u8, 128) };
         assert_eq!((now[10], now[20], now[100]), (7, 5, 9));
         // a copy equal to the previous one writes nothing
         let mut third = first.clone();
         third[20] = 5;
+        third[100] = 8;
         assert_eq!(seen.write(&gr(third)), 0);
     }
 
