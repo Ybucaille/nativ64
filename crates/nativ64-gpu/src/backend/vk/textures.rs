@@ -3729,7 +3729,7 @@ pub(super) mod tests {
             // SAFETY: the test commits this range before filling it.
             let mem = unsafe { std::slice::from_raw_parts_mut(addr as *mut u8, len) };
             // Each BC1 block selects endpoint 0.
-            for block in mem.chunks_exact_mut(8) {
+            for block in mem.as_chunks_mut::<8>().0 {
                 block[..2].copy_from_slice(&color.to_le_bytes());
             }
         };
