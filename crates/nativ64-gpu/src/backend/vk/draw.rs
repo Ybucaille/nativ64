@@ -1397,7 +1397,9 @@ impl<'g> VkBackend<'g> {
                     (true, false) => "draw-indirect",
                     (true, true) => "mesh-indirect",
                 };
-                let note = indirect.as_ref().map(super::gputime::Note::of);
+                // no arguments read back for a draw: a copy cannot be recorded inside the
+                // rendering instance (`gputime::reads_back`)
+                let note = None;
                 self.stamp_before(
                     d,
                     cb,

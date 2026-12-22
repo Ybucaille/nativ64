@@ -58,6 +58,13 @@ fn arm_on_slow(wait_ns: u64, already_timed: bool, switch_on: bool) -> bool {
     switch_on && !already_timed && wait_ns >= super::profile::SLOW_EXECUTE.as_nanos() as u64
 }
 
+/// Whether the arguments of a command of this kind are copied back to the host buffer. A copy
+/// is a transfer command: it cannot be recorded inside the rendering instance of a draw, so
+/// only dispatches (`cs`, `cs-indirect`) have theirs read back.
+fn reads_back(kind: &str) -> bool {
+    kind.starts_with("cs")
+}
+
 /// The sanitized arguments of an indirect command, noted before and read back after the
 /// submission (a copy of the first record lands in this instrument's host buffer).
 #[derive(Clone, Copy)]
@@ -475,7 +482,7 @@ impl GpuTimes {
             return false;
         }
         self.names.entry(serial).or_insert_with(name);
-        if self.armed {
+        if self.armed && reads_back(kind) {
             if let (Some(n), Some((args, _, _))) = (indirect, self.args) {
                 // the sanitized first record (and the count word) copied back for `collect`
                 let slot = u64::from(i) * 16;
@@ -757,6 +764,15 @@ mod tests {
             groups: [0; 3],
             ticks,
             note,
+        }
+    }
+
+    #[test]
+    fn only_dispatches_have_their_arguments_copied_back() {
+        assert!(reads_back("cs") && reads_back("cs-indirect"));
+        // a draw is recorded inside a rendering instance, where a copy is invalid
+        for k in ["draw", "mesh", "draw-indirect", "mesh-indirect"] {
+            assert!(!reads_back(k), "{k}");
         }
     }
 
