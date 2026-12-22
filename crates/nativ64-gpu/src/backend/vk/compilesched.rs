@@ -8,9 +8,9 @@
 //! handed back (`Step::Again`) after its permit is dropped, so no in-process permit is held
 //! while a child is waited for, and no thread of an in-process lane waits for a child.
 
-use crate::fx::HashSet;
+use crate::fx::HashMap;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -45,6 +45,28 @@ impl Lane {
     }
 }
 
+/// What the picture loses while a job is not compiled, the most first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Need {
+    /// A pass of the frame itself (a dispatch whose size the title gives, a draw over a whole
+    /// image): what was made before it does not reach the screen.
+    Frame,
+    /// It writes memory other programs read: they are held back with it.
+    State,
+    /// A part of the picture: an object, or the tiles of one material.
+    Part,
+}
+
+impl Need {
+    fn name(self) -> &'static str {
+        match self {
+            Need::Frame => "frame",
+            Need::State => "state",
+            Need::Part => "part",
+        }
+    }
+}
+
 /// What a job becomes after a lane's work on it.
 pub(super) enum Step<J, D> {
     /// To be queued again, in the lane the job now names.
@@ -57,8 +79,9 @@ pub(super) trait Job: Send + Sized + 'static {
     type Done: Send + 'static;
     /// The pipeline's serial: what `Scheduler::urge` names.
     fn serial(&self) -> u64;
-    fn urgent(&self) -> bool;
-    fn set_urgent(&mut self);
+    fn need(&self) -> Need;
+    /// Raises the job to `need`; never lowers it.
+    fn raise(&mut self, need: Need);
     /// The order in the queue: the expected cost.
     fn cost(&self) -> usize;
     /// The size the budgets charge (console words while untranslated).
@@ -101,10 +124,17 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The queued job a compile thread takes next, from each one's `(urgent, cost)`: an urgent one
-/// first (a dispatch waits for it), the cheapest module among equals.
-pub(super) fn next_job(jobs: &[(bool, usize)]) -> Option<usize> {
-    (0..jobs.len()).min_by_key(|&i| (!jobs[i].0, jobs[i].1))
+/// The queued job a compile thread takes next, from each one's `(need, cost)`: the passes of
+/// the frame first, the cheapest module among equals. The two other kinds take turns (`last`
+/// is the one served last): on an empty cache each has an hour of compiles of its own, and
+/// whichever went first would keep the other out of the picture all that time.
+pub(super) fn next_job(jobs: &[(Need, usize)], last: Need) -> Option<usize> {
+    let turn = |need| match need {
+        Need::Frame => 0,
+        need if need != last => 1,
+        _ => 2,
+    };
+    (0..jobs.len()).min_by_key(|&i| (turn(jobs[i].0), jobs[i].1))
 }
 
 /// What the job log says of one job.
@@ -113,6 +143,7 @@ struct Entry {
     kind: &'static str,
     words: usize,
     lane: Lane,
+    need: Need,
 }
 
 impl Entry {
@@ -122,17 +153,19 @@ impl Entry {
             kind: job.kind(),
             words: job.words(),
             lane: job.lane(),
+            need: job.need(),
         }
     }
 
     /// One line of the job log: `t` is in milliseconds since its first line.
     fn line(&self, event: &str, t: u128, child_wait: Option<Duration>) -> String {
         let mut line = format!(
-            "nativ64-gpu: compile job {event} serial={} kind={} words={} lane={} t={t}",
+            "nativ64-gpu: compile job {event} serial={} kind={} words={} lane={} need={} t={t}",
             self.serial,
             self.kind,
             self.words,
-            self.lane.name()
+            self.lane.name(),
+            self.need.name()
         );
         if let Some(wait) = child_wait {
             line += &format!(" child_wait={}", wait.as_millis());
@@ -172,10 +205,23 @@ const BYTES_PER_JOB: u64 = 64 << 20;
 /// a title that stays under 10 GB, of which this is the compiler's share.
 const COMPILE_CEILING: u64 = 4 << 30;
 
+/// The same for a helper child, over 385 of them on NVIDIA (130k to 1.5M words): none held
+/// more than 1.01 times this, 0.81 on average.
+const CHILD_BYTES_PER_WORD: u64 = 1400;
+const CHILD_BYTES: u64 = 256 << 20;
+
+/// The most the in-process compiles and the helper children may hold together.
+const TOTAL_CEILING: u64 = 6 << 30;
+
 /// What stays free of the machine's available memory, and of the title's own cgroup limit
 /// (above the margin under which a helper child is killed, see `compile_helper`).
 const HOST_MARGIN: u64 = 2 << 30;
 const CGROUP_MARGIN: u64 = 1 << 30;
+
+/// The same for the helper children that run beside each other: the title still grows by
+/// gigabytes from one room to the next while they compile, and the rest of the desktop with
+/// it. On a machine with less, one runs at a time.
+const CHILDREN_HOST_MARGIN: u64 = 5 << 30;
 
 /// The expected host memory of a compile of `words`.
 fn compile_bytes(words: usize) -> u64 {
@@ -184,40 +230,81 @@ fn compile_bytes(words: usize) -> u64 {
         .saturating_add(BYTES_PER_JOB)
 }
 
+/// The expected host memory of a helper child compiling `words`.
+fn child_bytes(words: usize) -> u64 {
+    (words as u64)
+        .saturating_mul(CHILD_BYTES_PER_WORD)
+        .saturating_add(CHILD_BYTES)
+}
+
+/// What one side (in-process or children) may hold: the `headroom` there is with what the
+/// running `children` already took given back, `TOTAL_CEILING` at most, less what the `other`
+/// side is expected to hold. A budget counts its own compiles whole, so the memory a child
+/// already holds must not be missing from the headroom as well.
+pub(super) fn share(headroom: u64, children: u64, other: u64) -> u64 {
+    headroom
+        .saturating_add(children)
+        .min(TOTAL_CEILING)
+        .saturating_sub(other)
+}
+
 /// What the compiles may still take: the lesser of the machine's `available` memory and the
-/// `room` under the title's cgroup limit, each less its margin, then less `reserve`.
-fn headroom(available: u64, room: Option<u64>, reserve: u64) -> u64 {
-    let machine = available.saturating_sub(HOST_MARGIN);
+/// `room` under the title's cgroup limit, each less its margin.
+fn headroom(available: u64, room: Option<u64>, host_margin: u64) -> u64 {
+    let machine = available.saturating_sub(host_margin);
     let group = room.map_or(u64::MAX, |r| r.saturating_sub(CGROUP_MARGIN));
-    machine.min(group).saturating_sub(reserve)
+    machine.min(group)
 }
 
-/// `MemAvailable` in bytes (0 when unreadable: one compile at a time).
-fn mem_available() -> u64 {
-    std::fs::read_to_string("/proc/meminfo")
-        .ok()
-        .and_then(|s| {
-            let l = s.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?;
-            l.split_whitespace().next()?.parse::<u64>().ok()
-        })
-        .map_or(0, |kib| kib << 10)
-}
-
-/// The memory the in-process compiles may take now, `reserve` being left for other takers.
-pub(super) fn available_to_compiles(reserve: u64) -> u64 {
-    headroom(
-        mem_available(),
-        crate::compile_helper::cgroup_room(),
-        reserve,
-    )
+/// The memory the compiles in this process, or the helper children, may take now.
+pub(super) fn available_to_compiles(children: bool) -> u64 {
+    use crate::compile_helper::{cgroup_room, mem_available};
+    let margin = if children {
+        CHILDREN_HOST_MARGIN
+    } else {
+        HOST_MARGIN
+    };
+    headroom(mem_available(), cgroup_room(), margin)
 }
 
 /// How a budget decides that one more compile may start beside those in flight.
 pub(super) enum Rule {
     /// Up to this many words of modules in flight.
     Words(usize),
-    /// Up to the memory there is: what the probe answers, and at most `COMPILE_CEILING`.
-    Memory(Box<dyn Fn() -> u64 + Send + Sync>),
+    /// Up to the memory there is: what the probe answers, and at most `ceiling`; `cost` is
+    /// the expected bytes of a module of so many words.
+    Memory {
+        cost: fn(usize) -> u64,
+        ceiling: u64,
+        room: Box<dyn Fn() -> u64 + Send + Sync>,
+    },
+}
+
+impl Rule {
+    /// The memory rule of the compiles in this process.
+    pub(super) fn in_process(room: impl Fn() -> u64 + Send + Sync + 'static) -> Rule {
+        Rule::Memory {
+            cost: compile_bytes,
+            ceiling: COMPILE_CEILING,
+            room: Box::new(room),
+        }
+    }
+
+    /// The memory rule of the helper children.
+    pub(super) fn children(room: impl Fn() -> u64 + Send + Sync + 'static) -> Rule {
+        Rule::Memory {
+            cost: child_bytes,
+            ceiling: TOTAL_CEILING,
+            room: Box::new(room),
+        }
+    }
+
+    fn cost(&self, words: usize) -> u64 {
+        match self {
+            Rule::Words(_) => compile_bytes(words),
+            Rule::Memory { cost, .. } => cost(words),
+        }
+    }
 }
 
 /// What may be compiled at the same time. A job always starts when nothing else is in flight,
@@ -229,6 +316,8 @@ pub(super) struct Budget {
     rule: Rule,
     /// The most compiles at once, the long ones included: CPU threads are left to the title.
     slots: usize,
+    /// `BudgetState::bytes`, for the other budget: it reads it under its own lock.
+    held: AtomicU64,
 }
 
 #[derive(Default)]
@@ -257,6 +346,7 @@ impl Budget {
             wake: Condvar::new(),
             rule,
             slots,
+            held: AtomicU64::new(0),
         })
     }
 
@@ -268,44 +358,68 @@ impl Budget {
         s.jobs + s.long < self.slots
             && match &self.rule {
                 Rule::Words(limit) => s.words.saturating_add(words) <= *limit,
-                Rule::Memory(available) => {
-                    let bytes = s.bytes.saturating_add(compile_bytes(words));
-                    bytes <= COMPILE_CEILING && bytes <= available()
+                Rule::Memory {
+                    cost,
+                    ceiling,
+                    room,
+                } => {
+                    let bytes = s.bytes.saturating_add(cost(words));
+                    bytes <= *ceiling && bytes <= room()
                 }
             }
     }
 
+    /// The expected bytes of the compiles in flight.
+    pub(super) fn held(&self) -> u64 {
+        self.held.load(Ordering::Acquire)
+    }
+
     /// Waits for a permit of `words`; `None` once `halt` is set.
     pub(super) fn acquire(self: &Arc<Self>, words: usize, halt: &AtomicBool) -> Option<Permit> {
+        self.acquire_for(halt, |fits| fits(words).then_some(((), words)))
+            .map(|((), permit)| permit)
+    }
+
+    /// Waits until `take` finds something to compile that `fits`, asked again as memory and
+    /// the queue change; gives it (with its words, charged here). `None` once `halt` is set.
+    fn acquire_for<T>(
+        self: &Arc<Self>,
+        halt: &AtomicBool,
+        mut take: impl FnMut(&dyn Fn(usize) -> bool) -> Option<(T, usize)>,
+    ) -> Option<(T, Permit)> {
         let mut g = lock(&self.state);
         let ticket = g.next;
         g.next += 1;
         g.waiting.push_back(ticket);
-        loop {
+        let (taken, words) = loop {
             if halt.load(Ordering::Acquire) {
                 g.waiting.retain(|&t| t != ticket);
                 self.wake.notify_all();
                 return None;
             }
-            if g.waiting.front() == Some(&ticket) && self.fits(&g, words) {
-                break;
+            if g.waiting.front() == Some(&ticket) {
+                if let Some(found) = take(&|words| self.fits(&g, words)) {
+                    break found;
+                }
             }
             g = self
                 .wake
                 .wait_timeout(g, BUDGET_PERIOD)
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
-        }
+        };
         g.waiting.pop_front();
         g.jobs += 1;
         g.words = g.words.saturating_add(words);
-        g.bytes = g.bytes.saturating_add(compile_bytes(words));
+        g.bytes = g.bytes.saturating_add(self.rule.cost(words));
+        self.held.store(g.bytes, Ordering::Release);
         // the next one may fit too
         self.wake.notify_all();
-        Some(Permit {
+        let permit = Permit {
             budget: self.clone(),
             words: Some(words),
-        })
+        };
+        Some((taken, permit))
     }
 
     /// The permit of a long compile, never waited for.
@@ -340,8 +454,9 @@ impl Drop for Permit {
                 g.bytes = if g.jobs == 0 {
                     0
                 } else {
-                    g.bytes.saturating_sub(compile_bytes(words))
+                    g.bytes.saturating_sub(self.budget.rule.cost(words))
                 };
+                self.budget.held.store(g.bytes, Ordering::Release);
             }
             None => g.long -= 1,
         }
@@ -353,9 +468,42 @@ impl Drop for Permit {
 struct LaneQueue<J> {
     jobs: Mutex<Vec<J>>,
     wake: Condvar,
-    /// One thread of the lane at a time takes a job and waits for its permit: the others hold
-    /// no job, so that a job urged meanwhile is still found in the queue.
-    turn: Mutex<()>,
+    /// One thread of the lane at a time waits for a permit; the job stays in the queue until
+    /// then, so that one more needed that comes meanwhile goes first. What the last job taken
+    /// was needed for (`next_job`).
+    turn: Mutex<Need>,
+}
+
+impl<J: Job> LaneQueue<J> {
+    /// Takes the next job out if it `fits`.
+    fn take(&self, last: &mut Need, fits: impl Fn(usize) -> bool) -> Option<J> {
+        let mut jobs = lock(&self.jobs);
+        let plan: Vec<(Need, usize)> = jobs.iter().map(|j| (j.need(), j.cost())).collect();
+        let at = next_job(&plan, *last)?;
+        if !fits(jobs[at].words()) {
+            return None;
+        }
+        let job = jobs.swap_remove(at);
+        count_taken(job.words());
+        if job.need() != Need::Frame {
+            *last = job.need();
+        }
+        Some(job)
+    }
+
+    /// Waits for a job in the queue; false once `halt` is set.
+    fn wait_job(&self, halt: &AtomicBool) -> bool {
+        let mut jobs = lock(&self.jobs);
+        loop {
+            if halt.load(Ordering::Acquire) {
+                return false;
+            }
+            if !jobs.is_empty() {
+                return true;
+            }
+            jobs = self.wake.wait(jobs).unwrap_or_else(|e| e.into_inner());
+        }
+    }
 }
 
 /// A test-only gate that holds a taken job's compile at its start until released.
@@ -371,13 +519,13 @@ struct Shared<J: Job> {
     budget: Arc<Budget>,
     helper: Arc<Budget>,
     halt: AtomicBool,
-    /// Serials a dispatch waits for: a job handed back to a queue keeps its urgency.
-    urged: Mutex<HashSet<u64>>,
+    /// What the serials were urged for: a job handed back to a queue keeps it.
+    urged: Mutex<HashMap<u64, Need>>,
     #[cfg(test)]
     gate: Mutex<Option<CompileGate>>,
 }
 
-/// The threads that make the pipelines, the cheapest module first in every lane.
+/// The threads that make the pipelines, in the order of `next_job` in every lane.
 pub(super) struct Scheduler<J: Job> {
     shared: Arc<Shared<J>>,
     /// Behind a lock only so that the owner stays shareable.
@@ -396,14 +544,14 @@ impl<J: Job> Scheduler<J> {
             lanes: std::array::from_fn(|_| LaneQueue {
                 jobs: Mutex::new(Vec::new()),
                 wake: Condvar::new(),
-                turn: Mutex::new(()),
+                turn: Mutex::new(Need::Part),
             }),
             threads: Mutex::new((Vec::new(), [false; LANES])),
             counts,
             budget,
             helper,
             halt: AtomicBool::new(false),
-            urged: Mutex::new(HashSet::default()),
+            urged: Mutex::new(HashMap::default()),
             #[cfg(test)]
             gate: Mutex::new(None),
         });
@@ -427,14 +575,17 @@ impl<J: Job> Scheduler<J> {
         lock(&self.done).try_recv().ok()
     }
 
-    /// Marks the queued jobs of `serial` urgent, and those of it queued later; whether one was
-    /// found now.
-    pub(super) fn urge(&self, serial: u64) -> bool {
-        lock(&self.shared.urged).insert(serial);
+    /// Raises the queued jobs of `serial` to `need`, and those of it queued later; whether one
+    /// was found now.
+    pub(super) fn urge(&self, serial: u64, need: Need) -> bool {
+        lock(&self.shared.urged)
+            .entry(serial)
+            .and_modify(|n| *n = need.min(*n))
+            .or_insert(need);
         let mut found = false;
         for lane in &self.shared.lanes {
             for j in lock(&lane.jobs).iter_mut().filter(|j| j.serial() == serial) {
-                j.set_urgent();
+                j.raise(need);
                 found = true;
             }
         }
@@ -533,8 +684,8 @@ fn push<J: Job>(shared: &Arc<Shared<J>>, mut job: J, sent: &Sender<J::Done>) -> 
         return Err(job);
     }
     // read under the queue's lock: `urge` marks the queued ones after it records the serial
-    if lock(&shared.urged).contains(&job.serial()) {
-        job.set_urgent();
+    if let Some(&need) = lock(&shared.urged).get(&job.serial()) {
+        job.raise(need);
     }
     count_queued(job.words());
     // under the lock, so that no `start` line comes before it
@@ -556,31 +707,34 @@ fn work<J: Job>(shared: &Arc<Shared<J>>, lane: Lane, sent: &Sender<J::Done>) {
     let halt = &shared.halt;
     loop {
         let (job, permit) = {
-            let _turn = lock(&q.turn);
-            let job = {
-                let mut g = lock(&q.jobs);
-                loop {
-                    if halt.load(Ordering::Acquire) {
-                        return;
-                    }
-                    let plan: Vec<(bool, usize)> =
-                        g.iter().map(|j| (j.urgent(), j.cost())).collect();
-                    if let Some(at) = next_job(&plan) {
-                        let job = g.swap_remove(at);
-                        count_taken(job.words());
-                        break job;
-                    }
-                    g = q.wake.wait(g).unwrap_or_else(|e| e.into_inner());
-                }
+            let mut last = lock(&q.turn);
+            if !q.wait_job(halt) {
+                return;
+            }
+            // the only thread of the lane that takes a job now: the queue stays filled, unless
+            // the owner leaves
+            let budget = match lane {
+                Lane::Translate | Lane::Long => None,
+                Lane::Helper => Some(&shared.helper),
+                Lane::Ordinary | Lane::Giant => Some(&shared.budget),
             };
-            // the permit first: a job waiting for it holds no words in memory
-            let permit = match lane {
-                Lane::Translate => None,
-                Lane::Long => Some(shared.budget.long()),
-                Lane::Helper => shared.helper.acquire(job.words(), halt),
-                Lane::Ordinary | Lane::Giant => shared.budget.acquire(job.words(), halt),
+            let taken = match budget {
+                None => q.take(&mut last, |_| true).map(|job| {
+                    let permit = (lane == Lane::Long).then(|| shared.budget.long());
+                    (job, permit)
+                }),
+                Some(budget) => budget
+                    .acquire_for(halt, |fits| {
+                        let job = q.take(&mut last, fits)?;
+                        let words = job.words();
+                        Some((job, words))
+                    })
+                    .map(|(job, permit)| (job, Some(permit))),
             };
-            (job, permit)
+            match taken {
+                Some(taken) => taken,
+                None => return,
+            }
         };
         // the owner left while this thread waited for the budget
         if halt.load(Ordering::Acquire) {
@@ -674,7 +828,7 @@ pub(super) mod tests {
     /// The lanes a job passes through; `outcome` is its answer at the last one.
     struct Fake {
         serial: u64,
-        urgent: bool,
+        need: Need,
         stops: VecDeque<Stop>,
         outcome: Result<(), &'static str>,
         /// What the threads saw: `(serial, lane)` in the order the work started.
@@ -690,12 +844,12 @@ pub(super) mod tests {
             self.serial
         }
 
-        fn urgent(&self) -> bool {
-            self.urgent
+        fn need(&self) -> Need {
+            self.need
         }
 
-        fn set_urgent(&mut self) {
-            self.urgent = true;
+        fn raise(&mut self, need: Need) {
+            self.need = self.need.min(need);
         }
 
         fn cost(&self) -> usize {
@@ -739,6 +893,8 @@ pub(super) mod tests {
         sched: Scheduler<Fake>,
         budget: Arc<Budget>,
         helper: Arc<Budget>,
+        /// The memory the helper's rule sees (`with_children`).
+        room: Arc<AtomicU64>,
         seen: Arc<Mutex<Vec<(u64, Lane)>>>,
         done: Vec<Answer>,
     }
@@ -751,10 +907,26 @@ pub(super) mod tests {
 
         fn with(budget: Arc<Budget>) -> Bench {
             let helper = Budget::new(Rule::Words(6 << 20), usize::MAX);
+            Bench::of(budget, helper, 3)
+        }
+
+        /// The helper lane as the title runs it: as many threads as children, and memory.
+        fn with_children(children: usize) -> Bench {
+            let room = Arc::new(AtomicU64::new(u64::MAX));
+            let probe = room.clone();
+            let rule = Rule::children(move || probe.load(Ordering::Acquire));
+            let budget = Budget::new(Rule::Words(16 * 1024), usize::MAX);
+            let mut b = Bench::of(budget, Budget::new(rule, children), children);
+            b.room = room;
+            b
+        }
+
+        fn of(budget: Arc<Budget>, helper: Arc<Budget>, children: usize) -> Bench {
             Bench {
-                sched: Scheduler::new([2, 4, 1, 1, 3], budget.clone(), helper.clone()),
+                sched: Scheduler::new([2, 4, 1, 1, children], budget.clone(), helper.clone()),
                 budget,
                 helper,
+                room: Arc::default(),
                 seen: Arc::default(),
                 done: Vec::new(),
             }
@@ -763,7 +935,7 @@ pub(super) mod tests {
         fn job(&self, serial: u64, stops: Vec<Stop>) -> Fake {
             Fake {
                 serial,
-                urgent: false,
+                need: Need::Part,
                 stops: stops.into(),
                 outcome: Ok(()),
                 seen: self.seen.clone(),
@@ -948,7 +1120,7 @@ pub(super) mod tests {
         let translator = Gate::default();
         b.send(1, vec![held(Lane::Ordinary, 100_000, &driver)]);
         b.until_started(1, Lane::Ordinary);
-        // the lane's taker holds this one, waiting for the budget
+        // the lane's taker waits for the budget with this one still queued
         b.send(2, vec![at(Lane::Ordinary, 100_000)]);
         until(|| lock(&b.budget.state).waiting.len() == 1);
         b.send(
@@ -961,9 +1133,9 @@ pub(super) mod tests {
         b.until_started(3, Lane::Translate);
         b.send(4, vec![at(Lane::Ordinary, 200_000)]);
         // in flight in the translator: in no queue
-        assert!(!b.sched.urge(3));
+        assert!(!b.sched.urge(3, Need::State));
         translator.open();
-        until(|| b.sched.waiting() == 2);
+        until(|| b.sched.waiting() == 3);
         driver.open();
         b.answered(4);
         let order: Vec<u64> = lock(&b.seen)
@@ -971,7 +1143,7 @@ pub(super) mod tests {
             .filter(|s| s.1 == Lane::Ordinary)
             .map(|s| s.0)
             .collect();
-        assert_eq!(order, [1, 2, 3, 4], "3 passes the cheaper 4");
+        assert_eq!(order, [1, 3, 2, 4], "3 passes the cheaper ones");
         b.end();
     }
 
@@ -982,30 +1154,124 @@ pub(super) mod tests {
             kind: "raw",
             words: 2155,
             lane: Lane::Translate,
+            need: Need::Part,
         };
         assert_eq!(
             entry.line("queue", 12, None),
-            "nativ64-gpu: compile job queue serial=51086 kind=raw words=2155 lane=translate t=12"
+            "nativ64-gpu: compile job queue serial=51086 kind=raw words=2155 lane=translate need=part t=12"
         );
         let helper = Entry {
             kind: "compute",
             words: 252_905,
             lane: Lane::Helper,
+            need: Need::Frame,
             ..entry
         };
         assert_eq!(
             helper.line("end", 9000, Some(Duration::from_millis(1500))),
             "nativ64-gpu: compile job end serial=51086 kind=compute words=252905 lane=helper \
-             t=9000 child_wait=1500"
+             need=frame t=9000 child_wait=1500"
         );
     }
 
     #[test]
-    fn next_job_takes_the_urgent_first_then_the_smallest() {
-        assert_eq!(next_job(&[]), None);
-        assert_eq!(next_job(&[(false, 10), (true, 900)]), Some(1));
-        assert_eq!(next_job(&[(false, 10), (true, 900), (true, 500)]), Some(2));
-        assert_eq!(next_job(&[(false, 30), (false, 10), (false, 20)]), Some(1));
+    fn next_job_takes_the_passes_of_the_frame_first_then_the_smallest() {
+        use Need::{Frame, Part, State};
+        assert_eq!(next_job(&[], Part), None);
+        assert_eq!(next_job(&[(Part, 10), (Frame, 900)], Part), Some(1));
+        let passes = [(State, 10), (Frame, 900), (Frame, 500)];
+        assert_eq!(next_job(&passes, Part), Some(2));
+        let parts = [(Part, 30), (Part, 10), (Part, 20)];
+        assert_eq!(next_job(&parts, Part), Some(1));
+        assert_eq!(next_job(&parts, State), Some(1));
+    }
+
+    /// The order in which the helper lane takes `jobs` (all queued behind a first one).
+    fn helper_order(jobs: &[(u64, Need, usize)]) -> Vec<u64> {
+        let mut b = Bench::with_children(1);
+        let child = Gate::default();
+        b.send(0, vec![held(Lane::Helper, 1, &child)]);
+        b.until_started(0, Lane::Helper);
+        for &(serial, need, words) in jobs {
+            b.sched.urge(serial, need);
+            b.send(serial, vec![at(Lane::Helper, words)]);
+        }
+        child.open();
+        b.answered(jobs.len() + 1);
+        let order = lock(&b.seen).iter().skip(1).map(|s| s.0).collect();
+        b.end();
+        order
+    }
+
+    /// A title's first room on an empty cache: hundreds of programs that write memory, and
+    /// behind them the largest pass of the frame and the programs that only write images.
+    #[test]
+    fn a_large_pass_of_the_frame_does_not_wait_for_the_writers_of_memory() {
+        let mut jobs: Vec<_> = (1..50).map(|n| (n, Need::State, 900_000)).collect();
+        jobs.push((100, Need::Frame, 1_200_000));
+        assert_eq!(helper_order(&jobs)[0], 100);
+    }
+
+    #[test]
+    fn neither_kind_of_program_keeps_the_other_waiting() {
+        let mut jobs: Vec<_> = (1..50).map(|n| (n, Need::State, 100_000)).collect();
+        jobs.extend((101..150).map(|n| (n, Need::Part, 900_000)));
+        let order = helper_order(&jobs);
+        for (n, pair) in order.chunks(2).enumerate() {
+            let parts = pair.iter().filter(|&&s| s > 100).count();
+            assert_eq!(parts, pair.len() / 2, "pair {n} of {order:?}");
+        }
+    }
+
+    #[test]
+    fn a_pass_queued_while_a_lane_waits_for_memory_goes_first() {
+        let mut b = Bench::with_children(4);
+        let (child, room) = (Gate::default(), 0);
+        assert_eq!(b.room.swap(room, Ordering::AcqRel), u64::MAX);
+        b.send(1, vec![held(Lane::Helper, 900_000, &child)]);
+        b.until_started(1, Lane::Helper);
+        b.send(2, vec![at(Lane::Helper, 200_000)]);
+        until(|| lock(&b.helper.state).waiting.len() == 1);
+        b.sched.urge(3, Need::Frame);
+        b.send(3, vec![at(Lane::Helper, 1_200_000)]);
+        child.open();
+        b.answered(3);
+        let order: Vec<u64> = lock(&b.seen).iter().map(|s| s.0).collect();
+        assert_eq!(order, [1, 3, 2]);
+        b.end();
+    }
+
+    #[test]
+    fn children_run_together_while_the_memory_is_there() {
+        let mut b = Bench::with_children(4);
+        let child = Gate::default();
+        b.room.store(2 * child_bytes(900_000), Ordering::Release);
+        for serial in 0..6 {
+            b.send(serial, vec![held(Lane::Helper, 900_000, &child)]);
+        }
+        until(|| lock(&b.seen).len() == 2);
+        std::thread::sleep(3 * BUDGET_PERIOD);
+        assert_eq!(b.helper.inflight().0, 2);
+        assert_eq!(b.helper.held(), 2 * child_bytes(900_000));
+        b.room.store(u64::MAX, Ordering::Release);
+        until(|| lock(&b.seen).len() == 4);
+        std::thread::sleep(3 * BUDGET_PERIOD);
+        assert_eq!(b.helper.inflight().0, 4, "one for each thread");
+        child.open();
+        b.answered(6);
+        assert_eq!(b.helper.held(), 0);
+        b.end();
+    }
+
+    #[test]
+    fn the_two_sides_share_one_ceiling() {
+        let gib = 1u64 << 30;
+        // plenty of memory: the ceiling, less the other side's
+        assert_eq!(share(20 * gib, 0, gib), TOTAL_CEILING - gib);
+        // short: what the children already hold is not missing twice
+        assert_eq!(share(gib, 2 * gib, 0), 3 * gib);
+        assert_eq!(share(gib, 0, 2 * gib), 0);
+        assert!(4 * child_bytes(900_000) <= TOTAL_CEILING);
     }
 
     #[test]
@@ -1026,7 +1292,7 @@ pub(super) mod tests {
     fn the_memory_there_is_bounds_the_compiles_beside_the_first() {
         let available = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let probe = available.clone();
-        let rule = Rule::Memory(Box::new(move || probe.load(Ordering::Acquire)));
+        let rule = Rule::in_process(move || probe.load(Ordering::Acquire));
         let mut b = Bench::with(Budget::new(rule, 8));
         let driver = Gate::default();
         for serial in 0..6 {
@@ -1053,7 +1319,7 @@ pub(super) mod tests {
 
     #[test]
     fn the_cpu_slots_bound_the_compiles_and_a_long_one_takes_a_slot() {
-        let rule = Rule::Memory(Box::new(|| u64::MAX));
+        let rule = Rule::in_process(|| u64::MAX);
         let mut b = Bench::with(Budget::new(rule, 3));
         let driver = Gate::default();
         b.send(100, vec![held(Lane::Long, 500_000, &driver)]);
@@ -1071,7 +1337,7 @@ pub(super) mod tests {
 
     #[test]
     fn a_long_compile_leaves_one_other_start_when_memory_is_short() {
-        let mut b = Bench::with(Budget::new(Rule::Memory(Box::new(|| 0)), 1));
+        let mut b = Bench::with(Budget::new(Rule::in_process(|| 0), 1));
         let driver = Gate::default();
         b.send(100, vec![held(Lane::Long, 500_000, &driver)]);
         b.until_started(100, Lane::Long);
@@ -1085,7 +1351,7 @@ pub(super) mod tests {
 
     #[test]
     fn an_exclusive_permit_gives_back_all_it_took() {
-        let b = Budget::new(Rule::Memory(Box::new(|| u64::MAX)), 8);
+        let b = Budget::new(Rule::in_process(|| u64::MAX), 8);
         let halt = AtomicBool::new(false);
         let whole = b.acquire(usize::MAX, &halt).unwrap();
         assert!(!b.fits(&lock(&b.state), 1));
@@ -1097,11 +1363,10 @@ pub(super) mod tests {
     #[test]
     fn the_headroom_is_the_least_of_the_machine_and_the_cgroup() {
         let gib = 1u64 << 30;
-        assert_eq!(headroom(20 * gib, None, 0), 18 * gib);
-        assert_eq!(headroom(20 * gib, Some(5 * gib), 0), 4 * gib);
-        assert_eq!(headroom(3 * gib, Some(16 * gib), 0), gib);
-        assert_eq!(headroom(20 * gib, Some(5 * gib), gib), 3 * gib);
-        assert_eq!(headroom(gib, None, gib), 0);
-        assert_eq!(headroom(20 * gib, Some(gib / 2), 0), 0);
+        assert_eq!(headroom(20 * gib, None, HOST_MARGIN), 18 * gib);
+        assert_eq!(headroom(20 * gib, Some(5 * gib), HOST_MARGIN), 4 * gib);
+        assert_eq!(headroom(3 * gib, Some(16 * gib), HOST_MARGIN), gib);
+        assert_eq!(headroom(gib, None, HOST_MARGIN), 0);
+        assert_eq!(headroom(20 * gib, Some(gib / 2), HOST_MARGIN), 0);
     }
 }

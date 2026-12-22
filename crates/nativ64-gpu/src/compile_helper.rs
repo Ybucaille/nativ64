@@ -281,6 +281,10 @@ fn peak_rss_kib(pid: libc::pid_t) -> i64 {
 /// kernel's OOM killer acts, which may take the parent too and only comes once swap is full.
 const CGROUP_MARGIN: u64 = 768 << 20;
 
+/// With less than this available on the machine, children do not go on beside each other: the
+/// largest is killed, and tried again alone.
+const HOST_FLOOR: u64 = 1 << 30;
+
 /// The memory files of the cgroup whose limit holds the game.
 struct Cgroup {
     dir: PathBuf,
@@ -358,6 +362,17 @@ impl Cgroup {
 /// What the nearest cgroup with a memory limit has left of it; `None` without one.
 pub(crate) fn cgroup_room() -> Option<u64> {
     Cgroup::find()?.room()
+}
+
+/// `MemAvailable` in bytes (0 when unreadable: one compile at a time).
+pub(crate) fn mem_available() -> u64 {
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|s| {
+            let l = s.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?;
+            l.split_whitespace().next()?.parse::<u64>().ok()
+        })
+        .map_or(0, |kib| kib << 10)
 }
 
 /// The host's swap in bytes (`SwapTotal`).
@@ -490,8 +505,11 @@ fn supervise(
                 peak = peak.max(peak_rss_kib(pid));
                 late |= start.elapsed() >= limit;
                 let over = cgroup.as_ref().is_some_and(Cgroup::full);
+                let short = mem_available() < HOST_FLOOR;
                 let victim = {
                     let mut all = live();
+                    // one alone goes on: without a limit of ours, the machine may swap
+                    let over = over || (short && all.len() > 1);
                     if let Some(c) = all.iter_mut().find(|c| c.pid == pid) {
                         c.peak_kib = peak;
                         c.doomed |= late;
@@ -552,19 +570,34 @@ fn supervise(
     }
 }
 
-/// How many helper children may run at once (`NATIV64_HELPER_CHILDREN`, default 1).
+/// How many helper children may run at once (`NATIV64_HELPER_CHILDREN`, default: half the
+/// processors left by the title, 4 at most). Memory allows fewer (`pipeline::helper_budget`).
 pub(crate) fn children() -> usize {
-    std::env::var("NATIV64_HELPER_CHILDREN")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(1)
-        .max(1)
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("NATIV64_HELPER_CHILDREN")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or_else(|| {
+                default_children(nativ64::handles::process_processors().count_ones() as usize)
+            })
+            .max(1)
+    })
 }
 
-/// The slots of the helper children, `children` of them: a
-/// child's peak RSS measured on nativbox is ~8.7 GB (a 250k-word module's NVVM compile), and
-/// the run's memory cap (10G) counts the children too — three at once OOM-killed the run,
-/// so under that cap only one child fits next to the parent (~3.3 GB anon).
+fn default_children(processors: usize) -> usize {
+    (processors.saturating_sub(2) / 2).clamp(1, 4)
+}
+
+/// What the running children hold now (bytes, the sum of their sampled peaks).
+pub(crate) fn children_rss() -> u64 {
+    live()
+        .iter()
+        .map(|c| (c.peak_kib.max(0) as u64) << 10)
+        .sum()
+}
+
+/// The slots of the helper children: a retry takes them all.
 struct ChildSlots {
     total: usize,
     /// Free slots, and the retries waiting for all of them.
@@ -1126,6 +1159,12 @@ mod tests {
             drop(one);
             alone.recv_timeout(Duration::from_secs(10)).unwrap();
         });
+    }
+
+    #[test]
+    fn the_children_leave_processors_to_the_title() {
+        let of = |n| default_children(n);
+        assert_eq!([of(1), of(4), of(8), of(12), of(32)], [1, 1, 3, 4, 4]);
     }
 
     #[test]

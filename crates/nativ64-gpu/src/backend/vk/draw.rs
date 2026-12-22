@@ -1004,7 +1004,7 @@ impl<'g> VkBackend<'g> {
             Outcome::Built(b) => b.clone(),
             Outcome::Pending(_) => {
                 if indirect.is_none() && covers_a_target(c) {
-                    draw.pipelines.urge(pd.serial);
+                    draw.pipelines.urge(pd.serial, super::pipeline::Need::Frame);
                 }
                 return skip(Skip::Compiling(
                     "the pipeline is still being compiled".into(),
@@ -2165,7 +2165,7 @@ pub(super) mod tests {
     /// The compile of a pass over a whole image goes before those of the objects.
     #[test]
     fn a_skipped_pass_over_an_image_is_compiled_before_the_objects() {
-        use super::super::pipeline::{hold_compile_budget, TEST_ASYNC_WORDS};
+        use super::super::pipeline::{hold_compile_budget, Need, TEST_ASYNC_WORDS};
         let _changes = crate::backend::vk::tests::gpu_changes_lock();
         let Some(g) = gpu_or_skip() else { return };
         TEST_ASYNC_WORDS.with(|c| c.set(0));
@@ -2184,7 +2184,10 @@ pub(super) mod tests {
         // SAFETY: both are live pipeline objects of ours.
         let serial = |p| unsafe { pipeline_data(p) }.unwrap().serial;
         assert_eq!(b.stats.drawn, 0, "{:?}", b.stats);
-        assert_eq!(*b.draw.pipelines.urged.borrow(), [serial(pass)]);
+        assert_eq!(
+            *b.draw.pipelines.urged.borrow(),
+            [(serial(pass), Need::Frame)]
+        );
         drop(permit);
     }
 

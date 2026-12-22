@@ -21,7 +21,7 @@
 use super::draw::{pipeline_data, Skip};
 use super::indirect::Indirect;
 use super::log_once;
-use super::pipeline::Outcome;
+use super::pipeline::{Need, Outcome};
 use super::replay::{global_barrier, VkBackend};
 use super::rootblock::{self, RootArgs};
 use super::stale::Range;
@@ -146,6 +146,9 @@ impl VkBackend<'_> {
             return Err(Skip::State("no bindless descriptor set".into()));
         };
         let set = bl.set;
+        // a size given by the title: a pass of the frame, over all it covers. One the GPU
+        // counts is over the tiles of one material, or the entries of a list
+        let direct = matches!(groups, Groups::Direct(g) if !g.contains(&0));
         let mut pending = match draw.pipelines.get(bl, &mut draw.samplers, pd, false, &[]) {
             Outcome::Built(b) => Some(b.clone()),
             Outcome::Pending(_) => None,
@@ -154,6 +157,9 @@ impl VkBackend<'_> {
         // The writes of a pending dispatch, computed once.
         let mut writes = None;
         if pending.is_none() {
+            if direct {
+                self.draw.pipelines.urge(pd.serial, Need::Frame);
+            }
             // A program that writes persistent state is waited for, within the frame's
             // budget (`writerwait.rs`); the rest, and what the budget cannot cover, is skipped.
             let wait = self.writer_wait.on();
@@ -161,7 +167,7 @@ impl VkBackend<'_> {
                 writes = Some(self.stale_writes(pd));
             }
             if wait && writes.as_ref().is_some_and(|w| !w.is_empty()) {
-                self.draw.pipelines.urge(pd.serial);
+                self.draw.pipelines.urge(pd.serial, Need::State);
                 let left = self.writer_wait.allow(pd.serial, self.frames);
                 if !left.is_zero() {
                     let t0 = std::time::Instant::now();
@@ -873,6 +879,44 @@ pub(super) mod tests {
             "{:?}",
             b.stats
         );
+    }
+
+    /// A pass of the frame (its size given by the title) is compiled before the programs the
+    /// GPU counts the groups of.
+    #[test]
+    fn a_skipped_pass_of_the_frame_is_compiled_before_the_tiles() {
+        use super::super::pipeline::{hold_compile_budget, Need};
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        TEST_ASYNC_WORDS.with(|c| c.set(0));
+        let mut b = VkBackend::new(&g);
+        TEST_ASYNC_WORDS.with(|c| c.set(usize::MAX));
+        let (_, table, index) = unordered(4);
+        let out = title_memory(&[0u8; 64]);
+        let (tiles, pass) = (
+            compute_pipeline(Some(WRITER)),
+            compute_pipeline(Some(WRITER)),
+        );
+        // nothing is built while this is held
+        let permit = hold_compile_budget();
+        let mut counted = dispatch(tiles, out, index, table);
+        *counted.last_mut().unwrap() = Command::ExecuteIndirect {
+            signature: signature(&[[105, 0, 0, 0]], 12),
+            max: 1,
+            arguments: arguments(&[1, 1, 1]),
+            offset: 0,
+            count: 0,
+            count_offset: 0,
+        };
+        b.execute(&[counted, dispatch(pass, out, index, table)]);
+        assert_eq!(b.stats.dispatch_skips.compiling, 2, "{:?}", b.stats);
+        let frame: Vec<u64> = (b.draw.pipelines.urged.borrow().iter())
+            .filter(|u| u.1 == Need::Frame)
+            .map(|u| u.0)
+            .collect();
+        // SAFETY: a live pipeline object of ours.
+        assert_eq!(frame, [unsafe { pipeline_data(pass) }.unwrap().serial]);
+        drop(permit);
     }
 
     #[test]

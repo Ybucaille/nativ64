@@ -801,16 +801,15 @@ for that submission: compiling its misses one after the other can hold it for te
   (`MAX_MODULE_WORDS`); any value other than `0` and `1` defers only the modules of more than
   1 MiB of SPIR-V (`ASYNC_WORDS`). The pipeline is `Outcome::Pending`; the compile threads
   (`compilesched.rs`, `nativ64-compile-<lane>.<n>`, unpinned, lowest priority) make the queued
-  ones, the urged and then the smallest first in each lane, and `get` / `prefetch` take in what
-  they finished. A draw or dispatch of a pending pipeline is skipped and counted as
-  `compiling`, not as a refusal. The lanes: console code deferred untranslated is translated
+  ones in the order below, and `get` / `prefetch` take in what they finished. A draw or
+  dispatch of a pending pipeline is skipped and counted as `compiling`, not as a refusal. The lanes: console code deferred untranslated is translated
   first and queued again by its translated size; a compute module the helper child takes has a
-  lane and a word budget of its own (`NATIV64_HELPER_WORDS`), and comes back to the in-process
+  lane and a budget of its own (below), and comes back to the in-process
   lanes if the child fails; the in-process modules are in one lane, one thread apart for those
   above 4 MiB (`GIANT_WORDS`), and the graphics pipelines above 1.6 MiB have a thread to
   themselves. A job holds one budget at most, so no in-process permit is held while a child is
   waited for. `NATIV64_COMPILE_LOG=1` prints a line per job at queue, start and end (serial,
-  kind, words, lane, milliseconds since the first line, and for the helper lane the wait for a
+  kind, words, lane, need, milliseconds since the first line, and for the helper lane the wait for a
   child slot).
   At shutdown `Pipelines::drop` waits `NATIV64_ASYNC_JOIN_MS` (default 3000) in total for the
   compile threads: a driver compile cannot be interrupted and can last over ten minutes. Past
@@ -838,11 +837,30 @@ for that submission: compiling its misses one after the other can hold it for te
   logged (first 200 per process). The workers make the layouts of static samplers once per
   sampler list (`LayoutFactory::made`), so hundreds of deferred modules stay far below the
   device's sampler limit.
+- **Order of the compiles** (`compilesched.rs` `Need`, `next_job`): said at the first dispatch or
+  draw skipped for it. `Frame`, a pass of the frame itself: a dispatch whose group counts the
+  title gives, or a draw of one rectangle. Without it what was made before does not reach the
+  screen, so these go first. `State`, an indirect dispatch that writes memory other programs
+  read, and `Part`, the rest (an object, the tiles of one material), take turns; in each kind the
+  smallest goes first. A thread chooses when the memory for a compile is there, not before.
+  Measured on an empty cache (RTX 2070, 45 min), when every program that writes memory went
+  before all others: the helper lane started 219 of them and nothing else, 234 compute programs
+  never started, one stage of the temporal upscaler among them (1.2M words, the largest of its
+  kind). The room stayed black in that run, but replays of the same room without those programs
+  are lit: the cause of the black is not known. In a frame of that room the `Frame` programs above the
+  helper's threshold are 60, for 23M words, the others 267, for 157M.
+- **Helper children**: each compiles about a million words in half a minute (RTX 2070) and holds
+  1.4 KiB a word and 256 MiB. As many run together as fit in what is available on the machine
+  less 5 GiB and under the cgroup limit less 1 GiB, at most half the title's spare processors and
+  4 (`NATIV64_HELPER_CHILDREN`), and always one. With the in-process compiles they are expected to
+  hold 6 GiB at most. `NATIV64_HELPER_WORDS` bounds them by their words instead. When less than
+  1 GiB is available on the machine, the largest of several is killed and tried again alone.
 - **Compile memory budget**: the driver's compiler holds many times a module's size in host
   memory, so an in-process compile first takes a permit. It starts beside those in flight
   while their expected memory (2 KiB a word of SPIR-V plus 64 MiB each) fits in what is
   available on the machine less 2 GiB and in what the cgroup limit leaves less 1 GiB (both
-  less 1 GiB for a helper child when the helper is on), and in 4 GiB at most; and while the
+  less what the helper children are expected to hold, 1 GiB at least, when the helper is on),
+  and in 4 GiB at most; and while the
   compiles are fewer than the processors less two, and less one per helper child. With nothing
   else in flight a compile always starts, so short memory means one at a time.
   `NATIV64_COMPILE_WORDS` bounds them by their words instead (a module bigger than that runs

@@ -154,9 +154,8 @@ struct Slow {
     /// Time and resident memory growth (KiB) of the lanes that worked on it so far.
     ms: u128,
     grown: i64,
-    /// A dispatch of the title waits for it, or it draws a pass over a whole image
-    /// (`Pipelines::urge`): taken before the others.
-    urgent: bool,
+    /// What the picture loses without it (`Pipelines::urge`): the order of the queue.
+    need: Need,
     key: Key,
     work: Work,
     layout: vk::PipelineLayout,
@@ -203,7 +202,7 @@ fn resident_kib() -> i64 {
         .map_or(0, |pages| pages * 4)
 }
 
-pub(super) use super::compilesched::queued;
+pub(super) use super::compilesched::{queued, Need};
 
 /// Pipelines destroyed on the halt/drain abandon paths (tests).
 #[cfg(test)]
@@ -235,16 +234,16 @@ const TRANSLATE_THREADS: usize = 4;
 /// overlaps another compile.
 const PREFETCH_WORDS: usize = usize::MAX;
 
-/// How many threads the helper lane has (`NATIV64_HELPER_THREADS`, default 3): each takes
-/// a helper child while the helper word budget allows, so the helper's modules compile in
-/// parallel instead of one at a time.
+/// How many threads the helper lane has (`NATIV64_HELPER_THREADS`, default: one for each child
+/// that may run). Each runs one child; a thread more would only hold a job while it waits for
+/// a child to end, and one more needed would find it taken.
 fn helper_threads() -> usize {
     static T: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *T.get_or_init(|| {
         std::env::var("NATIV64_HELPER_THREADS")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .map_or(3, |n| n.max(1))
+            .map_or_else(crate::compile_helper::children, |n| n.max(1))
     })
 }
 
@@ -347,13 +346,18 @@ fn compile_budget() -> &'static Arc<Budget> {
     B.get_or_init(|| {
         let rule = match env_words("NATIV64_COMPILE_WORDS") {
             Some(words) => Rule::Words(words),
-            None => Rule::Memory(Box::new(|| {
-                compilesched::available_to_compiles(if helper_enabled() {
-                    HELPER_RESERVE
+            None => Rule::in_process(|| {
+                let children = if helper_enabled() {
+                    helper_budget().held().max(HELPER_RESERVE)
                 } else {
                     0
-                })
-            })),
+                };
+                compilesched::share(
+                    compilesched::available_to_compiles(false),
+                    children_hold(),
+                    children,
+                )
+            }),
         };
         Budget::new(rule, compile_slots(parallel::workers(), helper_enabled()))
     })
@@ -361,6 +365,12 @@ fn compile_budget() -> &'static Arc<Budget> {
 
 /// Memory left for the helper child that may start while the in-process compiles run.
 const HELPER_RESERVE: u64 = 1 << 30;
+
+/// What the helper children hold now, as far as they were expected to: one that takes more
+/// than its share leaves that much less for the others.
+fn children_hold() -> u64 {
+    crate::compile_helper::children_rss().min(helper_budget().held())
+}
 
 /// Compiles this process may run at once: `spare` is every processor but two, left to the
 /// title, and each helper child compiles on one of them.
@@ -373,17 +383,25 @@ fn compile_slots(spare: usize, helper: bool) -> usize {
     spare.saturating_sub(children).max(1)
 }
 
-/// The words of helper children in flight at once (`NATIV64_HELPER_WORDS`, default 6M words,
-/// about three giant modules): each child's driver compile holds its host memory in the
-/// child, which dies with it, so several children may run at once where the in-process
-/// budget lets only one giant through. How many children actually run is capped by
-/// `NATIV64_HELPER_CHILDREN` (see `compile_helper`): a child peaks at ~8.7 GB RSS on nativbox
-/// and the run's 10G cap counts the children, so the default is one at a time.
+/// The helper children in flight at once: up to `NATIV64_HELPER_CHILDREN` of them (see
+/// `compile_helper::children`) while the memory there is allows it, one when it is short. On
+/// an empty cache a title's first room needs some 300M words of them, a million words taking
+/// half a minute: one at a time made that hours. `NATIV64_HELPER_WORDS` bounds them by their
+/// words instead.
 fn helper_budget() -> &'static Arc<Budget> {
     static B: std::sync::OnceLock<Arc<Budget>> = std::sync::OnceLock::new();
     B.get_or_init(|| {
-        let words = env_words("NATIV64_HELPER_WORDS").unwrap_or(6 * 1024 * 1024);
-        Budget::new(Rule::Words(words), usize::MAX)
+        let rule = match env_words("NATIV64_HELPER_WORDS") {
+            Some(words) => Rule::Words(words),
+            None => Rule::children(|| {
+                compilesched::share(
+                    compilesched::available_to_compiles(true),
+                    children_hold(),
+                    compile_budget().held(),
+                )
+            }),
+        };
+        Budget::new(rule, crate::compile_helper::children())
     })
 }
 
@@ -869,12 +887,12 @@ impl compilesched::Job for Slow {
         self.key.0
     }
 
-    fn urgent(&self) -> bool {
-        self.urgent
+    fn need(&self) -> Need {
+        self.need
     }
 
-    fn set_urgent(&mut self) {
-        self.urgent = true;
+    fn raise(&mut self, need: Need) {
+        self.need = self.need.min(need);
     }
 
     /// The smallest module first: a 2M-word one takes RADV over ten minutes, and the many of
@@ -977,7 +995,7 @@ pub struct Pipelines<'g> {
     spent: Duration,
     /// Test-only: the serials `urge` was called with.
     #[cfg(test)]
-    pub(super) urged: std::cell::RefCell<Vec<u64>>,
+    pub(super) urged: std::cell::RefCell<Vec<(u64, Need)>>,
 }
 
 impl<'g> Pipelines<'g> {
@@ -1100,12 +1118,12 @@ impl<'g> Pipelines<'g> {
         self.waited += t0.elapsed().as_millis();
     }
 
-    /// Moves the queued compile of the pipeline `serial` to the front of its queue, and of
-    /// the queue it goes to next; whether it was in one.
-    pub fn urge(&self, serial: u64) -> bool {
+    /// Says what the picture loses without the queued compile of the pipeline `serial`, for its
+    /// place in this queue and the one it goes to next; whether it was in one.
+    pub fn urge(&self, serial: u64, need: Need) -> bool {
         #[cfg(test)]
-        self.urged.borrow_mut().push(serial);
-        self.compile.as_ref().is_some_and(|c| c.urge(serial))
+        self.urged.borrow_mut().push((serial, need));
+        self.compile.as_ref().is_some_and(|c| c.urge(serial, need))
     }
 
     /// Hands a job to the compile threads; false when none is left to take it.
@@ -1167,7 +1185,7 @@ impl<'g> Pipelines<'g> {
                     built: None,
                     ms: 0,
                     grown: 0,
-                    urgent: false,
+                    need: Need::Part,
                     key: key.clone(),
                     work,
                     layout: vk::PipelineLayout::null(),
@@ -1197,7 +1215,7 @@ impl<'g> Pipelines<'g> {
                     built: None,
                     ms: 0,
                     grown: 0,
-                    urgent: false,
+                    need: Need::Part,
                     key: key.clone(),
                     work,
                     layout: b.layouts.layout,
@@ -3242,7 +3260,7 @@ fn build_compute(
         built: None,
         ms: 0,
         grown: 0,
-        urgent: false,
+        need: Need::Part,
         key: (pd.serial, false, Vec::new(), 0),
         work,
         layout: built.layouts.layout,
@@ -4156,7 +4174,7 @@ mod tests {
             built: None,
             ms: 0,
             grown: 0,
-            urgent: false,
+            need: super::Need::Part,
             key,
             work: Work::Compute {
                 words,
