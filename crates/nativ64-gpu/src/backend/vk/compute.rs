@@ -166,7 +166,7 @@ impl VkBackend<'_> {
             if wait || super::stale::enabled() {
                 writes = Some(self.stale_writes(pd));
             }
-            if wait && writes.as_ref().is_some_and(|w| !w.is_empty()) {
+            if wait && writes.as_deref().is_some_and(super::stale::writes_state) {
                 self.draw.pipelines.urge(pd.serial, Need::State);
                 let left = self.writer_wait.allow(pd.serial, self.frames);
                 if !left.is_zero() {
@@ -917,6 +917,74 @@ pub(super) mod tests {
         // SAFETY: a live pipeline object of ours.
         assert_eq!(frame, [unsafe { pipeline_data(pass) }.unwrap().serial]);
         drop(permit);
+    }
+
+    /// Only a program that writes a small buffer (a counter, an argument record) is waited
+    /// for: the large ones are skipped at once.
+    #[test]
+    fn only_a_writer_of_a_small_buffer_is_waited_for() {
+        use super::super::pipeline::{hold_compile_budget, Need};
+        use super::super::replay::tests::buffer;
+        use super::super::stale::MAX_STATE;
+        use crate::shader::native::UsedResource;
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        for (size, waits) in [(MAX_STATE, 1), (MAX_STATE + 256, 0)] {
+            TEST_ASYNC_WORDS.with(|c| c.set(0));
+            let mut b = VkBackend::new(&g);
+            TEST_ASYNC_WORDS.with(|c| c.set(usize::MAX));
+            b.writer_wait =
+                super::super::writerwait::Budget::new(std::time::Duration::from_millis(20));
+            let (_, table, index) = unordered(4);
+            let data = title_memory(&vec![0u8; size as usize]);
+            // SAFETY: committed title memory of `size` bytes.
+            let res =
+                buffer(unsafe { std::slice::from_raw_parts_mut(data as *mut u8, size as usize) });
+            let views = title_memory(&[0u8; 256]);
+            // SAFETY: a live resource, no description, a slot in title memory.
+            unsafe {
+                create_unordered_access_view(
+                    std::ptr::null_mut(),
+                    res as *mut _,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    views,
+                )
+            };
+            let pipe = compute_pipeline(Some(WRITER));
+            // SAFETY: the object was just made.
+            let serial = unsafe { pipeline_data(pipe) }.unwrap().serial;
+            b.stale.set_used(
+                serial,
+                vec![UsedResource {
+                    kind: 3,
+                    root_type: 3,
+                    table_offset: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    descriptor_dwords: 4,
+                    first_user_dword: 0,
+                    root_slot: 3,
+                }],
+            );
+            let mut list = dispatch(pipe, title_memory(&[0; 64]), index, table);
+            list.insert(
+                1,
+                Command::RootTable {
+                    compute: true,
+                    slot: 3,
+                    handle: views,
+                },
+            );
+            // nothing is built while this is held
+            let permit = hold_compile_budget();
+            b.execute(&[list]);
+            assert_eq!(b.stats.dispatch_skips.compiling, 1, "{:?}", b.stats);
+            assert_eq!(b.writer_wait.new_frame().waits, waits, "{size} bytes");
+            let urged = b.draw.pipelines.urged.borrow();
+            assert_eq!(urged.iter().any(|u| u.1 == Need::State), waits == 1);
+            drop(permit);
+        }
     }
 
     #[test]

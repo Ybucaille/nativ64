@@ -50,6 +50,13 @@ pub(super) fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var("NATIV64_STALE_CHAIN").as_deref() != Ok("0"))
 }
 
+/// Whether one of `writes` is a small buffer, the persistent state worth waiting for.
+pub(super) fn writes_state(writes: &[Range]) -> bool {
+    writes
+        .iter()
+        .any(|&(s, e)| e.saturating_sub(s) <= MAX_STATE)
+}
+
 /// Whether two half-open ranges share an address (adjacent ranges do not).
 pub(super) fn overlaps(a: Range, b: Range) -> bool {
     a.0 < a.1 && b.0 < b.1 && a.0 < b.1 && b.0 < a.1
@@ -138,6 +145,12 @@ impl StaleChain {
     /// Drops the entries whose root is no longer pending.
     pub fn prune(&mut self, pending: impl Fn(u64) -> bool) {
         self.entries.retain(|e| pending(e.2));
+    }
+
+    /// A test's table for `serial`, whose blob is not a real one.
+    #[cfg(test)]
+    pub fn set_used(&mut self, serial: u64, used: Vec<UsedResource>) {
+        self.used.insert(serial, Rc::new(used));
     }
 
     /// The used-resource table of the compute blob of pipeline `serial`.
