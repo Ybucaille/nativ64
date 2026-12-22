@@ -1056,6 +1056,8 @@ fa020238014005ff	v_or_b32_dpp v1, v1, v1 row_mirror row_mask:0xf bank_mask:0xf f
 08020a7e	v_mov_b32_e32 v5, s8
 07020c7e	v_mov_b32_e32 v6, s7
 02cb027e	v_swap_b32 v1, v2
+0010c0e001020380	buffer_atomic_swap v2, v1, s[12:15], 0 offen
+0050c0e001020380	buffer_atomic_swap v2, v1, s[12:15], 0 offen glc
 1000c8e000020380	buffer_atomic_add v2, off, s[12:15], 0 offset:16
 1050c8e001020380	buffer_atomic_add v2, v1, s[12:15], 0 offen offset:16 glc
 1000e0e000020380	buffer_atomic_umax v2, off, s[12:15], 0 offset:16

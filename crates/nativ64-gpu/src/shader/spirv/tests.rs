@@ -12043,9 +12043,11 @@ pub(crate) mod stage {
     }
 
     #[test]
-    fn buffer_atomic_add_and_umax_use_their_native_device_atomics() {
-        // (instruction, SPIR-V opcode: AtomicIAdd, AtomicUMax)
+    fn buffer_atomics_use_their_native_device_operations() {
+        // (instruction, SPIR-V opcode: AtomicExchange, AtomicIAdd, AtomicUMax)
         for (line, opcode) in [
+            ("buffer_atomic_swap v2, v1, s[12:15], 0 offen", 229),
+            ("buffer_atomic_swap v2, v1, s[12:15], 0 offen glc", 229),
             ("buffer_atomic_add v2, off, s[12:15], 0 offset:16", 234),
             (
                 "buffer_atomic_add v2, v1, s[12:15], 0 offen offset:16 glc",

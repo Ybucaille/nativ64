@@ -3404,6 +3404,7 @@ impl<'a> Tr<'a> {
         let d16 = tail.contains("_format_d16_");
         // the 32-bit read-modify-write atomics with a native SPIR-V operation
         let atomic = match name {
+            "buffer_atomic_swap" => Some(Op::AtomicExchange),
             "buffer_atomic_add" => Some(Op::AtomicIAdd),
             "buffer_atomic_sub" => Some(Op::AtomicISub),
             "buffer_atomic_smin" => Some(Op::AtomicSMin),
