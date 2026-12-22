@@ -231,8 +231,23 @@ pub fn queued() -> (usize, usize) {
 #[cfg(test)]
 type CompileGate = Arc<(Mutex<bool>, Condvar)>;
 
-/// The queued job a compile thread takes next, from each one's `(urgent, words)`: an urgent
-/// one first (a dispatch waits for it), the smallest module among equals.
+/// Words of SPIR-V a word of a console compute module becomes, roughly: 44 to 61 measured on
+/// all but one of the modules of 700 words and more (109 for that one).
+const RAW_EXPANSION: usize = 50;
+
+/// The expected cost of a compile, in translated words. A module deferred whole (`raw`) holds
+/// console code, a small part of the words the driver will get: ranked by its own size it
+/// would pass modules that compile many times faster.
+fn queue_cost(words: usize, raw: bool) -> usize {
+    if raw {
+        words.saturating_mul(RAW_EXPANSION)
+    } else {
+        words
+    }
+}
+
+/// The queued job a compile thread takes next, from each one's `(urgent, cost)` (`Work::cost`):
+/// an urgent one first (a dispatch waits for it), the cheapest module among equals.
 fn next_job(jobs: &[(bool, usize)]) -> Option<usize> {
     (0..jobs.len()).min_by_key(|&i| (!jobs[i].0, jobs[i].1))
 }
@@ -282,7 +297,7 @@ impl Worker {
                                     return;
                                 }
                                 let plan: Vec<(bool, usize)> =
-                                    g.0.iter().map(|j| (j.urgent, j.work.size())).collect();
+                                    g.0.iter().map(|j| (j.urgent, j.work.cost())).collect();
                                 let at = next_job(&plan);
                                 if let Some(at) = at {
                                     let job = g.0.swap_remove(at);
@@ -491,6 +506,11 @@ impl Work {
             full: false,
             samplers: Vec::new(),
         }
+    }
+
+    /// What the compile is expected to cost: the order of the queue.
+    fn cost(&self) -> usize {
+        queue_cost(self.size(), matches!(self, Work::ComputeRaw { .. }))
     }
 
     /// The module's size in words (graphics: all stages).
@@ -4256,6 +4276,22 @@ mod tests {
         assert_eq!(next_job(&[(false, 10), (true, 900)]), Some(1));
         assert_eq!(next_job(&[(false, 10), (true, 900), (true, 500)]), Some(2));
         assert_eq!(next_job(&[(false, 30), (false, 10), (false, 20)]), Some(1));
+    }
+
+    /// A module deferred whole is ranked by what it becomes, not by its console code: 16,000
+    /// words of it make about 900,000, and pass after a translated module of 190,000. A small
+    /// one still goes first.
+    #[test]
+    fn a_raw_module_is_queued_by_its_translated_size() {
+        use super::{next_job, queue_cost};
+        let raw = |words| (false, queue_cost(words, true));
+        let translated = |words| (false, queue_cost(words, false));
+        assert_eq!(next_job(&[raw(16_247), translated(185_907)]), Some(1));
+        assert_eq!(next_job(&[translated(185_907), raw(341)]), Some(1));
+        // the same order among the jobs a dispatch waits for
+        let urgent = |(_, cost)| (true, cost);
+        let jobs = [urgent(raw(16_247)), urgent(translated(185_907)), raw(341)];
+        assert_eq!(next_job(&jobs), Some(1));
     }
 
     fn compute_job(
