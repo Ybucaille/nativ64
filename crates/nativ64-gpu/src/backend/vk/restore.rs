@@ -227,6 +227,8 @@ impl VkBackend<'_> {
         if failure.is_none() && done.is_ok() {
             // the depth plane now holds the newest data, whatever its colour twin held
             self.set_behind(res, super::twin::Behind::Colour);
+            // the capture holds what the GPU wrote: a placed view at this address reads it too
+            self.own(res);
         }
         if let Some(f) = failure {
             return Err(f);

@@ -3826,19 +3826,8 @@ pub(super) mod tests {
         assert_eq!(placed.map(|t| t.uploads), Some(1));
     }
 
-    #[test]
-    fn a_placed_view_reads_what_the_gpu_wrote_at_its_address() {
-        use super::super::rgb9e5::pack;
-        let _changes = crate::backend::vk::tests::gpu_changes_lock();
-        let Some(g) = gpu_or_skip() else { return };
-        let mut b = VkBackend::new(&g);
-        let pipe = sampling_pipeline(stage::draw_ps_sampling_a_heap_sampler());
-        let target = texture(16, 8, 28, TARGET);
-        // a shared exponent texture the title loads red, at the address of a R32_UINT one
-        let pd = desc(4, 4, 1, 67, 0, 0);
-        let red = pack([1.0, 0.0, 0.0]).to_le_bytes();
-        let memory = tiled_memory(&pd, |_, _, _, _| red.to_vec());
-        let writer = resource_at(memory, desc(4, 4, 1, 42, 4, 0));
+    /// A table whose texture is a placed view of `pd` at `memory`, with a sampler.
+    fn placed_view_table(pd: ResourceDesc, memory: u64) -> u64 {
         // SAFETY: `ResourceDesc` is 56 bytes of integers.
         let rd: [u32; 14] = unsafe { std::mem::transmute(pd) };
         let mut vd = [0u32; 16];
@@ -3859,6 +3848,23 @@ pub(super) mod tests {
             )
         };
         sampler(1, t + 0x40);
+        t
+    }
+
+    #[test]
+    fn a_placed_view_reads_what_the_gpu_wrote_at_its_address() {
+        use super::super::rgb9e5::pack;
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let pipe = sampling_pipeline(stage::draw_ps_sampling_a_heap_sampler());
+        let target = texture(16, 8, 28, TARGET);
+        // a shared exponent texture the title loads red, at the address of a R32_UINT one
+        let pd = desc(4, 4, 1, 67, 0, 0);
+        let red = pack([1.0, 0.0, 0.0]).to_le_bytes();
+        let memory = tiled_memory(&pd, |_, _, _, _| red.to_vec());
+        let writer = resource_at(memory, desc(4, 4, 1, 42, 4, 0));
+        let t = placed_view_table(pd, memory);
         b.execute(&[textured_draw(pipe, rtv(target), t)]);
         assert!(all_pixels(&b.read_back(target).unwrap(), [255, 0, 0, 255]));
         // the GPU writes green through the integer resource: the placed view reads it
@@ -3891,6 +3897,41 @@ pub(super) mod tests {
         release(writer);
         b.execute(&[textured_draw(pipe, rtv(target), t)]);
         assert!(all_pixels(&b.read_back(target).unwrap(), [0, 0, 255, 255]));
+    }
+
+    #[test]
+    fn a_placed_view_reads_a_restored_image_at_its_address() {
+        use super::super::rgb9e5::pack;
+        use crate::capture::file::{ImageCapture, ImageHeader, ImageSub};
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let pipe = sampling_pipeline(stage::draw_ps_sampling_a_heap_sampler());
+        let target = texture(16, 8, 28, TARGET);
+        // the title's memory never saw the texels the GPU wrote as integers before the capture
+        let pd = desc(4, 4, 1, 67, 0, 0);
+        let memory = tiled_memory(&pd, |_, _, _, _| vec![0; 4]);
+        let wd = desc(4, 4, 1, 42, 4, 0);
+        let writer = resource_at(memory, wd);
+        let t = placed_view_table(pd, memory);
+        let green = pack([0.0, 1.0, 0.0]).to_le_bytes();
+        b.restore_image(&ImageCapture {
+            header: ImageHeader {
+                obj: writer,
+                address: memory,
+                desc: wd,
+                format: vk::Format::R32_UINT.as_raw(),
+            },
+            subs: vec![ImageSub {
+                aspect: vk::ImageAspectFlags::COLOR.as_raw(),
+                mip: 0,
+                layer: 0,
+                data: green.repeat(16),
+            }],
+        })
+        .unwrap();
+        b.execute(&[textured_draw(pipe, rtv(target), t)]);
+        assert!(all_pixels(&b.read_back(target).unwrap(), [0, 255, 0, 255]));
     }
 
     #[test]
