@@ -15,7 +15,7 @@ ash = { version = "0.38", features = ["loaded"] }
 png = "0.18"
 spirv = "0.4.0"
 wayland-client = { version = "0.31", features = ["system", "dlopen"] }
-wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 
 [[bin]]
 name = "nativ64-vkdemo"
