@@ -1337,10 +1337,11 @@ fn upload(
     }
     // The range changed and is uploaded: a hole page must read as zeros without being read (a
     // read would make the pool allocate it), so the copy is made only now, and only when a page
-    // of the range is a hole.
+    // of the range is a hole. The title may have filled the last hole since `any_holes` was
+    // read: no copy then, the range is read in place.
     // SAFETY: as above.
     let gathered = if any_holes && !holes {
-        Some(unsafe { crate::xmem::copy_skipping_holes(at, size) }.expect("a hole in the range"))
+        unsafe { crate::xmem::copy_skipping_holes(at, size) }
     } else {
         None
     };
