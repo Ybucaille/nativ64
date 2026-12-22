@@ -7102,6 +7102,16 @@ pub(crate) mod stage {
                 .0;
             assert!(decorations(&w).contains(&(position, invariant, vec![])));
             assert_eq!(count(&w, invariant, &[]), 1);
+            // the A/B switch gives the output of before
+            let host = crate::shader::spirv::Host {
+                fused_positions: true,
+                ..Default::default()
+            };
+            let w = io::translate_stage_on(&p, &[], None, 32, host)
+                .unwrap()
+                .words;
+            validate(&w);
+            assert!(!decorations(&w).iter().any(|d| d.1 == invariant));
         }
     }
 

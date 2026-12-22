@@ -406,6 +406,7 @@ impl Gpu {
             compute_derivatives: self.caps.compute_derivatives,
             mesh_alloc_counts: self.mesh_alloc_counts,
             typed_store_cas: crate::shader::spirv::emit::typed_store_cas_env(),
+            fused_positions: crate::shader::spirv::emit::fused_positions_env(),
             small_stores: self.caps.small_stores,
             paired_waves: self.paired_waves(),
             full_waves_64: self

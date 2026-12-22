@@ -888,6 +888,9 @@ pub struct Host {
     /// Force the old per-component CAS lowering of `buffer_store_format_xyzw`
     /// (`NATIV64_TYPED_STORE_CAS=1`): the old path, kept for A/B runs.
     pub typed_store_cas: bool,
+    /// Let the host fuse and reorder position arithmetic as it likes
+    /// (`NATIV64_FUSED_POSITION=1`): the old output, kept for A/B runs.
+    pub fused_positions: bool,
     /// `storageBuffer16BitAccess` and `storageBuffer8BitAccess`: a component of 8 or 16 bits is
     /// written by a store of its width, not by a compare-exchange loop on its dword.
     pub small_stores: bool,
@@ -919,6 +922,7 @@ impl Default for Host {
             compute_derivatives: Some(ComputeDerivatives::Khr),
             mesh_alloc_counts: false,
             typed_store_cas: false,
+            fused_positions: false,
             small_stores: true,
             integer_dot: true,
             branched_loads: BRANCHED_LOADS,
@@ -1011,6 +1015,12 @@ pub fn mesh_alloc_counts_env() -> bool {
 pub fn typed_store_cas_env() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("NATIV64_TYPED_STORE_CAS").as_deref() == Ok("1"))
+}
+
+/// `NATIV64_FUSED_POSITION=1` (read once): `Host::fused_positions` for the run.
+pub fn fused_positions_env() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NATIV64_FUSED_POSITION").as_deref() == Ok("1"))
 }
 
 /// Translates a structured program to the probe module.
@@ -1137,7 +1147,8 @@ fn build_once<'a>(
     g.branched_loads = branched_loads;
     g.initial_mode = f.mode;
     g.dot4 = host.integer_dot;
-    g.positions = matches!(io, Some(StageIo::Vertex(_) | StageIo::Mesh(_)));
+    g.positions =
+        !host.fused_positions && matches!(io, Some(StageIo::Vertex(_) | StageIo::Mesh(_)));
     let (tu, tb) = (g.t_u32(), g.t_bool());
     let pu = g.t_ptr(StorageClass::Private, tu);
     let pb = g.t_ptr(StorageClass::Private, tb);

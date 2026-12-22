@@ -2236,6 +2236,8 @@ it says otherwise.
    storage: title memory is on the other side of the bus, where each atomic is a round trip.
    `NATIV64_TYPED_STORE_CAS=1` brings the loop back for every component below a dword, to
    compare. Bounds and EXEC guard each write.
+- A vertex or mesh program declares its position invariant and forbids the contraction of its
+  f32 sums and products. `NATIV64_FUSED_POSITION=1` drops both, to compare.
    Other format-store widths remain refused. `buffer_store_format_d16_xyzw` and
    its MTBUF form unpack x/y and z/w from two VGPRs before this same conversion:
    zero extension for UINT, sign extension for SINT, exact f16-to-f32 widening

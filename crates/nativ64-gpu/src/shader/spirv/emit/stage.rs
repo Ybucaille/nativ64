@@ -1423,7 +1423,9 @@ impl<'a> Tr<'a> {
                             .decorate(v, Decoration::BuiltIn, &[BuiltIn::Position as u32]);
                         // A title draws the same surface with several programs and compares
                         // depths for equality: without this the host rounds each its own way.
-                        self.g.m.decorate(v, Decoration::Invariant, &[]);
+                        if self.g.positions {
+                            self.g.m.decorate(v, Decoration::Invariant, &[]);
+                        }
                         self.st().position = Some(v);
                         v
                     }

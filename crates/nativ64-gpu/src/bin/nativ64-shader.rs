@@ -1067,6 +1067,7 @@ fn host(paired: bool) -> shader::spirv::Host {
             shader::spirv::PairWaves::Off
         },
         typed_store_cas: shader::spirv::emit::typed_store_cas_env(),
+        fused_positions: shader::spirv::emit::fused_positions_env(),
         ..Default::default()
     }
 }
