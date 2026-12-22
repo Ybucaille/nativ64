@@ -73,7 +73,10 @@ fn default_period(gpu: &super::Gpu) -> Option<Duration> {
         let mut driver = ash::vk::PhysicalDeviceDriverProperties::default();
         let mut p2 = ash::vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
         // SAFETY: a query on the physical device of this instance.
-        unsafe { gpu.instance.get_physical_device_properties2(gpu.phys, &mut p2) };
+        unsafe {
+            gpu.instance
+                .get_physical_device_properties2(gpu.phys, &mut p2)
+        };
         driver.driver_id == ash::vk::DriverId::NVIDIA_PROPRIETARY
     });
     nvidia.then_some(NVIDIA_PERIOD)
