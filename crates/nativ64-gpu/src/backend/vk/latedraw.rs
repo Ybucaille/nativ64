@@ -150,17 +150,29 @@ impl LateDraws {
     }
 }
 
-/// Appends to `out` the committed bytes at title address `address`, `len` at most.
+/// Appends to `out` the bytes at `address`, `len` at most: committed title memory, or the
+/// own memory of a live descriptor heap (not in the title's memory table).
 fn read(out: &mut Vec<u8>, address: u64, len: usize) {
     out.extend(address.to_le_bytes());
-    let Some((_, end)) = nativ64::api_ms_win_core_memory::committed_run(address as usize) else {
-        return;
+    let at = address as usize;
+    let end = match nativ64::api_ms_win_core_memory::committed_run(at) {
+        Some((_, end)) => {
+            super::capture::note(address, len.min(end - at) as u64);
+            end
+        }
+        None => match crate::d3d12::descriptor::heap_ranges()
+            .into_iter()
+            .find(|&(a, n)| a <= at && at < a + n)
+        {
+            Some((a, n)) => a + n,
+            None => return,
+        },
     };
-    let n = len.min(end.saturating_sub(address as usize));
-    super::capture::note(address, n as u64);
     super::overlap::cpu_access();
-    // SAFETY: inside one committed run of the title's memory.
-    out.extend_from_slice(unsafe { std::slice::from_raw_parts(address as *const u8, n) });
+    // SAFETY: inside one committed run of the title's memory, or one heap's allocation.
+    out.extend_from_slice(unsafe {
+        std::slice::from_raw_parts(at as *const u8, len.min(end - at))
+    });
 }
 
 /// A hash of the memory a draw with the state `list` reads through its root views, its root
@@ -390,5 +402,36 @@ mod tests {
             let v = decide(state, gone, written, || changed);
             assert!(matches!(v, Verdict::Drop(_)), "{v:?}");
         }
+    }
+
+    /// A root table in a descriptor heap's own memory, which is not title memory: its
+    /// descriptors are part of what the draw reads.
+    #[test]
+    fn a_table_in_a_descriptor_heaps_own_memory_is_hashed() {
+        use crate::d3d12::descriptor::{
+            create_descriptor_heap, DescriptorHeapData, DESCRIPTOR_HEAP_IIDS,
+        };
+        // kind 0 (views), 16 descriptors; the zero words after the description are no placement
+        let desc = [0u32, 16, 0, 0, 0, 0, 0, 0];
+        let mut heap = std::ptr::null_mut();
+        // SAFETY: a description with room after it, and a valid out pointer.
+        let hr = unsafe {
+            create_descriptor_heap(
+                std::ptr::null_mut(),
+                desc.as_ptr().cast(),
+                &DESCRIPTOR_HEAP_IIDS[0],
+                &mut heap,
+            )
+        };
+        assert_eq!(hr, 0);
+        // SAFETY: the heap object just made.
+        let start = unsafe { XObject::<DescriptorHeapData>::data(heap) }.start;
+        let mut list = ListState::default();
+        list.root.tables.insert(0, start);
+        let before = inputs_hash(&list);
+        assert_eq!(inputs_hash(&list), before);
+        // SAFETY: inside the heap's own memory.
+        unsafe { (start as *mut u8).add(40).write(1) };
+        assert_ne!(inputs_hash(&list), before);
     }
 }
