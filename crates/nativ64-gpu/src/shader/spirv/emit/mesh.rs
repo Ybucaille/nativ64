@@ -389,6 +389,7 @@ impl<'a> Tr<'a> {
         self.g
             .m
             .decorate(position, Decoration::BuiltIn, &[BuiltIn::Position as u32]);
+        self.g.m.decorate(position, Decoration::Invariant, &[]);
         let mut copies = vec![(position, v4, private, None)];
         let locations: BTreeSet<u32> = m
             .params

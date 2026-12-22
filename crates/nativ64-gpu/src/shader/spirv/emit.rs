@@ -139,6 +139,10 @@ pub struct Gen {
     initial_mode: u32,
     /// The host has `shaderIntegerDotProduct`: packed byte dot products are one instruction.
     dot4: bool,
+    /// The program exports a position: its f32 sums and products round one by one, as the
+    /// console's do. Fused by the host in one program and not in another, the same surface
+    /// gets two depths, and a pass that tests against the depth of an earlier one has holes.
+    positions: bool,
     /// Raw function words at which to check the retained prefix again.
     size_check_at: usize,
     /// Guarded loads emitted so far in the entry function (not those of `shared_function`).
@@ -180,6 +184,7 @@ impl Gen {
             mode: None,
             initial_mode: crate::shader::native::DEFAULT_MODE,
             dot4: false,
+            positions: false,
             size_check_at: usize::MAX,
             guarded_loads: 0,
             branched_loads: usize::MAX,
@@ -613,6 +618,9 @@ impl Backend for Gen {
             FBin::Mul => Op::FMul,
         };
         let r = self.op(o, t, &[fa, fb]);
+        if self.positions {
+            self.m.decorate(r, Decoration::NoContraction, &[]);
+        }
         self.as_bits(r)
     }
 
@@ -1125,6 +1133,7 @@ fn build_once<'a>(
     g.branched_loads = branched_loads;
     g.initial_mode = f.mode;
     g.dot4 = host.integer_dot;
+    g.positions = matches!(io, Some(StageIo::Vertex(_) | StageIo::Mesh(_)));
     let (tu, tb) = (g.t_u32(), g.t_bool());
     let pu = g.t_ptr(StorageClass::Private, tu);
     let pb = g.t_ptr(StorageClass::Private, tb);

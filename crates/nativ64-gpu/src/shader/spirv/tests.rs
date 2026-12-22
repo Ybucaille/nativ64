@@ -7087,6 +7087,55 @@ pub(crate) mod stage {
             .any(|(op, o)| *op == 59 && o.get(2) == Some(&9)));
     }
 
+    /// The depth of a surface must be the same in every program that draws it: a second pass
+    /// over it compares for equality.
+    #[test]
+    fn the_exported_position_is_invariant() {
+        let invariant = spirv::Decoration::Invariant as u32;
+        let mesh = mesh_blob(&mesh_lines(&[]), false, |_, _| {});
+        for p in [vs_blob(), mesh] {
+            let w = io::translate_stage(&p, &[], None, 32).unwrap().words;
+            validate(&w);
+            let position = (decorations(&w).iter())
+                .find(|d| d.1 == BUILT_IN && d.2 == [0])
+                .unwrap()
+                .0;
+            assert!(decorations(&w).contains(&(position, invariant, vec![])));
+            assert_eq!(count(&w, invariant, &[]), 1);
+        }
+    }
+
+    /// The console rounds the product and the sum of `v_mac_f32`; a host that fuses them in one
+    /// program and not in the next one gives a surface two depths.
+    #[test]
+    fn a_position_program_never_fuses_its_products_and_sums() {
+        let no_contraction = spirv::Decoration::NoContraction as u32;
+        const MAC: &str = "v_mac_f32 v4, v5, v4";
+        let mut lines = VS_CODE.to_vec();
+        lines.insert(1, MAC);
+        let vertex = blob(
+            true,
+            &prog(&lines),
+            sig(&[("POSITION", 0, 0, 1, 0xf)]),
+            sigs(),
+            |p, e| {
+                p[e + 0x24..e + 0x29].copy_from_slice(&[1, 1, 3, 4, 1]);
+                put32(p, e + 0x188, 3);
+            },
+        );
+        let w = io::translate_stage(&vertex, &[], None, 32).unwrap().words;
+        validate(&w);
+        let ops: Vec<u32> = (insts(&w).iter())
+            .filter(|(op, _)| [129, 131, 133].contains(op)) // OpFAdd, OpFSub, OpFMul
+            .map(|(_, o)| o[1])
+            .collect();
+        assert!(ops.len() >= 2);
+        let d = decorations(&w);
+        for id in ops {
+            assert!(d.contains(&(id, no_contraction, vec![])), "%{id}");
+        }
+    }
+
     #[test]
     fn pixel_entry_raises_interpolation_to_inputs() {
         let w = translate(&ps_blob(0x2, &PS_CODE), None);
