@@ -124,6 +124,8 @@ pub struct VsIo {
     pub halves: BTreeMap<u32, HalfInput>,
     /// The stage data lists clip distance outputs (usage 7).
     pub clip: bool,
+    /// The used-resource rows of the tables (SRVs and UAVs).
+    pub used: Vec<CsUsed>,
 }
 
 /// What a pixel-shader input VGPR holds.
@@ -191,9 +193,11 @@ pub struct PsIo {
     pub hdr: Vec<Option<u32>>,
     /// MRT1 is the second source for target 0, rather than a separate render target.
     pub dual_source: bool,
+    /// The used-resource rows of the tables (SRVs and UAVs).
+    pub used: Vec<CsUsed>,
 }
 
-/// A used-resource row of a compute program: a descriptor at a byte offset of the table the
+/// A used-resource row of a program: a descriptor at a byte offset of the table the
 /// user SGPR `sgpr` holds, and what it is (`UsedResource::kind`: 0 SRV, 3 UAV).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CsUsed {
@@ -321,17 +325,18 @@ impl StageIo {
     /// ...): only compute and mesh programs know, from their used-resource rows.
     pub fn descriptor_kind(&self, sgpr: u16, offset: u32) -> Option<u8> {
         let used = match self {
+            Self::Vertex(v) => &v.used,
+            Self::Pixel(p) => &p.used,
             Self::Compute(c) => &c.used,
             Self::Mesh(m) => &m.used,
-            _ => return None,
         };
         used.iter()
             .find(|u| u.sgpr == sgpr && u.offset == offset)
             .map(|u| u.kind)
     }
 
-    /// Whether a used-resource row calls some descriptor a UAV (compute and mesh programs;
-    /// the other stages carry no rows and have none).
+    /// Whether a used-resource row of a compute or mesh program calls some descriptor a UAV
+    /// (false for the other stages, whose image writes are looked at instead).
     pub fn has_uav_rows(&self) -> bool {
         match self {
             Self::Compute(c) => &c.used,
@@ -688,6 +693,7 @@ fn vs_io(p: &ParsedShader, rec: &Record, link: Option<&Link>) -> Option<VsIo> {
         params,
         halves: link.map(|l| l.halves.clone()).unwrap_or_default(),
         clip: d.outputs.iter().any(|o| o.usage == 7),
+        used: used_rows(rec, 0),
     })
 }
 
@@ -790,6 +796,7 @@ fn ps_io(rec: &Record, targets: &[u32], link: Option<&Link>) -> Option<PsIo> {
             .map(|&f| hdr_max(f).map(f32::to_bits))
             .collect(),
         dual_source: false,
+        used: used_rows(rec, 0),
     })
 }
 

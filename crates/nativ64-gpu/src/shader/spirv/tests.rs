@@ -8425,6 +8425,51 @@ pub(crate) mod stage {
     }
 
     #[test]
+    fn a_pixel_image_load_at_a_constant_offset_reads_the_binding_of_its_view() {
+        let load = "image_load v[8:11], v[0:1], s[0:7] dmask:0xf dim:SQ_RSRC_IMG_2D unorm";
+        let store =
+            "image_store v[8:11], [v0, v1, v6], s[16:23] dmask:0xf dim:SQ_RSRC_IMG_3D unorm";
+        // the loaded slot is at offset 0 of the table s8 holds; `kind` is what its row says
+        let program = |kind: Option<u8>, stores: bool| {
+            let mut lines = vec![
+                "v_mov_b32 v0, 0",
+                "s_mov_b32 s9, 0",
+                "s_load_dwordx8 s[0:7], s[8:9], 0x0",
+                "s_lshl_b32 s10, s8, 5",
+                "s_add_u32 s2, s8, s10",
+                "s_mov_b32 s3, 0",
+                "s_load_dwordx8 s[16:23], s[2:3], 0x20",
+                load,
+            ];
+            if stores {
+                lines.push(store);
+            }
+            let p = ps_blob_with(0, &ps_after(&[], &lines), |p| {
+                one_table(p);
+                put32(p, PS_AT + 0x3c, u32::from(kind.is_some()));
+                p[0x230..0x244].fill(0);
+                p[0x230] = kind.unwrap_or(0);
+                p[0x231] = 3; // a table
+                p[0x240] = 8; // descriptor dwords
+                p[0x241] = 8; // first user dword
+            });
+            let t = translate_full(&p, None);
+            validate(&t.words);
+            (
+                count_op(&t.words, OP_IMAGE_FETCH),
+                count_op(&t.words, OP_IMAGE_READ),
+            )
+        };
+        // a fetch reads binding 0 and its unsigned twin, a storage read one of three classes
+        assert_eq!(program(Some(3), true), (0, 3)); // the UAV the program also writes
+        assert_eq!(program(Some(3), false), (0, 3));
+        assert_eq!(program(Some(0), true), (2, 0));
+        // no row: the view's record decides once the program writes images
+        assert_eq!(program(None, true), (2, 3));
+        assert_eq!(program(None, false), (2, 0));
+    }
+
+    #[test]
     fn table_address_restored_from_scalar_spill_lanes() {
         let program = |high| {
             let mut pre = vec![

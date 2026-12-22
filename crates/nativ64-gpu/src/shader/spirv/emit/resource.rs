@@ -4862,25 +4862,20 @@ impl<'a> Tr<'a> {
         if origin.is_none() && !loaded {
             return refuse("an image that is not loaded from a table slot at a constant offset");
         }
-        // Only compute and mesh programs carry used-resource rows. A load in a vertex or pixel
-        // program is taken as a read of an SRV (a typed texture fetch) [unverified: a UAV
-        // load in a graphics stage would be read through the wrong binding].
+        // Without a row, a load of a vertex or pixel program is taken as a read of an SRV (a
+        // typed texture fetch), unless the program writes images: the slot may then be a UAV,
+        // whose sampled binding is empty and reads 0, so the view's record decides.
+        let graphics = matches!(self.io(), StageIo::Vertex(_) | StageIo::Pixel(_));
+        let fetched = !write && graphics && !self.res().analysis.image_writes;
         let kind = match origin {
-            Some((sgpr, offset)) => self.io().descriptor_kind(sgpr, offset).or_else(|| {
-                let graphics = matches!(self.io(), StageIo::Vertex(_) | StageIo::Pixel(_));
-                (!write && graphics).then_some(0)
-            }),
+            Some((sgpr, offset)) => self
+                .io()
+                .descriptor_kind(sgpr, offset)
+                .or(fetched.then_some(0)),
             // a slot the program indexes at run time: a read is an SRV's when no row of the
             // program is a UAV (the rows do not say which slot is which)
-            None => {
-                let graphics = matches!(self.io(), StageIo::Vertex(_) | StageIo::Pixel(_));
-                // a graphics stage has no rows to say the slot is an SRV: with an image write in
-                // the program it may be the UAV that is written, which a fetch would misread
-                (!write
-                    && !self.io().has_uav_rows()
-                    && !(graphics && self.res().analysis.image_writes))
-                    .then_some(0)
-            }
+            // (of a graphics program, when it writes no image)
+            None => (!write && !self.io().has_uav_rows() && (!graphics || fetched)).then_some(0),
         };
         Ok((origin, kind))
     }
