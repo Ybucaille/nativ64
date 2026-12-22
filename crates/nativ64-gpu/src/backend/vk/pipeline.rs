@@ -38,7 +38,7 @@
 //! mapping fails the pipeline.
 
 use super::bindless::{Bindless, Layouts};
-use super::compilesched::{self, Budget, Lane, Scheduler, Step};
+use super::compilesched::{self, Budget, Lane, Rule, Scheduler, Step};
 use super::format::{self, FormatInfo, FLAG_DEPTH_STENCIL, FLAG_RENDER_TARGET};
 use super::sampler::SamplerCache;
 use super::{log_once, parallel, profile, Gpu};
@@ -231,9 +231,9 @@ fn prefetch_cap() -> usize {
 /// Threads of a batch that only translates (every compile deferred).
 const TRANSLATE_THREADS: usize = 4;
 
-/// Words of in-flight budget one prefetch compile takes: a batch's driver compiles then share
-/// the in-process budget with the slow lanes' instead of adding their memory on top of it.
-const PREFETCH_WORDS: usize = 16 * 1024; // the whole budget: a prefetch compile never overlaps another compile
+/// Words of in-flight budget one prefetch compile takes: the whole budget, so that it never
+/// overlaps another compile.
+const PREFETCH_WORDS: usize = usize::MAX;
 
 /// How many threads the helper lane has (`NATIV64_HELPER_THREADS`, default 3): each takes
 /// a helper child while the helper word budget allows, so the helper's modules compile in
@@ -327,13 +327,40 @@ impl Work {
     }
 }
 
-/// Words of modules the driver may compile at the same time, over every compile thread
-/// (`NATIV64_COMPILE_WORDS`): the driver's compiler holds many times a module's size in host
-/// memory, and the world's first frames queue hundreds of large modules that, on all the
-/// threads at once, took the process past its RAM budget.
+/// What may compile in this process at the same time, over every compile thread: the driver's
+/// compiler holds many times a module's size in host memory, and the world's first frames
+/// queue hundreds of large modules that, on all the threads at once, took the process past its
+/// RAM budget. Several run together while the memory there is allows it;
+/// `NATIV64_COMPILE_WORDS` bounds them by their words instead.
 fn compile_budget() -> &'static Arc<Budget> {
     static B: std::sync::OnceLock<Arc<Budget>> = std::sync::OnceLock::new();
-    B.get_or_init(|| Budget::new(env_words("NATIV64_COMPILE_WORDS").unwrap_or(16 * 1024)))
+    B.get_or_init(|| {
+        let rule = match env_words("NATIV64_COMPILE_WORDS") {
+            Some(words) => Rule::Words(words),
+            None => Rule::Memory(Box::new(|| {
+                compilesched::available_to_compiles(if helper_enabled() {
+                    HELPER_RESERVE
+                } else {
+                    0
+                })
+            })),
+        };
+        Budget::new(rule, compile_slots(parallel::workers(), helper_enabled()))
+    })
+}
+
+/// Memory left for the helper child that may start while the in-process compiles run.
+const HELPER_RESERVE: u64 = 1 << 30;
+
+/// Compiles this process may run at once: `spare` is every processor but two, left to the
+/// title, and each helper child compiles on one of them.
+fn compile_slots(spare: usize, helper: bool) -> usize {
+    let children = if helper {
+        crate::compile_helper::children()
+    } else {
+        0
+    };
+    spare.saturating_sub(children).max(1)
 }
 
 /// The words of helper children in flight at once (`NATIV64_HELPER_WORDS`, default 6M words,
@@ -344,7 +371,10 @@ fn compile_budget() -> &'static Arc<Budget> {
 /// and the run's 10G cap counts the children, so the default is one at a time.
 fn helper_budget() -> &'static Arc<Budget> {
     static B: std::sync::OnceLock<Arc<Budget>> = std::sync::OnceLock::new();
-    B.get_or_init(|| Budget::new(env_words("NATIV64_HELPER_WORDS").unwrap_or(6 * 1024 * 1024)))
+    B.get_or_init(|| {
+        let words = env_words("NATIV64_HELPER_WORDS").unwrap_or(6 * 1024 * 1024);
+        Budget::new(Rule::Words(words), usize::MAX)
+    })
 }
 
 fn env_words(name: &str) -> Option<usize> {
@@ -354,14 +384,9 @@ fn env_words(name: &str) -> Option<usize> {
 /// The compile threads of one `Pipelines`.
 fn compile_threads() -> Scheduler<Slow> {
     let spare = parallel::workers();
-    // by lane: translate, ordinary, giant, long graphics, helper
-    let counts = [
-        spare.min(2),
-        spare.min(4),
-        1,
-        1,
-        spare.min(helper_threads()),
-    ];
+    // by lane: translate, ordinary, giant, long graphics, helper. The budget bounds how many
+    // of the ordinary ones compile at once
+    let counts = [spare.min(2), spare, 1, 1, spare.min(helper_threads())];
     Scheduler::new(counts, compile_budget().clone(), helper_budget().clone())
 }
 

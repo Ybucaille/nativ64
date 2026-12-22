@@ -96,43 +96,119 @@ pub(super) fn next_job(jobs: &[(bool, usize)]) -> Option<usize> {
 /// How often a thread waiting for a budget looks again: the halt is not signalled to it.
 const BUDGET_PERIOD: Duration = Duration::from_millis(100);
 
-/// Words of modules that may be compiled at the same time. A module bigger than the budget
-/// runs alone. Permits are granted in arrival order, so a big module waiting for the others
-/// to end is not overtaken by a stream of small ones.
+/// What the driver's compiler holds in host memory while it compiles a module, per word of
+/// SPIR-V, and whatever its size. Measured on title runs with empty caches: the process grew
+/// by 150 to 200 MiB for the median graphics pipeline of 465k words and by 700 to 1260 MiB
+/// for the worst tenth (up to 2700 bytes a word); helper children peaked at 1400 to 1700
+/// bytes a word on modules above 300k words.
+const BYTES_PER_WORD: u64 = 2048;
+const BYTES_PER_JOB: u64 = 64 << 20;
+
+/// The most the compiles may hold together, however much memory is free: the players' goal is
+/// a title that stays under 10 GB, of which this is the compiler's share.
+const COMPILE_CEILING: u64 = 4 << 30;
+
+/// What stays free of the machine's available memory, and of the title's own cgroup limit
+/// (above the margin under which a helper child is killed, see `compile_helper`).
+const HOST_MARGIN: u64 = 2 << 30;
+const CGROUP_MARGIN: u64 = 1 << 30;
+
+/// The expected host memory of a compile of `words`.
+fn compile_bytes(words: usize) -> u64 {
+    (words as u64)
+        .saturating_mul(BYTES_PER_WORD)
+        .saturating_add(BYTES_PER_JOB)
+}
+
+/// What the compiles may still take: the lesser of the machine's `available` memory and the
+/// `room` under the title's cgroup limit, each less its margin, then less `reserve`.
+fn headroom(available: u64, room: Option<u64>, reserve: u64) -> u64 {
+    let machine = available.saturating_sub(HOST_MARGIN);
+    let group = room.map_or(u64::MAX, |r| r.saturating_sub(CGROUP_MARGIN));
+    machine.min(group).saturating_sub(reserve)
+}
+
+/// `MemAvailable` in bytes (0 when unreadable: one compile at a time).
+fn mem_available() -> u64 {
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|s| {
+            let l = s.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?;
+            l.split_whitespace().next()?.parse::<u64>().ok()
+        })
+        .map_or(0, |kib| kib << 10)
+}
+
+/// The memory the in-process compiles may take now, `reserve` being left for other takers.
+pub(super) fn available_to_compiles(reserve: u64) -> u64 {
+    headroom(
+        mem_available(),
+        crate::compile_helper::cgroup_room(),
+        reserve,
+    )
+}
+
+/// How a budget decides that one more compile may start beside those in flight.
+pub(super) enum Rule {
+    /// Up to this many words of modules in flight.
+    Words(usize),
+    /// Up to the memory there is: what the probe answers, and at most `COMPILE_CEILING`.
+    Memory(Box<dyn Fn() -> u64 + Send + Sync>),
+}
+
+/// What may be compiled at the same time. A job always starts when nothing else is in flight,
+/// so one that fits no budget runs alone. Permits are granted in arrival order, so a big
+/// module waiting for the others to end is not overtaken by a stream of small ones.
 pub(super) struct Budget {
     state: Mutex<BudgetState>,
     wake: Condvar,
-    limit: usize,
+    rule: Rule,
+    /// The most compiles at once, the long ones included: CPU threads are left to the title.
+    slots: usize,
 }
 
 #[derive(Default)]
 struct BudgetState {
-    /// Permits and words in flight.
+    /// Permits, their words and expected bytes in flight.
     jobs: usize,
     words: usize,
+    bytes: u64,
+    /// Long compiles in flight: they take a thread, and nobody waits for their end.
+    long: usize,
     /// Those waiting, in arrival order.
     next: u64,
     waiting: VecDeque<u64>,
 }
 
-/// A share of a budget, given back when dropped.
+/// A share of a budget, given back when dropped. `words` is `None` for a long compile.
 pub(super) struct Permit {
     budget: Arc<Budget>,
-    words: usize,
+    words: Option<usize>,
 }
 
 impl Budget {
-    pub(super) fn new(limit: usize) -> Arc<Budget> {
+    pub(super) fn new(rule: Rule, slots: usize) -> Arc<Budget> {
         Arc::new(Budget {
             state: Mutex::new(BudgetState::default()),
             wake: Condvar::new(),
-            limit,
+            rule,
+            slots,
         })
     }
 
     /// Whether `words` more may start now (always when nothing is in flight).
     fn fits(&self, s: &BudgetState, words: usize) -> bool {
-        s.jobs == 0 || s.words.saturating_add(words) <= self.limit
+        if s.jobs == 0 {
+            return true;
+        }
+        s.jobs + s.long < self.slots
+            && match &self.rule {
+                Rule::Words(limit) => s.words.saturating_add(words) <= *limit,
+                Rule::Memory(available) => {
+                    let bytes = s.bytes.saturating_add(compile_bytes(words));
+                    bytes <= COMPILE_CEILING && bytes <= available()
+                }
+            }
     }
 
     /// Waits for a permit of `words`; `None` once `halt` is set.
@@ -159,27 +235,52 @@ impl Budget {
         g.waiting.pop_front();
         g.jobs += 1;
         g.words = g.words.saturating_add(words);
+        g.bytes = g.bytes.saturating_add(compile_bytes(words));
         // the next one may fit too
         self.wake.notify_all();
         Some(Permit {
             budget: self.clone(),
-            words,
+            words: Some(words),
         })
+    }
+
+    /// The permit of a long compile, never waited for.
+    pub(super) fn long(self: &Arc<Self>) -> Permit {
+        lock(&self.state).long += 1;
+        Permit {
+            budget: self.clone(),
+            words: None,
+        }
     }
 
     /// `(permits, words)` in flight.
     #[cfg(test)]
     pub(super) fn inflight(&self) -> (usize, usize) {
         let g = lock(&self.state);
-        (g.jobs, g.words)
+        (g.jobs + g.long, g.words)
     }
 }
 
 impl Drop for Permit {
     fn drop(&mut self) {
         let mut g = lock(&self.budget.state);
-        g.jobs -= 1;
-        g.words = g.words.saturating_sub(self.words);
+        match self.words {
+            Some(words) => {
+                g.jobs -= 1;
+                // saturated sums of exclusive permits come back to zero when alone
+                g.words = if g.jobs == 0 {
+                    0
+                } else {
+                    g.words.saturating_sub(words)
+                };
+                g.bytes = if g.jobs == 0 {
+                    0
+                } else {
+                    g.bytes.saturating_sub(compile_bytes(words))
+                };
+            }
+            None => g.long -= 1,
+        }
         drop(g);
         self.budget.wake.notify_all();
     }
@@ -408,7 +509,8 @@ fn work<J: Job>(shared: &Arc<Shared<J>>, lane: Lane, sent: &Sender<J::Done>) {
             };
             // the permit first: a job waiting for it holds no words in memory
             let permit = match lane {
-                Lane::Translate | Lane::Long => None,
+                Lane::Translate => None,
+                Lane::Long => Some(shared.budget.long()),
                 Lane::Helper => shared.helper.acquire(job.words(), halt),
                 Lane::Ordinary | Lane::Giant => shared.budget.acquire(job.words(), halt),
             };
@@ -570,7 +672,11 @@ pub(super) mod tests {
     impl Bench {
         /// The threads of the running title: 2 translators, 4 ordinary, 3 helper.
         fn new(limit: usize) -> Bench {
-            let (budget, helper) = (Budget::new(limit), Budget::new(6 << 20));
+            Bench::with(Budget::new(Rule::Words(limit), usize::MAX))
+        }
+
+        fn with(budget: Arc<Budget>) -> Bench {
+            let helper = Budget::new(Rule::Words(6 << 20), usize::MAX);
             Bench {
                 sched: Scheduler::new([2, 4, 1, 1, 3], budget.clone(), helper.clone()),
                 budget,
@@ -805,7 +911,7 @@ pub(super) mod tests {
 
     #[test]
     fn a_module_over_the_budget_runs_alone_and_the_others_fit() {
-        let b = Budget::new(2000);
+        let b = Budget::new(Rule::Words(2000), usize::MAX);
         let state = |jobs, words| BudgetState {
             jobs,
             words,
@@ -815,5 +921,88 @@ pub(super) mod tests {
         assert!(b.fits(&state(1, 100), 1000));
         assert!(!b.fits(&state(1, 1500), 1000));
         assert!(!b.fits(&state(1, 1), usize::MAX));
+    }
+
+    #[test]
+    fn the_memory_there_is_bounds_the_compiles_beside_the_first() {
+        let available = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let probe = available.clone();
+        let rule = Rule::Memory(Box::new(move || probe.load(Ordering::Acquire)));
+        let mut b = Bench::with(Budget::new(rule, 8));
+        let driver = Gate::default();
+        for serial in 0..6 {
+            b.send(serial, vec![held(Lane::Ordinary, 465_000, &driver)]);
+        }
+        // low memory: one at a time
+        until(|| lock(&b.seen).len() == 1 && lock(&b.budget.state).waiting.len() == 1);
+        std::thread::sleep(3 * BUDGET_PERIOD);
+        assert_eq!(b.budget.inflight(), (1, 465_000));
+        // memory freed by others, with no permit given back: one more starts, then no other
+        available.store(compile_bytes(465_000) * 2, Ordering::Release);
+        until(|| lock(&b.seen).len() == 2);
+        std::thread::sleep(3 * BUDGET_PERIOD);
+        assert_eq!(b.budget.inflight().0, 2);
+        // plenty: the compiler's share is the bound, four of these
+        available.store(u64::MAX, Ordering::Release);
+        until(|| lock(&b.seen).len() == 4);
+        std::thread::sleep(3 * BUDGET_PERIOD);
+        assert_eq!(b.budget.inflight().0, 4);
+        driver.open();
+        b.answered(6);
+        b.end();
+    }
+
+    #[test]
+    fn the_cpu_slots_bound_the_compiles_and_a_long_one_takes_a_slot() {
+        let rule = Rule::Memory(Box::new(|| u64::MAX));
+        let mut b = Bench::with(Budget::new(rule, 3));
+        let driver = Gate::default();
+        b.send(100, vec![held(Lane::Long, 500_000, &driver)]);
+        b.until_started(100, Lane::Long);
+        for serial in 0..6 {
+            b.send(serial, vec![held(Lane::Ordinary, 1000, &driver)]);
+        }
+        until(|| lock(&b.seen).len() == 3 && lock(&b.budget.state).waiting.len() == 1);
+        std::thread::sleep(3 * BUDGET_PERIOD);
+        assert_eq!(lock(&b.seen).len(), 3);
+        driver.open();
+        b.answered(7);
+        b.end();
+    }
+
+    #[test]
+    fn a_long_compile_leaves_one_other_start_when_memory_is_short() {
+        let mut b = Bench::with(Budget::new(Rule::Memory(Box::new(|| 0)), 1));
+        let driver = Gate::default();
+        b.send(100, vec![held(Lane::Long, 500_000, &driver)]);
+        b.until_started(100, Lane::Long);
+        // it may take half an hour: the others do not wait for it
+        b.send(1, vec![at(Lane::Ordinary, 1000)]);
+        assert_eq!(b.answered(1), [1]);
+        driver.open();
+        b.answered(2);
+        b.end();
+    }
+
+    #[test]
+    fn an_exclusive_permit_gives_back_all_it_took() {
+        let b = Budget::new(Rule::Memory(Box::new(|| u64::MAX)), 8);
+        let halt = AtomicBool::new(false);
+        let whole = b.acquire(usize::MAX, &halt).unwrap();
+        assert!(!b.fits(&lock(&b.state), 1));
+        drop(whole);
+        let _one = b.acquire(1000, &halt).unwrap();
+        assert!(b.fits(&lock(&b.state), 1000));
+    }
+
+    #[test]
+    fn the_headroom_is_the_least_of_the_machine_and_the_cgroup() {
+        let gib = 1u64 << 30;
+        assert_eq!(headroom(20 * gib, None, 0), 18 * gib);
+        assert_eq!(headroom(20 * gib, Some(5 * gib), 0), 4 * gib);
+        assert_eq!(headroom(3 * gib, Some(16 * gib), 0), gib);
+        assert_eq!(headroom(20 * gib, Some(5 * gib), gib), 3 * gib);
+        assert_eq!(headroom(gib, None, gib), 0);
+        assert_eq!(headroom(20 * gib, Some(gib / 2), 0), 0);
     }
 }

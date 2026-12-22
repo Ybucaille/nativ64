@@ -284,19 +284,23 @@ const CGROUP_MARGIN: u64 = 768 << 20;
 /// The memory files of the cgroup whose limit holds the game.
 struct Cgroup {
     dir: PathBuf,
+    /// `memory.max` alone.
+    ram: u64,
     /// `memory.max` plus the swap it may use.
     limit: u64,
 }
 
 impl Cgroup {
+    /// The process's own, if a cgroup up to the root has a memory limit.
+    fn find() -> Option<Cgroup> {
+        let own = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+        let path = own.lines().find_map(|l| l.strip_prefix("0::/"))?;
+        Cgroup::nearest(std::path::Path::new("/sys/fs/cgroup"), path, host_swap())
+    }
+
     /// `None` (said once) when no cgroup up to the root has a memory limit.
     fn current() -> Option<Cgroup> {
-        let found = std::fs::read_to_string("/proc/self/cgroup")
-            .ok()
-            .and_then(|own| {
-                let path = own.lines().find_map(|l| l.strip_prefix("0::/"))?;
-                Cgroup::nearest(std::path::Path::new("/sys/fs/cgroup"), path, host_swap())
-            });
+        let found = Cgroup::find();
         if found.is_none() {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
@@ -318,6 +322,7 @@ impl Cgroup {
                 let swap =
                     read_u64(&dir, "memory.swap.max").map_or(host_swap, |s| s.min(host_swap));
                 return Some(Cgroup {
+                    ram,
                     limit: ram.saturating_add(swap),
                     dir,
                 });
@@ -341,6 +346,18 @@ impl Cgroup {
         let swap = read_u64(&self.dir, "memory.swap.current").unwrap_or(0);
         over_budget(ram, swap, &stat, self.limit)
     }
+
+    /// The RAM limit less what cannot be reclaimed.
+    fn room(&self) -> Option<u64> {
+        let now = read_u64(&self.dir, "memory.current")?;
+        let stat = std::fs::read_to_string(self.dir.join("memory.stat")).ok()?;
+        Some(self.ram.saturating_sub(held(now, &stat)))
+    }
+}
+
+/// What the nearest cgroup with a memory limit has left of it; `None` without one.
+pub(crate) fn cgroup_room() -> Option<u64> {
+    Cgroup::find()?.room()
 }
 
 /// The host's swap in bytes (`SwapTotal`).
@@ -366,15 +383,20 @@ fn read_u64(dir: &std::path::Path, file: &str) -> Option<u64> {
         .ok()
 }
 
-/// `stat` is `memory.stat`: its `file` counts shared memory, which only swap can take.
-fn over_budget(ram: u64, swap: u64, stat: &str, limit: u64) -> bool {
+/// Of the `ram` a cgroup uses, what cannot be reclaimed. `stat` is its `memory.stat`, whose
+/// `file` counts shared memory, which only swap can take.
+fn held(ram: u64, stat: &str) -> u64 {
     let field = |name: &str| {
         stat.lines()
             .find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.parse::<u64>().ok())
             .unwrap_or(0)
     };
     let reclaimable = field("file").saturating_sub(field("shmem"));
-    ram.saturating_sub(reclaimable).saturating_add(swap) > limit.saturating_sub(CGROUP_MARGIN)
+    ram.saturating_sub(reclaimable)
+}
+
+fn over_budget(ram: u64, swap: u64, stat: &str, limit: u64) -> bool {
+    held(ram, stat).saturating_add(swap) > limit.saturating_sub(CGROUP_MARGIN)
 }
 
 /// A running child, as the other children's watchdogs see it.
@@ -530,7 +552,16 @@ fn supervise(
     }
 }
 
-/// How many helper children may run at once (`NATIV64_HELPER_CHILDREN`, default 1): a
+/// How many helper children may run at once (`NATIV64_HELPER_CHILDREN`, default 1).
+pub(crate) fn children() -> usize {
+    std::env::var("NATIV64_HELPER_CHILDREN")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(1)
+        .max(1)
+}
+
+/// The slots of the helper children, `children` of them: a
 /// child's peak RSS measured on nativbox is ~8.7 GB (a 250k-word module's NVVM compile), and
 /// the run's memory cap (10G) counts the children too — three at once OOM-killed the run,
 /// so under that cap only one child fits next to the parent (~3.3 GB anon).
@@ -552,14 +583,7 @@ impl ChildSlots {
 
     fn shared() -> &'static ChildSlots {
         static S: std::sync::OnceLock<ChildSlots> = std::sync::OnceLock::new();
-        S.get_or_init(|| {
-            let limit = std::env::var("NATIV64_HELPER_CHILDREN")
-                .ok()
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .unwrap_or(1)
-                .max(1);
-            ChildSlots::new(limit)
-        })
+        S.get_or_init(|| ChildSlots::new(children()))
     }
 
     /// One slot, or with `alone` all of them (and no new child starts while one waits so).
