@@ -262,6 +262,16 @@ impl Work {
         }
     }
 
+    /// The kind of module, for the job log: `raw` is console code.
+    fn kind(&self) -> &'static str {
+        match self.inner() {
+            Work::ComputeRaw { .. } => "raw",
+            Work::Graphics(g) if g.mesh => "mesh",
+            Work::Graphics(_) => "vertex",
+            Work::Compute { .. } | Work::Spooled { .. } => "compute",
+        }
+    }
+
     /// Writes a large job's words out; kept in memory when that fails.
     fn spool(&mut self) {
         let size = self.size();
@@ -876,6 +886,10 @@ impl compilesched::Job for Slow {
 
     fn words(&self) -> usize {
         self.work.size()
+    }
+
+    fn kind(&self) -> &'static str {
+        self.work.kind()
     }
 
     fn lane(&self) -> Lane {

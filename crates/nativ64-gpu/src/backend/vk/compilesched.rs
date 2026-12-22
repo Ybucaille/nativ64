@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Where a job waits and which budget it takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,6 +32,18 @@ pub(super) enum Lane {
 }
 
 pub(super) const LANES: usize = 5;
+
+impl Lane {
+    fn name(self) -> &'static str {
+        match self {
+            Lane::Translate => "translate",
+            Lane::Ordinary => "ordinary",
+            Lane::Giant => "giant",
+            Lane::Long => "long",
+            Lane::Helper => "helper",
+        }
+    }
+}
 
 /// What a job becomes after a lane's work on it.
 pub(super) enum Step<J, D> {
@@ -51,6 +63,8 @@ pub(super) trait Job: Send + Sized + 'static {
     fn cost(&self) -> usize;
     /// The size the budgets charge (console words while untranslated).
     fn words(&self) -> usize;
+    /// The kind of module, for the job log.
+    fn kind(&self) -> &'static str;
     fn lane(&self) -> Lane;
     /// Called when queued: may write the words out of memory.
     fn spool(&mut self) {}
@@ -91,6 +105,56 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// first (a dispatch waits for it), the cheapest module among equals.
 pub(super) fn next_job(jobs: &[(bool, usize)]) -> Option<usize> {
     (0..jobs.len()).min_by_key(|&i| (!jobs[i].0, jobs[i].1))
+}
+
+/// What the job log says of one job.
+struct Entry {
+    serial: u64,
+    kind: &'static str,
+    words: usize,
+    lane: Lane,
+}
+
+impl Entry {
+    fn of<J: Job>(job: &J) -> Entry {
+        Entry {
+            serial: job.serial(),
+            kind: job.kind(),
+            words: job.words(),
+            lane: job.lane(),
+        }
+    }
+
+    /// One line of the job log: `t` is in milliseconds since its first line.
+    fn line(&self, event: &str, t: u128, child_wait: Option<Duration>) -> String {
+        let mut line = format!(
+            "nativ64-gpu: compile job {event} serial={} kind={} words={} lane={} t={t}",
+            self.serial,
+            self.kind,
+            self.words,
+            self.lane.name()
+        );
+        if let Some(wait) = child_wait {
+            line += &format!(" child_wait={}", wait.as_millis());
+        }
+        line
+    }
+
+    /// Prints the line with `NATIV64_COMPILE_LOG` set.
+    fn log(&self, event: &str, child_wait: Option<Duration>) {
+        static ON: std::sync::OnceLock<Option<Instant>> = std::sync::OnceLock::new();
+        let start = ON.get_or_init(|| {
+            std::env::var_os("NATIV64_COMPILE_LOG")
+                .is_some_and(|v| v != "0")
+                .then(Instant::now)
+        });
+        if let Some(start) = start {
+            eprintln!(
+                "{}",
+                self.line(event, start.elapsed().as_millis(), child_wait)
+            );
+        }
+    }
 }
 
 /// How often a thread waiting for a budget looks again: the halt is not signalled to it.
@@ -418,7 +482,7 @@ impl<J: Job> Drop for Scheduler<J> {
 
 /// Joins the threads that end within `limit`; false when some still run (they stay in `threads`).
 pub(super) fn join_within(threads: &mut Vec<JoinHandle<()>>, limit: Duration) -> bool {
-    let t0 = std::time::Instant::now();
+    let t0 = Instant::now();
     loop {
         let (done, running): (Vec<_>, Vec<_>) = threads.drain(..).partition(|t| t.is_finished());
         *threads = running;
@@ -473,6 +537,8 @@ fn push<J: Job>(shared: &Arc<Shared<J>>, mut job: J, sent: &Sender<J::Done>) -> 
         job.set_urgent();
     }
     count_queued(job.words());
+    // under the lock, so that no `start` line comes before it
+    Entry::of(&job).log("queue", None);
     jobs.push(job);
     q.wake.notify_one();
     Ok(())
@@ -531,7 +597,12 @@ fn work<J: Job>(shared: &Arc<Shared<J>>, lane: Lane, sent: &Sender<J::Done>) {
                 }
             }
         }
+        let entry = Entry::of(&job);
+        entry.log("start", None);
         let step = job.run(lane);
+        // the helper lane's time includes the wait for a child slot: said apart
+        let child_wait = (lane == Lane::Helper).then(crate::compile_helper::take_child_wait);
+        entry.log("end", child_wait);
         // before the job is queued anywhere else: never two budgets at once
         drop(permit);
         if halt.load(Ordering::Acquire) {
@@ -558,7 +629,6 @@ fn work<J: Job>(shared: &Arc<Shared<J>>, lane: Lane, sent: &Sender<J::Done>) {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use std::time::Instant;
 
     /// Holds a fake compile until released: a child that is stuck, or a long driver compile.
     #[derive(Clone, Default)]
@@ -634,6 +704,10 @@ pub(super) mod tests {
 
         fn words(&self) -> usize {
             self.stops[0].words
+        }
+
+        fn kind(&self) -> &'static str {
+            "fake"
         }
 
         fn lane(&self) -> Lane {
@@ -899,6 +973,31 @@ pub(super) mod tests {
             .collect();
         assert_eq!(order, [1, 2, 3, 4], "3 passes the cheaper 4");
         b.end();
+    }
+
+    #[test]
+    fn a_job_log_line_names_the_job_the_lane_and_the_time() {
+        let entry = Entry {
+            serial: 51086,
+            kind: "raw",
+            words: 2155,
+            lane: Lane::Translate,
+        };
+        assert_eq!(
+            entry.line("queue", 12, None),
+            "nativ64-gpu: compile job queue serial=51086 kind=raw words=2155 lane=translate t=12"
+        );
+        let helper = Entry {
+            kind: "compute",
+            words: 252_905,
+            lane: Lane::Helper,
+            ..entry
+        };
+        assert_eq!(
+            helper.line("end", 9000, Some(Duration::from_millis(1500))),
+            "nativ64-gpu: compile job end serial=51086 kind=compute words=252905 lane=helper \
+             t=9000 child_wait=1500"
+        );
     }
 
     #[test]

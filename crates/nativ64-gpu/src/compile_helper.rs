@@ -610,13 +610,30 @@ impl Drop for ChildSlot<'_> {
     }
 }
 
+thread_local! {
+    /// How long this thread waited for child slots since `take_child_wait`.
+    static CHILD_WAIT: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+}
+
+/// The time the calling thread spent waiting for a child slot, then forgotten.
+pub(crate) fn take_child_wait() -> Duration {
+    CHILD_WAIT.take()
+}
+
+fn waited_slot(slots: &ChildSlots, alone: bool) -> ChildSlot<'_> {
+    let t0 = Instant::now();
+    let slot = slots.take(alone);
+    CHILD_WAIT.set(CHILD_WAIT.get() + t0.elapsed());
+    slot
+}
+
 /// Runs a child in a slot; one killed for memory in company is run once more alone.
 fn run_child(
     slots: &ChildSlots,
     mut attempt: impl FnMut() -> Result<Ended, ChildError>,
 ) -> Result<Ended, ChildError> {
     let first = {
-        let _slot = slots.take(false);
+        let _slot = waited_slot(slots, false);
         attempt()?
     };
     if !first.retry_alone() {
@@ -626,7 +643,7 @@ fn run_child(
         "nativ64-gpu: helper killed for memory beside other children (peak RSS {} MiB), retrying alone",
         first.peak_kib >> 10
     );
-    let _slot = slots.take(true);
+    let _slot = waited_slot(slots, true);
     attempt()
 }
 
