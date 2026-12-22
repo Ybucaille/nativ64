@@ -171,7 +171,7 @@ impl VkBackend<'_> {
                 let left = self.writer_wait.allow(pd.serial, self.frames);
                 if !left.is_zero() {
                     let t0 = std::time::Instant::now();
-                    let ok = self.draw.pipelines.wait_built(pd, t0 + left);
+                    let ok = self.draw.pipelines.wait_built(pd, false, &[], t0 + left);
                     self.writer_wait
                         .charge(pd.serial, self.frames, t0.elapsed(), ok);
                     if ok {

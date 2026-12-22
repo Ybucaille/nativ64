@@ -854,8 +854,16 @@ for that submission: compiling its misses one after the other can hold it for te
   of 64 KiB at most through an unordered access view (a counter, an argument record) is moved
   forward in the queue and waited for, instead of skipped, within `NATIV64_WRITER_WAIT_MS` per
   frame (default 1000; 0: off). One program waits one such budget in all at full length, then at
-  most 50 ms every 30 frames, and two budgets in all. Draws and programs without such a buffer
-  are never waited for. A frame with waits logs their counts and milliseconds.
+  most 50 ms every 30 frames, and two budgets in all. Programs without such a buffer are never
+  waited for, nor are draws but for first fills (below). A frame with waits logs their counts
+  and milliseconds.
+- **First fills are not lost** (`latedraw.rs`): a title fills some lookup tables with one
+  rectangle, once. A direct rectangle into a colour target that never received anything is
+  waited for within the same budget, then, if its pipeline is still pending, kept (64 at most,
+  one per target) and drawn at the start of a later execute. It is dropped if a target was
+  written, released or changed meanwhile, if the memory behind its root views, root tables,
+  vertex or index buffers changed (a bounded prefix of each), or if its pipeline failed.
+  `NATIV64_LATE_DRAW=0` turns both off.
 - **Skipped writers chain** (`stale.rs`): while a program that writes such a buffer is skipped
   as `compiling`, a later dispatch that would write the same memory is skipped too, and its own
   small buffers join the chain, so no counter grows without its reset. Readers still run, on the

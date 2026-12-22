@@ -1131,10 +1131,17 @@ impl<'g> Pipelines<'g> {
         self.compile.get_or_insert_with(compile_threads).send(job)
     }
 
-    /// Waits until `deadline` for the compute pipeline of `pd` (as `get` keys it) to be built;
-    /// whether it is. The title's hang watchdog forgives this wait.
-    pub fn wait_built(&mut self, pd: &PipelineData, deadline: Instant) -> bool {
-        let key = (pd.serial, false, Vec::new(), self.gpu.subgroups.size);
+    /// Waits until `deadline` for the pipeline of `pd` that `get` keys by `rect` and `formats`
+    /// (compute: neither) to be built; whether it is. The title's hang watchdog forgives this
+    /// wait.
+    pub fn wait_built(
+        &mut self,
+        pd: &PipelineData,
+        rect: bool,
+        formats: &[u32],
+        deadline: Instant,
+    ) -> bool {
+        let key = (pd.serial, rect, formats.to_vec(), self.gpu.subgroups.size);
         let _busy = nativ64::stall::busy();
         loop {
             match self.map.get(&key).map(|e| &e.outcome) {

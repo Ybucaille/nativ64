@@ -82,6 +82,7 @@ impl DrawSkips {
 }
 
 /// What a list set, as far as draws and dispatches are concerned.
+#[derive(Clone)]
 pub(super) struct ListState {
     pub(super) pipeline: usize,
     pub(super) topology: u32,
@@ -133,6 +134,11 @@ impl ListState {
             .chain([self.depth()])
             .map(|t| t.map_or(0, |t| t.resource as u64))
             .collect()
+    }
+
+    /// Whether the topology is the console's rectangle list.
+    pub(super) fn rectangles(&self) -> bool {
+        self.topology == RECTANGLES
     }
 
     /// The render target views bound, as recorded.
@@ -583,7 +589,7 @@ const RECTANGLES: u32 = 17;
 /// image (tone mapping, the copy to the displayed image). Without the pipeline of such a pass
 /// everything drawn before it is lost, while a skipped object only lacks itself: its compile
 /// goes before theirs.
-fn covers_a_target(c: &Command) -> bool {
+pub(super) fn covers_a_target(c: &Command) -> bool {
     let (count, instances) = match *c {
         Command::Draw {
             vertices,
@@ -849,6 +855,9 @@ impl<'g> VkBackend<'g> {
             Err(s) => {
                 if matches!(s, Skip::Compiling(_)) {
                     self.note_compiling();
+                    if indirect.is_none() {
+                        self.keep_late(c);
+                    }
                 }
                 let (n, why) = match s {
                     Skip::Pipeline(w) => (&mut self.stats.draw_skips.pipeline, w),
@@ -960,7 +969,7 @@ impl<'g> VkBackend<'g> {
     /// `over`: the render target formats (DXGI, per slot, 0: keep) to build the pipeline for
     /// instead of its description's, when a target is the sRGB or UNORM twin of the format
     /// the description names.
-    fn try_draw(
+    pub(super) fn try_draw(
         &mut self,
         d: &Device,
         cb: vk::CommandBuffer,
@@ -1000,17 +1009,23 @@ impl<'g> VkBackend<'g> {
             return skip(Skip::State("no bindless descriptor set".into()));
         };
         let set = bl.set;
-        let built = match draw.pipelines.get(bl, &mut draw.samplers, pd, rects, over) {
-            Outcome::Built(b) => b.clone(),
-            Outcome::Pending(_) => {
-                if indirect.is_none() && covers_a_target(c) {
-                    draw.pipelines.urge(pd.serial, super::pipeline::Need::Frame);
-                }
-                return skip(Skip::Compiling(
-                    "the pipeline is still being compiled".into(),
-                ));
-            }
+        let pending = match draw.pipelines.get(bl, &mut draw.samplers, pd, rects, over) {
+            Outcome::Built(b) => Some(b.clone()),
+            Outcome::Pending(_) => None,
             Outcome::Failed(w) => return skip(Skip::Pipeline(w.clone())),
+        };
+        let built = match pending {
+            Some(b) => Some(b),
+            None if indirect.is_none() && covers_a_target(c) => {
+                draw.pipelines.urge(pd.serial, super::pipeline::Need::Frame);
+                self.await_first_fill(c, pd, rects, over)
+            }
+            None => None,
+        };
+        let Some(built) = built else {
+            return skip(Skip::Compiling(
+                "the pipeline is still being compiled".into(),
+            ));
         };
         let layout = built.layouts.layout;
         if built.mesh != mesh {
@@ -1070,7 +1085,6 @@ impl<'g> VkBackend<'g> {
             let Some(img) = self.image(d, cb, v.resource) else {
                 return skip(Skip::Target("a render target has no image".into()));
             };
-            self.own(v.resource);
             if img.info.format != built.color[i].1 {
                 let twin = super::pipeline::srgb_twin(built.color[i].0).filter(|&t| {
                     format::lookup(t, FLAG_RENDER_TARGET).map(|f| f.format) == Some(img.info.format)
@@ -1086,6 +1100,9 @@ impl<'g> VkBackend<'g> {
                     img.info.format, built.color[i].1
                 )));
             }
+            // after the check: a retry for a twin format may find its pipeline pending, and
+            // the target has not received anything then
+            self.own(v.resource);
             let desc = (v.described != 0).then_some(v.desc);
             let (mip, layer, _) = view_range(img, desc, false);
             let Some(view) = self.image_view(v.resource, img, mip, layer, false) else {
@@ -2135,6 +2152,14 @@ pub(super) mod tests {
         }
     }
 
+    /// [`quad_list`] without its clear, and the draw: the first thing the target receives.
+    fn fill_list(pipe: usize, handle: u64, verts: u64) -> Vec<Command> {
+        let mut list = quad_list(pipe, handle, verts, 19);
+        list.drain(..clear(handle, [0.0; 4]).len());
+        list.push(draw(4));
+        list
+    }
+
     /// With every compile deferred, the first draw is skipped (counted as compiling) rather
     /// than waited for, and the same draw lands once the compile thread is done.
     #[test]
@@ -2189,6 +2214,69 @@ pub(super) mod tests {
             [(serial(pass), Need::Frame)]
         );
         drop(permit);
+    }
+
+    /// A rectangle drawn in one execute only, while its pipeline cannot be built, lands in a
+    /// later one.
+    #[test]
+    fn a_one_off_fill_is_drawn_once_its_pipeline_is_built() {
+        use super::super::pipeline::{hold_compile_budget, TEST_ASYNC_WORDS};
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        TEST_ASYNC_WORDS.with(|c| c.set(0));
+        let mut b = VkBackend::new(&g);
+        TEST_ASYNC_WORDS.with(|c| c.set(usize::MAX));
+        let target = texture(16, 8, 28, 1);
+        let verts = title_memory(&floats(&QUAD));
+        let permit = hold_compile_budget();
+        b.execute(&[fill_list(quad_pipeline(), rtv(target), verts)]);
+        assert_eq!((b.stats.drawn, b.late.len()), (0, 1), "{:?}", b.stats);
+        drop(permit);
+        let start = std::time::Instant::now();
+        while b.stats.drawn == 0 {
+            assert!(start.elapsed().as_secs() < 60, "never drawn: {:?}", b.stats);
+            b.execute(&[]);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(b.late.len(), 0);
+        let r = b.read_back(target).unwrap();
+        assert_eq!(pixel(&r, 8, 4), [255, 0, 0, 255]);
+    }
+
+    /// A kept draw does not overwrite what was drawn into its target meanwhile.
+    #[test]
+    fn a_late_draw_is_dropped_when_its_target_was_written() {
+        use super::super::pipeline::{hold_compile_budget, TEST_ASYNC_WORDS};
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        TEST_ASYNC_WORDS.with(|c| c.set(0));
+        let mut b = VkBackend::new(&g);
+        TEST_ASYNC_WORDS.with(|c| c.set(usize::MAX));
+        let verts = title_memory(&floats(&QUAD));
+        // the other draw's pipeline, built beforehand on a target of its own
+        let other = quad_pipeline();
+        let scratch = rtv(texture(16, 8, 28, 1));
+        let start = std::time::Instant::now();
+        while b.stats.drawn == 0 {
+            assert!(start.elapsed().as_secs() < 60, "never built: {:?}", b.stats);
+            b.execute(&[fill_list(other, scratch, verts)]);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let target = texture(16, 8, 28, 1);
+        let handle = rtv(target);
+        let permit = hold_compile_budget();
+        b.execute(&[fill_list(quad_pipeline(), handle, verts)]);
+        assert_eq!(b.late.len(), 1, "{:?}", b.stats);
+        let mut green = fill_list(other, handle, verts);
+        let at = green.len() - 2;
+        green[at] = constants(1, [0.0, 1.0, 0.0, 1.0]);
+        b.execute(&[green]);
+        drop(permit);
+        let drawn = b.stats.drawn;
+        b.execute(&[]);
+        assert_eq!((b.stats.drawn, b.late.len()), (drawn, 0), "{:?}", b.stats);
+        let r = b.read_back(target).unwrap();
+        assert_eq!(pixel(&r, 8, 4), [0, 255, 0, 255]);
     }
 
     #[test]

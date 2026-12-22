@@ -26,6 +26,7 @@ mod imgheap;
 mod indirect;
 mod inspect;
 mod instance;
+mod latedraw;
 mod material_reach;
 mod memory;
 mod mesh;

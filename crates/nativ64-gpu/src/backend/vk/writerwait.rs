@@ -1,11 +1,12 @@
-//! Waiting for the compute programs that write persistent state, within a time budget.
+//! Waiting for the pipelines whose skipped work would not be redone, within a time budget.
 //!
 //! While shaders compile (cold driver cache), a dispatch whose pipeline is still pending is
 //! skipped. For a draw that costs a few frames of a wrong picture. For a program that writes
 //! buffers other programs read back or reuse (counters, pools, lists), the skipped writes
 //! leave those readers counting or reusing stale data, and the title's pools fill up. So such
 //! a program is moved to the front of the compile queue and waited for, instead of skipped;
-//! draws and image-only programs are still skipped freely. The wait of a frame is bounded:
+//! image-only programs are still skipped freely, and so are draws, but for the first fill of a
+//! render target (`latedraw.rs`), which shares this budget. The wait of a frame is bounded:
 //! once its budget is spent the old behaviour (skip, and hold the stale writers) applies.
 //!
 //! The wait of a program is bounded too: it may wait up to one frame budget in all at full
@@ -47,7 +48,7 @@ struct Waited {
 /// What the waits of one frame came to.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Stats {
-    /// Dispatches that waited.
+    /// Dispatches and first-fill draws that waited.
     pub waits: u32,
     /// Of those, the ones that ran because their program was built in time.
     pub ran: u32,

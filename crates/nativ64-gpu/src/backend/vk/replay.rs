@@ -410,6 +410,8 @@ pub struct VkBackend<'g> {
     pub(super) stale: super::stale::StaleChain,
     /// The time this frame may still spend waiting for compiling writers (`writerwait.rs`).
     pub(super) writer_wait: super::writerwait::Budget,
+    /// The one-off draws kept until their pipeline is built (`latedraw.rs`).
+    pub(super) late: super::latedraw::LateDraws,
     /// `NATIV64_OVERLAY=1`: the performance panel drawn on the swapchain at present.
     pub(super) overlay: Option<super::overlay::Overlay>,
     /// `NATIV64_DUMP_DRAWS`: the snapshots of the frame being recorded.
@@ -683,6 +685,7 @@ impl<'g> VkBackend<'g> {
             compiling: Default::default(),
             stale: Default::default(),
             writer_wait: Default::default(),
+            late: Default::default(),
             overlay: super::overlay::enabled().then(|| {
                 let mut o = super::overlay::Overlay::new();
                 o.attach_probe(gpu);
@@ -804,7 +807,7 @@ impl<'g> VkBackend<'g> {
             })
             .count();
         let t = super::profile::exec_timer(super::profile::Exec::BeginNs);
-        self.draw.begin(draws);
+        self.draw.begin(draws + self.late.len());
         drop(t);
         let t = super::profile::exec_timer(super::profile::Exec::PlacedNs);
         let changed = self.draw.mem.changed().to_vec();
@@ -958,6 +961,7 @@ impl<'g> VkBackend<'g> {
             {
                 f.begin(d, cb);
             }
+            self.draw_late(d, cb);
             for list in lists {
                 self.stats.lists += 1;
                 self.draw.reset_list();
