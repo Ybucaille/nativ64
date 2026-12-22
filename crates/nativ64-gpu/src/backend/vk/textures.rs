@@ -4642,12 +4642,16 @@ pub(super) mod tests {
         let target = texture(16, 8, 28, TARGET);
         b.execute(&[textured_draw(pipe, rtv(target), table())]);
         let twin = texture(512, 512, 28, 0);
+        let small_twin = flat([9, 1, 0, 255]);
         g.submit_once(|d, cb| {
             b.tex.submission += 1;
             assert!(b.image(d, cb, twin).is_some());
+            assert!(b.image(d, cb, small_twin).is_some());
         })
         .unwrap();
         let size = b.images[&twin].as_ref().unwrap().size;
+        // a driver may give a small image less than a 4 KiB page
+        let small = b.images[&small_twin].as_ref().unwrap().size;
         let base = b.image_live;
         // no room at all: the candidate is counted, and nothing marks the submission full
         b.budget = Some(base);
@@ -4666,7 +4670,7 @@ pub(super) mod tests {
         assert!(!b.images.get(&large).is_some_and(Option::is_some));
         assert_ne!(b.full_at, Some(b.tex.submission));
         // room under seven eighths for it and two small ones
-        b.budget = Some((base + size + 2 * 4096) * 8 / 7 + 8);
+        b.budget = Some((base + size + 2 * small) * 8 / 7 + 8);
         b.frames += 1;
         g.submit_once(|d, cb| {
             b.tex.submission += 1;
