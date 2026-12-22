@@ -193,6 +193,8 @@ impl VkBackend<'_> {
                 "the pipeline is still being compiled".into(),
             ));
         };
+        // built between two of its waits, or in one
+        self.writer_wait.built(pd.serial);
         if !self.stale.is_empty() {
             let writes = match writes {
                 Some(w) => w,
@@ -985,6 +987,28 @@ pub(super) mod tests {
             assert_eq!(urged.iter().any(|u| u.1 == Need::State), waits == 1);
             drop(permit);
         }
+    }
+
+    /// A program that finished building between two of its waits starts afresh when it is
+    /// compiled again: its old waits do not count.
+    #[test]
+    fn a_built_program_forgets_the_waits_spent_on_it() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let budget = std::time::Duration::from_millis(20);
+        let mut b = VkBackend::new(&g);
+        b.writer_wait = super::super::writerwait::Budget::new(budget);
+        let (_, table, index) = unordered(4);
+        let pipe = compute_pipeline(Some(WRITER));
+        // SAFETY: the object was just made.
+        let serial = unsafe { pipeline_data(pipe) }.unwrap().serial;
+        // one full wait while it was compiling: nothing more for it until much later
+        b.writer_wait.charge(serial, b.frames, budget, false);
+        b.writer_wait.new_frame();
+        assert!(b.writer_wait.allow(serial, b.frames).is_zero());
+        b.execute(&[dispatch(pipe, title_memory(&[0; 64]), index, table)]);
+        assert_eq!(b.stats.dispatched, 1, "{:?}", b.stats);
+        assert_eq!(b.writer_wait.allow(serial, b.frames), budget);
     }
 
     #[test]

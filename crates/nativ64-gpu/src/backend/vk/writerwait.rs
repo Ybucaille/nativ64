@@ -116,6 +116,14 @@ impl Budget {
         left.min(SHORT).min(bound.saturating_sub(w.total))
     }
 
+    /// The program `serial` is built, waited for or not: its waits are forgotten, and a
+    /// later rebuild of it (evicted, compiled again) starts afresh.
+    pub(super) fn built(&mut self, serial: u64) {
+        if !self.programs.is_empty() {
+            self.programs.remove(&serial);
+        }
+    }
+
     /// The time waited so far in this run.
     pub(super) fn total(&self) -> Duration {
         self.total
@@ -125,8 +133,7 @@ impl Budget {
     /// built in time.
     pub(super) fn charge(&mut self, serial: u64, frame: u64, took: Duration, built: bool) {
         if built {
-            // a later rebuild of it starts afresh
-            self.programs.remove(&serial);
+            self.built(serial);
         } else {
             let w = self.programs.entry(serial).or_default();
             w.total += took;
