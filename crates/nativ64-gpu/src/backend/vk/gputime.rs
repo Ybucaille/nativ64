@@ -12,8 +12,8 @@
 //! read; a submission timed out of the title's state is marked invalid and left out of the
 //! report (`NATIV64_GPU_WARMUP=0` turns this off).
 //!
-//! `NATIV64_SLOW_GPU` (on unless `0`) arms a second, independent instrument the first time a
-//! submission's fence wait reaches a second: from then on, every command of every submission
+//! `NATIV64_SLOW_GPU=1` (off otherwise) arms a second, independent instrument the first time a
+//! submission's fence wait reaches a second, without the warm-up of `warmup.rs`: from then on, every command of every submission
 //! is timed on its own pool, and each slow execute prints its five longest commands (with the
 //! sanitized arguments of an indirect one, read back after the submission) and the pipelines
 //! skipped while compiling in that execute. The two instruments never share a query pool; with
@@ -47,10 +47,15 @@ fn calls_of() -> Option<&'static str> {
         .filter(|v| !v.is_empty())
 }
 
-/// `NATIV64_SLOW_GPU=0` turns off the timing armed by the first slow submission.
+/// `NATIV64_SLOW_GPU=1` turns on the timing armed by the first slow submission: a run never
+/// changes by itself without it.
 fn slow_gpu_on() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| std::env::var("NATIV64_SLOW_GPU").as_deref() != Ok("0"))
+    *V.get_or_init(|| slow_gpu_asked(std::env::var("NATIV64_SLOW_GPU").ok().as_deref()))
+}
+
+fn slow_gpu_asked(value: Option<&str>) -> bool {
+    value == Some("1")
 }
 
 /// Whether an execute whose fence waits took `wait_ns` starts timing every submission.
@@ -341,7 +346,9 @@ pub(super) struct GpuTimes {
     /// window of `NATIV64_SPLIT`: the commands of the other frames carry no timestamps).
     presented_total: u64,
     active: bool,
-    gate: Gate,
+    /// The warm-up of a mostly idle replay: none in the armed instrument, which only writes
+    /// timestamps.
+    gate: Option<Gate>,
     /// Since the last report: submissions timed in state, out of state, and the card's lowest
     /// and highest core clock and lowest bus generation read for them.
     valid: u64,
@@ -361,15 +368,21 @@ impl GpuTimes {
         if !arm_on_slow(wait_ns, already_armed, slow_gpu_on()) {
             return None;
         }
+        let mut t = Self::new_armed(gpu)?;
+        t.args = args_buffer(gpu);
+        eprintln!(
+            "nativ64-gputime: timing every submission from now on (a submission waited {} ms)",
+            wait_ns / 1_000_000
+        );
+        Some(t)
+    }
+
+    /// The instrument a slow submission arms: timestamps only.
+    fn new_armed(gpu: &Gpu) -> Option<Self> {
         let mut t = Self::new(gpu, 5)?;
         t.armed = true;
         t.active = true;
-        t.args = args_buffer(gpu);
-        eprintln!(
-            "nativ64-gputime: timing every submission from now on (a submission waited {} ms; \
-             NATIV64_SLOW_GPU=0 turns this off)",
-            wait_ns / 1_000_000
-        );
+        t.gate = None;
         Some(t)
     }
 
@@ -414,7 +427,7 @@ impl GpuTimes {
             all_ticks: 0,
             presented_total: 0,
             active: super::split::in_window(1),
-            gate: Gate::new(),
+            gate: Some(Gate::new()),
             valid: 0,
             invalid: 0,
             seen: None,
@@ -432,8 +445,8 @@ impl GpuTimes {
     /// Before the recording of a timed submission: loads the card if it is idle, and reads
     /// its state (the load is waited for, so it never overlaps the timed commands).
     pub(super) fn prepare(&mut self, gpu: &Gpu) {
-        if self.active {
-            self.gate.before(gpu);
+        if let Some(g) = self.gate.as_mut().filter(|_| self.active) {
+            g.before(gpu);
         }
     }
 
@@ -447,7 +460,9 @@ impl GpuTimes {
         // used the pool was waited for.
         unsafe { d.cmd_reset_query_pool(cb, self.pool, 0, QUERIES) };
         // the load (if the card is idle), behind a full barrier, before the first timestamp
-        self.gate.record(d, cb);
+        if let Some(g) = self.gate.as_mut() {
+            g.record(d, cb);
+        }
         self.stamp(d, cb, 0);
     }
 
@@ -457,7 +472,9 @@ impl GpuTimes {
             return;
         }
         self.stamp(d, cb, 1);
-        self.gate.recorded();
+        if let Some(g) = self.gate.as_mut() {
+            g.recorded();
+        }
     }
 
     /// Before a command of the pipeline `serial` (`kind`: `cs`, `draw`, `mesh`, ...), with
@@ -564,7 +581,7 @@ impl GpuTimes {
         }
         let span = |a: usize| times[a + 1].wrapping_sub(times[a]) & self.mask;
         self.all_ticks += span(0);
-        let verdict = self.gate.after();
+        let verdict = self.gate.as_mut().and_then(Gate::after);
         let valid = verdict.is_none_or(|v| v.valid);
         let state = verdict.and_then(|v: Verdict| v.state);
         if let Some(s) = state {
@@ -693,7 +710,8 @@ impl GpuTimes {
             std::mem::take(&mut self.invalid),
         );
         let seen = self.seen.take();
-        if valid + invalid > 0 && super::warmup::enabled() {
+        let gate = self.gate.as_ref().filter(|_| super::warmup::enabled());
+        if let Some(gate) = gate.filter(|_| valid + invalid > 0) {
             let range = seen.map_or("state unknown".to_string(), |(lo, hi)| {
                 format!(
                     "core {}-{} of {} MHz, memory {}-{} of {} MHz, PCIe gen {}-{} of {}",
@@ -703,7 +721,7 @@ impl GpuTimes {
             eprintln!(
                 "nativ64-gputime: state: {valid} submissions timed in state, {invalid} out of state \
                  (left out); {range}; warm-up: {} loads, {} dispatches",
-                self.gate.loads, self.gate.dispatches
+                gate.loads, gate.dispatches
             );
         }
         if totals.submissions == 0 || self.armed {
@@ -726,7 +744,9 @@ impl GpuTimes {
                 d.free_memory(memory, None);
             }
         }
-        self.gate.destroy(d);
+        if let Some(g) = &self.gate {
+            g.destroy(d);
+        }
     }
 }
 
@@ -783,6 +803,25 @@ mod tests {
         assert!(!arm_on_slow(s - 1, false, true));
         assert!(!arm_on_slow(s, true, true));
         assert!(!arm_on_slow(s, false, false));
+    }
+
+    #[test]
+    fn the_slow_timing_is_off_unless_asked_for() {
+        assert!(slow_gpu_asked(Some("1")));
+        for v in [None, Some("0"), Some(""), Some("yes")] {
+            assert!(!slow_gpu_asked(v), "{v:?}");
+        }
+    }
+
+    /// The warm-up gate loads the card and waits for `nvidia-smi`: never in a run being played.
+    #[test]
+    fn the_armed_timing_has_no_warm_up_gate() {
+        let Some(g) = gpu_or_skip() else { return };
+        let Some(t) = GpuTimes::new_armed(&g) else {
+            return;
+        };
+        assert!(t.armed && t.active && t.gate.is_none());
+        t.destroy(&g.device);
     }
 
     #[test]
