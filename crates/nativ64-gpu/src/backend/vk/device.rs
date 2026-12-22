@@ -250,6 +250,8 @@ pub(super) struct Caps {
     pub shared_int64: bool,
     /// `shaderIntegerDotProduct`: packed byte dot products in one instruction.
     pub integer_dot: bool,
+    /// `storageBuffer16BitAccess` and `storageBuffer8BitAccess`.
+    pub small_stores: bool,
     /// `shaderResourceMinLod`: per-instruction LOD clamps on image samples.
     pub resource_min_lod: bool,
     /// `multiDrawIndirect`: one indirect call runs several records (else one call each).
@@ -404,6 +406,7 @@ impl Gpu {
             compute_derivatives: self.caps.compute_derivatives,
             mesh_alloc_counts: self.mesh_alloc_counts,
             typed_store_cas: crate::shader::spirv::emit::typed_store_cas_env(),
+            small_stores: self.caps.small_stores,
             paired_waves: self.paired_waves(),
             full_waves_64: self
                 .subgroups
@@ -583,6 +586,8 @@ impl Gpu {
                     image_int64: false,
                     shared_int64: have.f12.shader_shared_int64_atomics != 0,
                     integer_dot: have.f13.shader_integer_dot_product != 0,
+                    small_stores: have.f11.storage_buffer16_bit_access != 0
+                        && have.f12.storage_buffer8_bit_access != 0,
                     resource_min_lod: have.core.shader_resource_min_lod != 0,
                     multi_draw_indirect: have.core.multi_draw_indirect != 0,
                     max_framebuffer_extent: (
@@ -773,8 +778,11 @@ impl Gpu {
             .sparse_residency_buffer(sparse_ok)
             .vertex_pipeline_stores_and_atomics(have_f.core.vertex_pipeline_stores_and_atomics != 0)
             .fragment_stores_and_atomics(have_f.core.fragment_stores_and_atomics != 0);
-        let mut f11 = vk::PhysicalDeviceVulkan11Features::default().shader_draw_parameters(true);
+        let mut f11 = vk::PhysicalDeviceVulkan11Features::default()
+            .shader_draw_parameters(true)
+            .storage_buffer16_bit_access(have_f.f11.storage_buffer16_bit_access != 0);
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
+            .storage_buffer8_bit_access(have_f.f12.storage_buffer8_bit_access != 0)
             .shader_float16(have_f.f12.shader_float16 != 0)
             .shader_shared_int64_atomics(have_f.f12.shader_shared_int64_atomics != 0)
             .buffer_device_address(true)

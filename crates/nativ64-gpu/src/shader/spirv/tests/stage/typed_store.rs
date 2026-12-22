@@ -5,9 +5,10 @@
 //! CAS path (`Host::typed_store_cas`) — and runs both through the SPIR-V interpreter on a
 //! synthetic buffer. For a qualifying runtime format (count 4, width 8/16/32 bits, 4-aligned
 //! base, whole element in bounds) the new path must write the same bytes as the CAS path
-//! with zero atomics; every non-qualifying case (unaligned base, partial dword past the
-//! buffer end, `PACKED`, count < 4, out of bounds) must match the CAS path and execute the
-//! CAS path (atomics > 0 unless no component is in bounds).
+//! with zero atomics; every other case (unaligned base, partial dword past the buffer end,
+//! count < 4) must write the same bytes, by stores of the component's width: only `PACKED`
+//! and a component across its own alignment still take the exchange loop, and all of them do
+//! on a device without 8 and 16-bit storage (`Host::small_stores`).
 
 use super::vm::Vm;
 use super::*;
@@ -58,6 +59,22 @@ fn program(format_word3: u32, size: u32, data: [u32; 4]) -> ParsedShader {
 }
 
 fn program_with(format_word3: u32, size: u32, data: [u32; 4], exec: &[&str]) -> ParsedShader {
+    program_of(
+        format_word3,
+        size,
+        data,
+        exec,
+        "buffer_store_format_xyzw v[4:7], off, s[12:15], 0 offset:256",
+    )
+}
+
+fn program_of(
+    format_word3: u32,
+    size: u32,
+    data: [u32; 4],
+    exec: &[&str],
+    store: &'static str,
+) -> ParsedShader {
     let mut lines: Vec<&str> = CS_BUFFER.to_vec();
     lines.extend([
         "v_mov_b32 v4, 0x12345678",
@@ -67,7 +84,7 @@ fn program_with(format_word3: u32, size: u32, data: [u32; 4], exec: &[&str]) -> 
         "s_mov_b32 s14, 0x18f00000",
     ]);
     lines.extend_from_slice(exec);
-    lines.push("buffer_store_format_xyzw v[4:7], off, s[12:15], 0 offset:256");
+    lines.push(store);
     let mut code = prog(&lines);
     fixture_literal(&mut code, "s_mov_b32 s15, 0x11014fac", format_word3);
     fixture_literal(&mut code, "s_mov_b32 s14, 0x18f00000", size);
@@ -80,8 +97,13 @@ fn program_with(format_word3: u32, size: u32, data: [u32; 4], exec: &[&str]) -> 
 }
 
 fn translate_with(p: &ParsedShader, cas: bool) -> Translated {
+    translate_on(p, cas, true)
+}
+
+fn translate_on(p: &ParsedShader, cas: bool, small_stores: bool) -> Translated {
     let host = Host {
         typed_store_cas: cas,
+        small_stores,
         ..Default::default()
     };
     let t = io::translate_stage_on(p, &[], None, 64, host).unwrap_or_else(|e| panic!("{e}"));
@@ -196,8 +218,8 @@ fn qualifying_whole_dword_formats_take_the_plain_store_path() {
 }
 
 #[test]
-fn non_qualifying_formats_and_addresses_keep_the_cas_path() {
-    for (name, f, size, base, data, atomics_min) in [
+fn other_formats_and_addresses_store_each_component_at_its_width() {
+    for (name, f, size, base, data, atomics_cas_min, atomics_want) in [
         (
             "8-bit x4 unaligned base",
             legacy(4, 0, 2),
@@ -205,6 +227,16 @@ fn non_qualifying_formats_and_addresses_keep_the_cas_path() {
             BUF + 2,
             [1, 2, 3, 4],
             4,
+            0,
+        ),
+        (
+            "16-bit x4 odd base",
+            legacy(4, 1, 2),
+            256 + 8,
+            BUF + 1,
+            [1, 2, 3, 4],
+            8,
+            8,
         ),
         (
             "16-bit x4 unaligned base",
@@ -213,6 +245,7 @@ fn non_qualifying_formats_and_addresses_keep_the_cas_path() {
             BUF + 2,
             [1, 2, 3, 4],
             8,
+            0,
         ),
         (
             "8-bit x4 partial dword at end",
@@ -221,6 +254,7 @@ fn non_qualifying_formats_and_addresses_keep_the_cas_path() {
             BUF,
             [1, 2, 3, 4],
             3,
+            0,
         ),
         (
             "PACKED 10_10_10_2",
@@ -229,6 +263,7 @@ fn non_qualifying_formats_and_addresses_keep_the_cas_path() {
             BUF,
             [1, 2, 3, 4],
             4,
+            8,
         ),
         (
             "count 2 (8-bit)",
@@ -237,6 +272,7 @@ fn non_qualifying_formats_and_addresses_keep_the_cas_path() {
             BUF,
             [1, 2, 0, 0],
             2,
+            0,
         ),
     ] {
         let p = program(f, size, data);
@@ -248,11 +284,11 @@ fn non_qualifying_formats_and_addresses_keep_the_cas_path() {
             got, want,
             "{name}: the lowering differs from the forced CAS path"
         );
-        assert!(atomics >= atomics_min, "{name}: only {atomics} atomics ran");
-        assert_eq!(
-            atomics, atomics_cas,
-            "{name}: atomics differ from the forced CAS path"
-        );
+        assert_eq!(atomics, atomics_want, "{name}: atomics");
+        assert!(atomics_cas >= atomics_cas_min, "{name}: {atomics_cas}");
+        // a device without the narrow storage keeps the exchange loop
+        let old = translate_on(&p, false, false);
+        assert_eq!(run(&old, base, 8), (want, atomics_cas), "{name}");
     }
     // Wholly out of bounds: no path stores and nothing reads memory.
     let p = program(legacy(4, 0, 2), 256, [1, 2, 3, 4]);
@@ -289,4 +325,38 @@ fn an_inactive_lane_skips_the_store_on_both_paths() {
     assert_eq!(got, want);
     assert_eq!(atomics, 0, "a masked-off lane ran an atomic");
     assert_eq!(atomics_cas, 0);
+}
+
+/// The d16 form, as the programs that multiply matrices of halves store their results: whole
+/// dwords for four components, one 2-byte store for a view of one component, no atomic.
+#[test]
+fn halves_are_stored_without_an_atomic() {
+    let store = "buffer_store_format_d16_xyzw v[4:5], off, s[12:15], 0 offset:256";
+    // v4 = 1.0, -2.0; v5 = 0.5, 0.0
+    let data = [0xc000_3c00, 0x0000_3800, 0, 0];
+    for (name, f, size, base, want) in [
+        (
+            "4 halves",
+            legacy(4, 1, 4),
+            256 + 8,
+            BUF,
+            [0xc000_3c00, 0x0000_3800],
+        ),
+        ("1 half", legacy(1, 1, 4), 256 + 2, BUF, [0xa5a5_3c00, FILL]),
+        (
+            "1 half in the upper part",
+            legacy(1, 1, 4),
+            256 + 2,
+            BUF + 2,
+            [0x3c00_5a5a, FILL],
+        ),
+        ("past the end", legacy(4, 1, 4), 256 + 6, BUF, [FILL, FILL]),
+    ] {
+        let p = program_of(f, size, data, &[], store);
+        let (got, atomics) = run(&translate_with(&p, false), base, 8);
+        let (cas, _) = run(&translate_with(&p, true), base, 8);
+        assert_eq!(got, cas, "{name}");
+        assert_eq!(got[..2], want, "{name}");
+        assert_eq!(atomics, 0, "{name}");
+    }
 }

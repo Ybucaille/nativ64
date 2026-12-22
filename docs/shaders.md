@@ -2228,9 +2228,14 @@ it says otherwise.
    and saturated to the component width; normalized stores round to nearest even.
    MUBUF stores apply the component-swap rules measured on desktop RDNA2 (published
    desktop measurements, not measured here on gfx1013). MTBUF accesses use identity selectors. Aligned dword
-   stores use the existing device-address path; subword and 10:10:10:2 writes use a
-   relaxed device-scope compare-exchange loop to preserve neighboring components even
-   when different invocations update the same dword. Bounds and EXEC guard each write.
+   stores use the existing device-address path, and four components of 8, 16 or 32 bits at a
+   dword address are written as whole dwords, halves (`d16`) included. A lone component of 8
+   or 16 bits is a store of its width (`Host::small_stores`: 8 and 16-bit storage), which
+   leaves its neighbors alone. A relaxed device-scope compare-exchange loop remains for
+   10:10:10:2, for a 16-bit component at an odd address and for devices without that
+   storage: title memory is on the other side of the bus, where each atomic is a round trip.
+   `NATIV64_TYPED_STORE_CAS=1` brings the loop back for every component below a dword, to
+   compare. Bounds and EXEC guard each write.
    Other format-store widths remain refused. `buffer_store_format_d16_xyzw` and
    its MTBUF form unpack x/y and z/w from two VGPRs before this same conversion:
    zero extension for UINT, sign extension for SINT, exact f16-to-f32 widening

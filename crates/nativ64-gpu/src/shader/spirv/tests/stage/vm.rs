@@ -112,6 +112,8 @@ impl Vm {
                 labels.insert(i.1[0], k);
             }
         }
+        // the integers of 8 and 16 bits, by id: a store of one writes those bytes only
+        let mut narrow = HashMap::new();
         let mut out = [0u32; 4];
         let (mut pc, mut prev, mut here) = (0usize, 0u32, 0u32);
         let mut steps = 0;
@@ -226,6 +228,17 @@ impl Vm {
                         cells.insert(c, val[&o[1]]);
                     }
                     Ptr::Out(k) => out[k as usize] = val[&o[1]] as u32,
+                    Ptr::Mem(a) if narrow.contains_key(&o[1]) => {
+                        let bytes = u64::from(narrow[&o[1]]) / 8;
+                        assert!(a.is_multiple_of(bytes), "unaligned store at {a:#x}");
+                        let shift = 8 * (a & 3);
+                        let mask = (((1u64 << (8 * bytes)) - 1) << shift) as u32;
+                        let dword = self
+                            .mem
+                            .get_mut(&(a & !3))
+                            .unwrap_or_else(|| panic!("store outside the buffer at {a:#x}"));
+                        *dword = *dword & !mask | ((val[&o[1]] << shift) as u32 & mask);
+                    }
                     Ptr::Mem(a) => {
                         let data = vector
                             .get(&o[1])
@@ -270,6 +283,9 @@ impl Vm {
                 124 | 113 | 114 => {
                     let v = val[&o[2]] & w(o[0]);
                     val.insert(o[1], v);
+                    if width[&o[0]] < 32 {
+                        narrow.insert(o[1], width[&o[0]]);
+                    }
                 }
                 112 => {
                     let v = (val[&o[2]] as u32 as f32).to_bits();
@@ -317,6 +333,7 @@ impl Vm {
                     let v = match opnum {
                         2 => bits(f(arg(4, &val)).round_ties_even()),
                         38 => u64::from((arg(4, &val) as u32).min(arg(5, &val) as u32)),
+                        41 => u64::from((arg(4, &val) as u32).max(arg(5, &val) as u32)),
                         43 => {
                             let (x, lo, hi) = (f(arg(4, &val)), f(arg(5, &val)), f(arg(6, &val)));
                             bits(x.max(lo).min(hi))
@@ -335,6 +352,13 @@ impl Vm {
                             let lo = f16_bits(f(pair[0]));
                             let hi = f16_bits(f(pair[1]));
                             u64::from(lo) | (u64::from(hi) << 16)
+                        }
+                        62 => {
+                            // UnpackHalf2x16: a vector of two f32 bit patterns
+                            let a = arg(4, &val) as u32;
+                            let pair = [a & 0xffff, a >> 16].map(|h| u64::from(f32_bits(h)));
+                            vector.insert(o[1], pair.to_vec());
+                            continue;
                         }
                         n => panic!("the interpreter has no GLSL.std.450 op {n}"),
                     };
@@ -386,9 +410,25 @@ impl Vm {
                     }
                     val.insert(o[1], u64::from(old));
                 }
+                195 => {
+                    let r = (val[&o[2]] as u32 as i32) >> (val[&o[3]] as u32 & 31);
+                    val.insert(o[1], u64::from(r as u32));
+                }
                 op => panic!("the interpreter has no OpCode {op}"),
             }
         }
+    }
+}
+
+/// The f32 bits of a half.
+fn f32_bits(half: u32) -> u32 {
+    let sign = (half & 0x8000) << 16;
+    let (exp, mant) = (half >> 10 & 0x1f, half & 0x3ff);
+    match exp {
+        // a subnormal is `mant` steps of 2^-24
+        0 => sign | (mant as f32 * f32::from_bits(0x3380_0000)).to_bits(),
+        31 => sign | 0x7f80_0000 | mant << 13,
+        _ => sign | (exp + 112) << 23 | mant << 13,
     }
 }
 

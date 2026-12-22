@@ -888,6 +888,9 @@ pub struct Host {
     /// Force the old per-component CAS lowering of `buffer_store_format_xyzw`
     /// (`NATIV64_TYPED_STORE_CAS=1`): the old path, kept for A/B runs.
     pub typed_store_cas: bool,
+    /// `storageBuffer16BitAccess` and `storageBuffer8BitAccess`: a component of 8 or 16 bits is
+    /// written by a store of its width, not by a compare-exchange loop on its dword.
+    pub small_stores: bool,
     /// `shaderIntegerDotProduct`: packed 4x8-bit dot products in one instruction.
     pub integer_dot: bool,
     /// A module with more guarded loads than this, and under `branchless_below_words` with a
@@ -916,6 +919,7 @@ impl Default for Host {
             compute_derivatives: Some(ComputeDerivatives::Khr),
             mesh_alloc_counts: false,
             typed_store_cas: false,
+            small_stores: true,
             integer_dot: true,
             branched_loads: BRANCHED_LOADS,
             branchless_below_words: BRANCHLESS_BELOW_WORDS,
