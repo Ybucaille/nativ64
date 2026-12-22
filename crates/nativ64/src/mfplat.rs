@@ -1022,8 +1022,9 @@ mod tests {
         }
     }
 
+    /// `s` with its terminator, as the callers of `SetString` pass it.
     fn w(s: &str) -> Vec<u16> {
-        s.encode_utf16().collect()
+        s.encode_utf16().chain([0]).collect()
     }
 
     unsafe fn release(o: *mut Obj) {
@@ -1227,8 +1228,7 @@ mod tests {
                 get_string(o, &LITERAL_MT_MAJOR_TYPE, buf.as_mut_ptr(), 8, &mut len),
                 S_OK
             );
-            assert_eq!(&buf[..5], &s[..]);
-            assert_eq!(buf[5], 0);
+            assert_eq!(&buf[..6], &s[..]);
             assert_eq!(len, 5);
             // pcchLength is optional.
             let mut buf2 = [0u16; 8];
@@ -1242,7 +1242,7 @@ mod tests {
                 ),
                 S_OK
             );
-            assert_eq!(&buf2[..5], &s[..]);
+            assert_eq!(&buf2[..6], &s[..]);
             // A 4-character buffer cannot hold "hello" + NUL: STRSAFE_E_INSUFFICIENT_BUFFER,
             // the full required length reported, the buffer left untouched (Wine conformance
             // test against Windows).
