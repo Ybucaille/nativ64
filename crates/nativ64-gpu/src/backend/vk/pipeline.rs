@@ -38,6 +38,7 @@
 //! mapping fails the pipeline.
 
 use super::bindless::{Bindless, Layouts};
+use super::compilesched::{self, Budget, Lane, Scheduler, Step};
 use super::format::{self, FormatInfo, FLAG_DEPTH_STENCIL, FLAG_RENDER_TARGET};
 use super::sampler::SamplerCache;
 use super::{log_once, parallel, profile, Gpu};
@@ -53,9 +54,7 @@ use crate::shader::{parse, ParsedShader};
 use ash::vk;
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, Receiver};
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread::JoinHandle;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// A built pipeline and what a draw needs to know about it.
@@ -148,8 +147,13 @@ type Key = (u64, bool, Vec<u32>, u32);
 
 /// A compute module for the slow compiler.
 struct Slow {
-    /// The worker holds a helper budget permit for it, not an in-process one.
-    helper_slot: bool,
+    /// The helper child failed it: it is compiled in process.
+    in_process: bool,
+    /// A module translated by the compile threads: what the draws need to know about it.
+    built: Option<Box<Built>>,
+    /// Time and resident memory growth (KiB) of the lanes that worked on it so far.
+    ms: u128,
+    grown: i64,
     /// A dispatch of the title waits for it, or it draws a pass over a whole image
     /// (`Pipelines::urge`): taken before the others.
     urgent: bool,
@@ -183,6 +187,8 @@ struct Done {
     ms: u128,
     /// The job was a compute module deferred raw (see `RAW_DEFERRED`).
     raw: bool,
+    /// What made `made`'s pipeline: it destroys the one nobody takes.
+    device: ash::Device,
     /// Words of the module(s) and the process's resident memory growth while it compiled
     /// (KiB; other compiles in flight share it).
     words: usize,
@@ -197,15 +203,7 @@ fn resident_kib() -> i64 {
         .map_or(0, |pages| pages * 4)
 }
 
-/// What the compile threads of a lane share: the queue (smallest module first) and the signal.
-struct Queue {
-    jobs: Mutex<(Vec<Slow>, bool)>,
-    wake: Condvar,
-}
-
-/// Words and jobs waiting in every queue (not yet taken by a compile thread), for the memory
-/// line.
-static QUEUED: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+pub(super) use super::compilesched::queued;
 
 /// Pipelines destroyed on the halt/drain abandon paths (tests).
 #[cfg(test)]
@@ -215,206 +213,6 @@ static TEST_DESTROYS: AtomicUsize = AtomicUsize::new(0);
 thread_local! {
     /// Map entries visited by this thread's eviction scans (tests run in parallel).
     static TEST_EVICT_SCAN_ITEMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// `(jobs, words)` waiting for a compile thread.
-pub fn queued() -> (usize, usize) {
-    (
-        QUEUED[0].load(Ordering::Relaxed),
-        QUEUED[1].load(Ordering::Relaxed),
-    )
-}
-
-/// The threads that make the pipelines, the smallest module first: a 2M-word one takes RADV
-/// over ten minutes, and the many of a few hundred thousand words queued behind it would
-/// have their draws skipped all that time.
-/// A test-only gate that holds a taken job's compile at its start until released.
-#[cfg(test)]
-type CompileGate = Arc<(Mutex<bool>, Condvar)>;
-
-/// Words of SPIR-V a word of a console compute module becomes, roughly: 44 to 61 measured on
-/// all but one of the modules of 700 words and more (109 for that one).
-const RAW_EXPANSION: usize = 50;
-
-/// The expected cost of a compile, in translated words. A module deferred whole (`raw`) holds
-/// console code, a small part of the words the driver will get: ranked by its own size it
-/// would pass modules that compile many times faster.
-fn queue_cost(words: usize, raw: bool) -> usize {
-    if raw {
-        words.saturating_mul(RAW_EXPANSION)
-    } else {
-        words
-    }
-}
-
-/// The queued job a compile thread takes next, from each one's `(urgent, cost)` (`Work::cost`):
-/// an urgent one first (a dispatch waits for it), the cheapest module among equals.
-fn next_job(jobs: &[(bool, usize)]) -> Option<usize> {
-    (0..jobs.len()).min_by_key(|&i| (!jobs[i].0, jobs[i].1))
-}
-
-struct Worker {
-    queue: Arc<Queue>,
-    done: Receiver<Done>,
-    stop: Arc<AtomicBool>,
-    threads: Vec<JoinHandle<()>>,
-    /// Test-only: when armed, the next taken job's compile waits here until released.
-    #[cfg(test)]
-    gate: Arc<Mutex<Option<CompileGate>>>,
-}
-
-impl Worker {
-    fn spawn(count: usize) -> Option<Worker> {
-        let queue = Arc::new(Queue {
-            jobs: Mutex::new((Vec::new(), false)),
-            wake: Condvar::new(),
-        });
-        let (sent, done) = channel();
-        let stop = Arc::new(AtomicBool::new(false));
-        #[cfg(test)]
-        let gate: Arc<Mutex<Option<CompileGate>>> = Arc::new(Mutex::new(None));
-        let mut threads = Vec::new();
-        for n in 0..count.max(1) {
-            let (queue, sent, halt) = (queue.clone(), sent.clone(), stop.clone());
-            #[cfg(test)]
-            let gate = gate.clone();
-            let thread = std::thread::Builder::new()
-                .name(format!("nativ64-compile-{n}"))
-                .stack_size(16 << 20)
-                .spawn(move || {
-                    nativ64::handles::unpin_current_thread();
-                    // SAFETY: the calling thread's own priority; a refusal leaves it as it was.
-                    unsafe {
-                        let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
-                        libc::setpriority(libc::PRIO_PROCESS, tid, 19);
-                    }
-                    loop {
-                        let mut job = {
-                            let mut g = queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
-                            loop {
-                                // the owner is leaving: queued jobs are dropped, only those
-                                // in flight end
-                                if g.1 || halt.load(Ordering::Acquire) {
-                                    return;
-                                }
-                                let plan: Vec<(bool, usize)> =
-                                    g.0.iter().map(|j| (j.urgent, j.work.cost())).collect();
-                                let at = next_job(&plan);
-                                if let Some(at) = at {
-                                    let job = g.0.swap_remove(at);
-                                    QUEUED[0].fetch_sub(1, Ordering::Relaxed);
-                                    QUEUED[1].fetch_sub(job.work.size(), Ordering::Relaxed);
-                                    break job;
-                                }
-                                g = queue.wake.wait(g).unwrap_or_else(|e| e.into_inner());
-                            }
-                        };
-                        // the permit first: a job waiting for it holds no words in memory
-                        let permit = if helper_bound(&job.work) {
-                            Slot::Helper(HelperBudget::acquire(job.work.size()))
-                        } else if long_graphics(&job.work) {
-                            Slot::OwnThread
-                        } else {
-                            Slot::InProcess(CompileBudget::acquire(job.work.size()))
-                        };
-                        job.helper_slot = matches!(permit, Slot::Helper(_));
-                        // the owner left while this thread waited for the budget
-                        if halt.load(Ordering::Acquire) {
-                            return;
-                        }
-                        let loaded = job.work.unspool();
-                        // test-only: hold the compile until the test releases the gate
-                        #[cfg(test)]
-                        {
-                            let held = gate.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                            if let Some(g) = held {
-                                let mut released = g.0.lock().unwrap_or_else(|e| e.into_inner());
-                                while !*released {
-                                    released =
-                                        g.1.wait(released).unwrap_or_else(|e| e.into_inner());
-                                }
-                            }
-                        }
-                        log_large_compile(job.key.0, &mut job.work);
-                        let t0 = Instant::now();
-                        let rss = resident_kib();
-                        let made = loaded.and_then(|()| match &job.work {
-                            Work::ComputeRaw { bytes, env } => {
-                                build_raw_compute(&job, bytes, env).map(DoneMade::Built)
-                            }
-                            _ => compile_slow(&job).map(DoneMade::Pipeline),
-                        });
-                        let grown = resident_kib() - rss;
-                        drop(permit);
-                        let ms = t0.elapsed().as_millis();
-                        // the owner left while the driver compiled: nobody takes the pipeline
-                        // (the device is kept alive for this, see `Gpu::abandon`)
-                        if halt.load(Ordering::Acquire) {
-                            if let Ok(m) = &made {
-                                if let Some(p) = m.pipeline() {
-                                    #[cfg(test)]
-                                    {
-                                        TEST_DESTROYS.fetch_add(1, Ordering::Relaxed);
-                                    }
-                                    // SAFETY: made just now on this device, never handed out.
-                                    unsafe { job.device.destroy_pipeline(p, None) };
-                                }
-                            }
-                            return;
-                        }
-                        let _ = sent.send(Done {
-                            raw: matches!(job.work, Work::ComputeRaw { .. }),
-                            key: job.key,
-                            made,
-                            ms,
-                            words: job.work.size(),
-                            grown,
-                        });
-                    }
-                })
-                .ok();
-            threads.extend(thread);
-        }
-        if threads.is_empty() {
-            return None;
-        }
-        Some(Worker {
-            queue,
-            done,
-            stop,
-            threads,
-            #[cfg(test)]
-            gate,
-        })
-    }
-
-    /// Marks every queued job of the pipeline `serial` urgent; whether one was found.
-    fn urge(&self, serial: u64) -> bool {
-        let mut g = self.queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        let mut found = false;
-        for j in g.0.iter_mut().filter(|j| j.key.0 == serial) {
-            j.urgent = true;
-            found = true;
-        }
-        found
-    }
-
-    /// Queues a job; false when no thread is left to take it. Never blocks: a giant module
-    /// compiling for ten minutes must not stall the replay thread (the stuck detector would
-    /// kill the run); the in-flight `CompileBudget` bounds the driver's memory instead.
-    fn send(&self, mut job: Slow) -> bool {
-        job.work.spool();
-        let mut g = self.queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        let words = job.work.size();
-        if g.1 {
-            return false;
-        }
-        QUEUED[0].fetch_add(1, Ordering::Relaxed);
-        QUEUED[1].fetch_add(words, Ordering::Relaxed);
-        g.0.push(job);
-        self.queue.wake.notify_one();
-        true
-    }
 }
 
 /// The most threads a prefetch batch may compile on (`NATIV64_PREFETCH_THREADS`, default 1): each
@@ -434,15 +232,11 @@ fn prefetch_cap() -> usize {
 const TRANSLATE_THREADS: usize = 4;
 
 /// Words of in-flight budget one prefetch compile takes: a batch's driver compiles then share
-/// the `CompileBudget` with the slow lane's instead of adding their memory on top of it.
+/// the in-process budget with the slow lanes' instead of adding their memory on top of it.
 const PREFETCH_WORDS: usize = 16 * 1024; // the whole budget: a prefetch compile never overlaps another compile
 
-/// Jobs waiting in the non-giant slow lane above which a burst is underway: the lane then gets
-/// one thread instead of several, so the driver compiles fewer pipelines at once.
-const BURST_BACKLOG: usize = 8;
-
-/// How many threads the giant lane may have (`NATIV64_HELPER_THREADS`, default 3): each takes
-/// a helper child while the helper word budget allows, so the giant modules compile in
+/// How many threads the helper lane has (`NATIV64_HELPER_THREADS`, default 3): each takes
+/// a helper child while the helper word budget allows, so the helper's modules compile in
 /// parallel instead of one at a time.
 fn helper_threads() -> usize {
     static T: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -509,9 +303,12 @@ impl Work {
         }
     }
 
-    /// What the compile is expected to cost: the order of the queue.
-    fn cost(&self) -> usize {
-        queue_cost(self.size(), matches!(self, Work::ComputeRaw { .. }))
+    /// The job itself, spooled or not.
+    fn inner(&self) -> &Work {
+        match self {
+            Work::Spooled { work, .. } => work,
+            work => work,
+        }
     }
 
     /// The module's size in words (graphics: all stages).
@@ -533,170 +330,68 @@ impl Work {
 /// Words of modules the driver may compile at the same time, over every compile thread
 /// (`NATIV64_COMPILE_WORDS`): the driver's compiler holds many times a module's size in host
 /// memory, and the world's first frames queue hundreds of large modules that, on all the
-/// threads at once, took the process past its RAM budget. A module bigger than the budget
-/// runs alone. Permits are granted in arrival order, so a big module waiting for the others
-/// to end is not overtaken by a stream of small ones.
-struct CompileBudget {
-    /// Words in flight.
-    inflight: usize,
-    /// The next ticket to hand out and the one served next.
-    next: u64,
-    serving: u64,
-}
-
-struct Permit(usize);
-
-/// The whole in-process budget, as one compile that takes forever holds it.
-#[cfg(test)]
-pub(super) fn hold_compile_budget() -> impl Drop + Send {
-    CompileBudget::acquire(CompileBudget::limit())
-}
-
-impl CompileBudget {
-    fn state() -> &'static (Mutex<CompileBudget>, Condvar) {
-        static S: std::sync::OnceLock<(Mutex<CompileBudget>, Condvar)> = std::sync::OnceLock::new();
-        S.get_or_init(|| {
-            let budget = CompileBudget {
-                inflight: 0,
-                next: 0,
-                serving: 0,
-            };
-            (Mutex::new(budget), Condvar::new())
-        })
-    }
-
-    fn limit() -> usize {
-        static L: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        *L.get_or_init(|| {
-            std::env::var("NATIV64_COMPILE_WORDS")
-                .ok()
-                .and_then(|v| v.trim().parse().ok())
-                .unwrap_or(16 * 1024)
-        })
-    }
-
-    /// Whether `words` more may start now, `inflight` being in flight (always when none is).
-    fn fits(inflight: usize, words: usize, limit: usize) -> bool {
-        inflight == 0 || inflight.saturating_add(words) <= limit
-    }
-
-    fn acquire(words: usize) -> Permit {
-        let (lock, wake) = Self::state();
-        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let ticket = g.next;
-        g.next += 1;
-        while g.serving != ticket || !Self::fits(g.inflight, words, Self::limit()) {
-            g = wake.wait(g).unwrap_or_else(|e| e.into_inner());
-        }
-        g.serving += 1;
-        g.inflight += words;
-        // the next ticket may fit too
-        wake.notify_all();
-        Permit(words)
-    }
-}
-
-impl Drop for Permit {
-    fn drop(&mut self) {
-        let (lock, wake) = CompileBudget::state();
-        lock.lock().unwrap_or_else(|e| e.into_inner()).inflight -= self.0;
-        wake.notify_all();
-    }
+/// threads at once, took the process past its RAM budget.
+fn compile_budget() -> &'static Arc<Budget> {
+    static B: std::sync::OnceLock<Arc<Budget>> = std::sync::OnceLock::new();
+    B.get_or_init(|| Budget::new(env_words("NATIV64_COMPILE_WORDS").unwrap_or(16 * 1024)))
 }
 
 /// The words of helper children in flight at once (`NATIV64_HELPER_WORDS`, default 6M words,
 /// about three giant modules): each child's driver compile holds its host memory in the
 /// child, which dies with it, so several children may run at once where the in-process
-/// `CompileBudget` lets only one giant through. How many children actually run is capped by
+/// budget lets only one giant through. How many children actually run is capped by
 /// `NATIV64_HELPER_CHILDREN` (see `compile_helper`): a child peaks at ~8.7 GB RSS on nativbox
 /// and the run's 10G cap counts the children, so the default is one at a time.
-struct HelperBudget {
-    inflight: usize,
-    next: u64,
-    serving: u64,
+fn helper_budget() -> &'static Arc<Budget> {
+    static B: std::sync::OnceLock<Arc<Budget>> = std::sync::OnceLock::new();
+    B.get_or_init(|| Budget::new(env_words("NATIV64_HELPER_WORDS").unwrap_or(6 * 1024 * 1024)))
 }
 
-struct HelperPermit(usize);
-
-impl HelperBudget {
-    fn state() -> &'static (Mutex<HelperBudget>, Condvar) {
-        static S: std::sync::OnceLock<(Mutex<HelperBudget>, Condvar)> = std::sync::OnceLock::new();
-        S.get_or_init(|| {
-            let budget = HelperBudget {
-                inflight: 0,
-                next: 0,
-                serving: 0,
-            };
-            (Mutex::new(budget), Condvar::new())
-        })
-    }
-
-    fn limit() -> usize {
-        static L: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        *L.get_or_init(|| {
-            std::env::var("NATIV64_HELPER_WORDS")
-                .ok()
-                .and_then(|v| v.trim().parse().ok())
-                .unwrap_or(6 * 1024 * 1024)
-        })
-    }
-
-    fn acquire(words: usize) -> HelperPermit {
-        let (lock, wake) = Self::state();
-        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let ticket = g.next;
-        g.next += 1;
-        while g.serving != ticket
-            || (g.inflight != 0 && g.inflight.saturating_add(words) > Self::limit())
-        {
-            g = wake.wait(g).unwrap_or_else(|e| e.into_inner());
-        }
-        g.serving += 1;
-        g.inflight += words;
-        wake.notify_all();
-        HelperPermit(words)
-    }
+fn env_words(name: &str) -> Option<usize> {
+    std::env::var(name).ok().and_then(|v| v.trim().parse().ok())
 }
 
-impl Drop for HelperPermit {
-    fn drop(&mut self) {
-        let (lock, wake) = HelperBudget::state();
-        lock.lock().unwrap_or_else(|e| e.into_inner()).inflight -= self.0;
-        wake.notify_all();
-    }
+/// The compile threads of one `Pipelines`.
+fn compile_threads() -> Scheduler<Slow> {
+    let spare = parallel::workers();
+    // by lane: translate, ordinary, giant, long graphics, helper
+    let counts = [
+        spare.min(2),
+        spare.min(4),
+        1,
+        1,
+        spare.min(helper_threads()),
+    ];
+    Scheduler::new(counts, compile_budget().clone(), helper_budget().clone())
 }
 
-/// The compile slot a job holds: helper-bound modules take the helper budget (several
-/// children at once), the rest the in-process one. The fields are held for their `Drop`.
-#[allow(dead_code)]
-enum Slot {
-    InProcess(Permit),
-    Helper(HelperPermit),
-    /// A long graphics compile: its lane's single thread is the only bound.
-    OwnThread,
+/// The whole in-process budget, as one compile that takes forever holds it.
+#[cfg(test)]
+pub(super) fn hold_compile_budget() -> impl Drop + Send {
+    compile_budget()
+        .acquire(usize::MAX, &AtomicBool::new(false))
+        .expect("nothing halts it")
 }
 
 /// Graphics pipelines of more words than this get a lane of their own, outside the
-/// `CompileBudget`: NVIDIA took half an hour for one of 477k words (a mesh shader with
+/// in-process budget: NVIDIA took half an hour for one of 477k words (a mesh shader with
 /// thousands of group barriers) while every other compile waited behind it. Those of 380k
 /// words took 40 s.
 const LONG_GRAPHICS_WORDS: usize = 400 * 1024;
 
-/// Whether the job, spooled or not, is a graphics pipeline for the lane of its own.
-fn long_graphics(job: &Work) -> bool {
-    let work = match job {
-        Work::Spooled { work, .. } => work,
-        work => work,
-    };
-    lane(matches!(work, Work::Graphics(_)), job.size()) == 2
-}
-
-/// The lane of a deferred module: ordinary, giant or long graphics.
-fn lane(graphics: bool, words: usize) -> usize {
-    if graphics && words > LONG_GRAPHICS_WORDS {
-        2
+/// Where a job goes: console code is translated first; a compute module the helper takes
+/// waits for the helper alone, whatever its size; the rest is compiled here.
+fn route(raw: bool, graphics: bool, words: usize, helper: bool) -> Lane {
+    if raw {
+        Lane::Translate
+    } else if helper {
+        Lane::Helper
+    } else if graphics && words > LONG_GRAPHICS_WORDS {
+        Lane::Long
+    } else if words > GIANT_WORDS {
+        Lane::Giant
     } else {
-        usize::from(words > GIANT_WORDS)
+        Lane::Ordinary
     }
 }
 
@@ -879,7 +574,8 @@ fn log_large_compile(serial: u64, work: &mut Work) {
     eprintln!("nativ64-gpu: compiling graphics pipeline {serial}:{line}");
 }
 
-/// The driver's compile of a deferred compute module (the worker thread).
+/// The driver's compile of a job on the calling thread, the helper child for a large compute
+/// module (the synchronous path).
 fn compile_slow(job: &Slow) -> Result<vk::Pipeline, String> {
     let d = &job.device;
     let (words, required, full, samplers) = match &job.work {
@@ -890,28 +586,116 @@ fn compile_slow(job: &Slow) -> Result<vk::Pipeline, String> {
             full,
             samplers,
         } => (words, *required, *full, samplers),
-        // translated by the worker just before, in `build_raw_compute`
-        Work::ComputeRaw { .. } => unreachable!("a raw module is built by build_raw_compute"),
+        Work::ComputeRaw { .. } => unreachable!("a raw module is translated before it compiles"),
         Work::Spooled { .. } => unreachable!("a job is read back before it is compiled"),
     };
-    compile_compute(
-        d,
-        job.cache,
-        job.layout,
+    compile_compute(d, job.cache, job.layout, words, required, full, samplers)
+}
+
+/// The driver's compile of a job in this process (the in-process lanes).
+fn compile_local(job: &Slow) -> Result<vk::Pipeline, String> {
+    let d = &job.device;
+    match &job.work {
+        Work::Graphics(g) => compile_graphics(g, d, job.cache),
+        Work::Compute {
+            words,
+            required,
+            full,
+            ..
+        } => compile_compute_inprocess(d, job.cache, job.layout, words, *required, *full),
+        Work::ComputeRaw { .. } => unreachable!("a raw module is translated before it compiles"),
+        Work::Spooled { .. } => unreachable!("a job is read back before it is compiled"),
+    }
+}
+
+/// What the helper child made of a module.
+enum HelperMade {
+    Made(vk::Pipeline),
+    /// It could not: the module may still be compiled in process.
+    Fallback(String),
+    /// Killed for time or memory: it is not compiled.
+    Refused(String),
+}
+
+/// The pipeline of a translated compute module by way of the child process: the pipeline is
+/// re-created here from the child's cache blob (a driver cache hit costs no JIT and no host
+/// memory). The static samplers of the layout's set 1 are passed to the child so that it
+/// builds the same descriptor layout.
+// 7 args: the compile inputs are all needed here and grouping them would not read better at the call site.
+#[allow(clippy::too_many_arguments)]
+fn compile_with_helper(
+    d: &ash::Device,
+    cache: vk::PipelineCache,
+    layout: vk::PipelineLayout,
+    words: &[u32],
+    required: u32,
+    full: bool,
+    samplers: &[crate::shader::resource::SamplerDesc],
+) -> HelperMade {
+    let hash = module_hash(words);
+    eprintln!(
+        "nativ64-gpu: helper module {hash:016x} words {}",
+        words.len()
+    );
+    if let Some(dir) = std::env::var_os("NATIV64_DUMP_MODULES") {
+        let p = std::path::Path::new(&dir).join(format!("{hash:016x}.spv"));
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        if let Err(e) = std::fs::write(&p, bytes) {
+            eprintln!("nativ64-gpu: NATIV64_DUMP_MODULES: {e}");
+        }
+    }
+    let stage = crate::compile_helper::Stage {
+        device: d,
+        cache,
+        layout,
         words,
         required,
         full,
-        samplers,
-        job.helper_slot,
-    )
+    };
+    // a module whose helper blob reached the persistent cache is re-created from
+    // that cache alone, no child process; the sidecar outlives the cache file
+    // (a crash, a dropped or oversized cache), so only a real hit counts
+    if helper_cache_contains(hash) {
+        if let Some(p) = stage.cached() {
+            return HelperMade::Made(p);
+        }
+    }
+    match crate::compile_helper::compile_blob(driver_vendor(), words, required, full, samplers) {
+        Ok((blob, rss_kib)) => {
+            eprintln!(
+                "nativ64-gpu: helper compiled {hash:016x} words {}, child peak RSS {} MiB",
+                words.len(),
+                rss_kib >> 10
+            );
+            // the generation of the handle the blob merges into: a swap in between makes
+            // the record drop the hash
+            let generation = helper_cache_generation();
+            match stage.from_blob(&blob) {
+                Ok((p, hit)) => {
+                    if hit {
+                        helper_cache_record(hash, generation);
+                    } else {
+                        log_once("the helper's blob was not a verified cache hit".into());
+                    }
+                    HelperMade::Made(p)
+                }
+                Err(e) => HelperMade::Fallback(e),
+            }
+        }
+        Err(ChildError::Failed(e)) => HelperMade::Fallback(e),
+        Err(ChildError::Killed(e)) => HelperMade::Refused(e),
+    }
 }
 
-/// The pipeline of a translated compute module, made on `d`: a module above the helper
-/// threshold is compiled by the child process, and the pipeline is re-created here from the
-/// child's cache blob (a driver cache hit costs no JIT and no host memory); any helper
-/// failure falls back to the in-process compile. The static samplers of the layout's set 1
-/// are passed to the child so that it builds the same descriptor layout.
-// 8 args: the compile inputs are all needed here and grouping them would not read better at the call site.
+fn log_helper_failed(why: &str) {
+    log_once(format!(
+        "compile helper failed ({why}); the module is compiled in process"
+    ));
+}
+
+/// The pipeline of a translated compute module, made on the calling thread: a module above the
+/// helper threshold is compiled by the child process, any helper failure falls back to the
+/// in-process compile.
 #[allow(clippy::too_many_arguments)]
 fn compile_compute(
     d: &ash::Device,
@@ -921,76 +705,12 @@ fn compile_compute(
     required: u32,
     full: bool,
     samplers: &[crate::shader::resource::SamplerDesc],
-    helper_slot: bool,
 ) -> Result<vk::Pipeline, String> {
     if words.len() > helper_words() && helper_enabled() {
-        let hash = module_hash(words);
-        eprintln!(
-            "nativ64-gpu: helper module {hash:016x} words {}",
-            words.len()
-        );
-        if let Some(dir) = std::env::var_os("NATIV64_DUMP_MODULES") {
-            let p = std::path::Path::new(&dir).join(format!("{hash:016x}.spv"));
-            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-            if let Err(e) = std::fs::write(&p, bytes) {
-                eprintln!("nativ64-gpu: NATIV64_DUMP_MODULES: {e}");
-            }
-        }
-        let stage = crate::compile_helper::Stage {
-            device: d,
-            cache,
-            layout,
-            words,
-            required,
-            full,
-        };
-        // a module whose helper blob reached the persistent cache is re-created from
-        // that cache alone, no child process; the sidecar outlives the cache file
-        // (a crash, a dropped or oversized cache), so only a real hit counts
-        if helper_cache_contains(hash) {
-            if let Some(p) = stage.cached() {
-                return Ok(p);
-            }
-        }
-        let why = match crate::compile_helper::compile_blob(
-            driver_vendor(),
-            words,
-            required,
-            full,
-            samplers,
-        ) {
-            Ok((blob, rss_kib)) => {
-                eprintln!(
-                    "nativ64-gpu: helper compiled {hash:016x} words {}, child peak RSS {} MiB",
-                    words.len(),
-                    rss_kib >> 10
-                );
-                // the generation of the handle the blob merges into: a swap in between makes
-                // the record drop the hash
-                let generation = helper_cache_generation();
-                match stage.from_blob(&blob) {
-                    Ok((p, hit)) => {
-                        if hit {
-                            helper_cache_record(hash, generation);
-                        } else {
-                            log_once("the helper's blob was not a verified cache hit".into());
-                        }
-                        return Ok(p);
-                    }
-                    Err(e) => e,
-                }
-            }
-            Err(ChildError::Failed(e)) => e,
-            Err(ChildError::Killed(e)) => return Err(e),
-        };
-        log_once(format!(
-            "compile helper failed ({why}); the module is compiled in process"
-        ));
-        // a worker that holds the helper's budget takes the in-process one too:
-        // several giants must not compile in this process at once
-        if helper_slot {
-            let _fallback_permit = CompileBudget::acquire(words.len());
-            return compile_compute_inprocess(d, cache, layout, words, required, full);
+        match compile_with_helper(d, cache, layout, words, required, full, samplers) {
+            HelperMade::Made(p) => return Ok(p),
+            HelperMade::Refused(e) => return Err(e),
+            HelperMade::Fallback(why) => log_helper_failed(&why),
         }
     }
     compile_compute_inprocess(d, cache, layout, words, required, full)
@@ -1036,6 +756,154 @@ fn compile_compute_inprocess(
     }
 }
 
+impl Slow {
+    /// This lane's work: the answer, or `None` for a job to be queued again.
+    fn advance(&mut self, lane: Lane) -> Option<Result<vk::Pipeline, String>> {
+        match lane {
+            Lane::Translate => {
+                let Work::ComputeRaw { bytes, env } = &self.work else {
+                    unreachable!("only console code is translated");
+                };
+                match translate_raw(bytes, env) {
+                    Ok((built, work)) => {
+                        self.layout = built.layouts.layout;
+                        self.built = Some(Box::new(built));
+                        self.work = work;
+                        None
+                    }
+                    Err(e) => Some(Err(e)),
+                }
+            }
+            Lane::Helper => {
+                let Work::Compute {
+                    words,
+                    required,
+                    full,
+                    samplers,
+                } = &self.work
+                else {
+                    unreachable!("the helper takes translated compute modules");
+                };
+                match compile_with_helper(
+                    &self.device,
+                    self.cache,
+                    self.layout,
+                    words,
+                    *required,
+                    *full,
+                    samplers,
+                ) {
+                    HelperMade::Made(p) => Some(Ok(p)),
+                    HelperMade::Refused(e) => Some(Err(e)),
+                    // handed back: the helper's budget is given back before the in-process
+                    // one is waited for
+                    HelperMade::Fallback(why) => {
+                        log_helper_failed(&why);
+                        self.in_process = true;
+                        None
+                    }
+                }
+            }
+            Lane::Ordinary | Lane::Giant | Lane::Long => Some(compile_local(self)),
+        }
+    }
+
+    fn answer(self, made: Result<vk::Pipeline, String>) -> Done {
+        let raw = self.built.is_some() || matches!(self.work.inner(), Work::ComputeRaw { .. });
+        let words = self.work.size();
+        let built = self.built;
+        Done {
+            made: made.map(|pipeline| match built {
+                Some(b) => DoneMade::Built(Built { pipeline, ..*b }),
+                None => DoneMade::Pipeline(pipeline),
+            }),
+            key: self.key,
+            ms: self.ms,
+            raw,
+            device: self.device,
+            words,
+            grown: self.grown,
+        }
+    }
+}
+
+impl compilesched::Job for Slow {
+    type Done = Done;
+
+    fn serial(&self) -> u64 {
+        self.key.0
+    }
+
+    fn urgent(&self) -> bool {
+        self.urgent
+    }
+
+    fn set_urgent(&mut self) {
+        self.urgent = true;
+    }
+
+    /// The smallest module first: a 2M-word one takes RADV over ten minutes, and the many of
+    /// a few hundred thousand words queued behind it would have their draws skipped all that
+    /// time.
+    fn cost(&self) -> usize {
+        self.work.size()
+    }
+
+    fn words(&self) -> usize {
+        self.work.size()
+    }
+
+    fn lane(&self) -> Lane {
+        route(
+            matches!(self.work.inner(), Work::ComputeRaw { .. }),
+            matches!(self.work.inner(), Work::Graphics(_)),
+            self.work.size(),
+            !self.in_process && helper_bound(&self.work),
+        )
+    }
+
+    fn spool(&mut self) {
+        self.work.spool();
+    }
+
+    fn run(mut self, lane: Lane) -> Step<Slow, Done> {
+        let loaded = self.work.unspool();
+        if lane != Lane::Translate {
+            log_large_compile(self.key.0, &mut self.work);
+        }
+        let t0 = Instant::now();
+        let rss = resident_kib();
+        let made = match loaded {
+            Ok(()) => self.advance(lane),
+            Err(e) => Some(Err(e)),
+        };
+        self.grown += resident_kib() - rss;
+        self.ms += t0.elapsed().as_millis();
+        match made {
+            Some(made) => Step::Done(self.answer(made)),
+            None => Step::Again(self),
+        }
+    }
+
+    fn fail(self, why: String) -> Done {
+        self.answer(Err(why))
+    }
+
+    /// The owner left while the driver compiled: nobody takes the pipeline (the device is
+    /// kept alive for this, see `Gpu::abandon`).
+    fn discard(step: Step<Slow, Done>) {
+        let Step::Done(done) = step else { return };
+        if let Some(p) = done.made.ok().and_then(|m| m.pipeline()) {
+            #[cfg(test)]
+            {
+                TEST_DESTROYS.fetch_add(1, Ordering::Relaxed);
+            }
+            // SAFETY: made just now on this device, never handed out.
+            unsafe { done.device.destroy_pipeline(p, None) };
+        }
+    }
+}
+
 /// A cached outcome and the batch it was last used in (the LRU stamp).
 struct Entry {
     outcome: Outcome,
@@ -1049,7 +917,8 @@ pub struct Pipelines<'g> {
     /// Made on first use: one for the modules up to `GIANT_WORDS`, one for those above, one
     /// for the long graphics pipelines (`lane`), so
     /// that a module the driver takes ten minutes for holds back none of the others.
-    worker: [Option<Worker>; 3],
+    /// The compile threads, started with the first deferred job.
+    compile: Option<Scheduler<Slow>>,
     /// A compute module above this many words is made by the worker.
     async_words: usize,
     /// Milliseconds the replay thread has waited for the slow compiler so far.
@@ -1088,7 +957,7 @@ impl<'g> Pipelines<'g> {
         Pipelines {
             gpu,
             map: HashMap::default(),
-            worker: [None, None, None],
+            compile: None,
             async_words: async_words(),
             waited: 0,
             evicted: HashSet::default(),
@@ -1107,11 +976,7 @@ impl<'g> Pipelines<'g> {
     /// Takes in what the slow compiler finished: a pending outcome becomes built (or failed).
     fn drain(&mut self) {
         loop {
-            let done = self
-                .worker
-                .iter()
-                .flatten()
-                .find_map(|w| w.done.try_recv().ok());
+            let done = self.compile.as_ref().and_then(Scheduler::try_done);
             let Some(done) = done else { return };
             let serial = done.key.0;
             if done.ms >= 1000 || done.words >= ASYNC_WORDS {
@@ -1196,15 +1061,17 @@ impl<'g> Pipelines<'g> {
         self.waited += t0.elapsed().as_millis();
     }
 
-    /// Moves the queued compile of the pipeline `serial` to the front of every queue.
+    /// Moves the queued compile of the pipeline `serial` to the front of its queue, and of
+    /// the queue it goes to next; whether it was in one.
     pub fn urge(&self, serial: u64) -> bool {
         #[cfg(test)]
         self.urged.borrow_mut().push(serial);
-        let mut found = false;
-        for w in self.worker.iter().flatten() {
-            found |= w.urge(serial);
-        }
-        found
+        self.compile.as_ref().is_some_and(|c| c.urge(serial))
+    }
+
+    /// Hands a job to the compile threads; false when none is left to take it.
+    fn send(&mut self, job: Slow) -> bool {
+        self.compile.get_or_insert_with(compile_threads).send(job)
     }
 
     /// Waits until `deadline` for the compute pipeline of `pd` (as `get` keys it) to be built;
@@ -1256,19 +1123,11 @@ impl<'g> Pipelines<'g> {
                 };
                 let work = Work::ComputeRaw { bytes, env };
                 let n = work.size();
-                let lane = usize::from(n > GIANT_WORDS);
-                if self.worker[lane].is_none() {
-                    let threads = if lane == 1 {
-                        parallel::workers().min(helper_threads())
-                    } else if QUEUED[0].load(Ordering::Relaxed) > BURST_BACKLOG {
-                        1
-                    } else {
-                        parallel::workers().min(4)
-                    };
-                    self.worker[lane] = Worker::spawn(threads);
-                }
                 let job = Slow {
-                    helper_slot: false,
+                    in_process: false,
+                    built: None,
+                    ms: 0,
+                    grown: 0,
                     urgent: false,
                     key: key.clone(),
                     work,
@@ -1276,7 +1135,7 @@ impl<'g> Pipelines<'g> {
                     device: self.gpu.device.clone(),
                     cache: self.gpu.pipeline_cache(),
                 };
-                let sent = self.worker[lane].as_ref().is_some_and(|w| w.send(job));
+                let sent = self.send(job);
                 if sent {
                     eprintln!(
                         "nativ64-gpu: slow pipeline {} deferred whole to its own thread ({} raw words)",
@@ -1294,25 +1153,11 @@ impl<'g> Pipelines<'g> {
             }
             Ok(Made::Deferred(b, work)) => {
                 let n = work.size();
-                let lane = lane(matches!(work, Work::Graphics(_)), n);
-                if self.worker[lane].is_none() {
-                    // the giants get several threads: their modules go to helper children
-                    // bounded by the helper budget, so they compile in parallel; the rest
-                    // share the spare cores, but one while a burst is queuing behind them
-                    // (each driver compile holds hundreds of MB of host memory)
-                    let threads = if lane == 2 {
-                        1
-                    } else if lane == 1 {
-                        parallel::workers().min(helper_threads())
-                    } else if QUEUED[0].load(Ordering::Relaxed) > BURST_BACKLOG {
-                        1
-                    } else {
-                        parallel::workers().min(4)
-                    };
-                    self.worker[lane] = Worker::spawn(threads);
-                }
                 let job = Slow {
-                    helper_slot: false,
+                    in_process: false,
+                    built: None,
+                    ms: 0,
+                    grown: 0,
                     urgent: false,
                     key: key.clone(),
                     work,
@@ -1320,7 +1165,7 @@ impl<'g> Pipelines<'g> {
                     device: self.gpu.device.clone(),
                     cache: self.gpu.pipeline_cache(),
                 };
-                let sent = self.worker[lane].as_ref().is_some_and(|w| w.send(job));
+                let sent = self.send(job);
                 if sent {
                     if n >= ASYNC_WORDS {
                         eprintln!(
@@ -1482,7 +1327,12 @@ impl<'g> Pipelines<'g> {
             // thread only translates, and must not queue for the budget: a compile thread
             // holds it for as long as the driver takes (over ten minutes for one graphics
             // pipeline), and the replay thread froze behind it
-            let _permit = (async_words != 0).then(|| CompileBudget::acquire(PREFETCH_WORDS));
+            // A compute module the helper may take is left out: this permit would be held
+            // while the child is waited for
+            let charged = async_words != 0 && !(job.pd.graphics.is_none() && helper_enabled());
+            let _permit = charged
+                .then(|| compile_budget().acquire(PREFETCH_WORDS, &AtomicBool::new(false)))
+                .flatten();
             let began = Instant::now();
             let made = compile(gpu, &layouts, job, &[]);
             log_slow_translation(job.pd, began.elapsed());
@@ -1722,20 +1572,14 @@ fn resident_count_budget() -> usize {
 
 impl Drop for Pipelines<'_> {
     fn drop(&mut self) {
-        // queued jobs are dropped, the one in flight ends, and what it made is ours to destroy
-        for w in self.worker.iter_mut().flatten() {
-            w.stop.store(true, Ordering::Release);
-            w.queue.jobs.lock().unwrap_or_else(|e| e.into_inner()).1 = true;
-            w.queue.wake.notify_all();
-        }
-        // a driver compile cannot be interrupted (over ten minutes for a giant module): wait a
-        // bounded time for all of them, then leave the rest to end alone. They still use the
-        // device, the pipeline cache and the layouts, so the `Gpu` and the `Bindless` keep them
-        // (`Gpu::abandon`): the process is leaving, the OS reclaims them.
-        let limit = join_limit();
-        let t0 = Instant::now();
-        for w in self.worker.iter_mut().flatten() {
-            if !join_within(&mut w.threads, limit.saturating_sub(t0.elapsed())) {
+        // queued jobs are dropped, the ones in flight end, and what they made is ours to
+        // destroy. A driver compile cannot be interrupted (over ten minutes for a giant
+        // module): wait a bounded time for all of them, then leave the rest to end alone.
+        // They still use the device, the pipeline cache and the layouts, so the `Gpu` and the
+        // `Bindless` keep them (`Gpu::abandon`): the process is leaving, the OS reclaims them.
+        if let Some(c) = &self.compile {
+            c.halt();
+            if !c.join_within(join_limit()) {
                 eprintln!("nativ64-gpu: a slow compile is still running, left to end alone");
                 self.gpu.abandon();
             }
@@ -1758,25 +1602,6 @@ fn join_limit() -> Duration {
 fn join_limit_of(value: Option<&str>) -> Duration {
     let ms = value.and_then(|v| v.trim().parse().ok()).unwrap_or(3000);
     Duration::from_millis(ms)
-}
-
-/// Joins the threads that end within `limit`; false when some still run (they stay in `threads`).
-fn join_within(threads: &mut Vec<JoinHandle<()>>, limit: Duration) -> bool {
-    let t0 = Instant::now();
-    loop {
-        let (done, running): (Vec<_>, Vec<_>) = threads.drain(..).partition(|t| t.is_finished());
-        *threads = running;
-        for t in done {
-            let _ = t.join();
-        }
-        if threads.is_empty() {
-            return true;
-        }
-        if t0.elapsed() >= limit {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
 }
 
 /// One pipeline to build.
@@ -2055,7 +1880,7 @@ fn module_cap() -> usize {
 }
 
 /// A compute module above this many words (1 MiB) is compiled by the slow compiler thread
-/// (`Worker`), its dispatches skipped until it is done.
+/// (`compile_threads`), its dispatches skipped until it is done.
 const ASYNC_WORDS: usize = 256 * 1024;
 
 /// A deferred module above this many words (4 MiB) has a slow compiler thread of its own:
@@ -3374,7 +3199,10 @@ fn build_compute(
         return Ok(Made::Deferred(built, work));
     }
     let job = Slow {
-        helper_slot: false,
+        in_process: false,
+        built: None,
+        ms: 0,
+        grown: 0,
         urgent: false,
         key: (pd.serial, false, Vec::new(), 0),
         work,
@@ -3479,10 +3307,10 @@ fn build_env(gpu: &Gpu, bindless: &Bindless<'_>, injected: Option<Injected>) -> 
     }
 }
 
-/// Translates a giant raw compute module and makes its pipeline, on a worker thread: the
-/// replay thread never touches the module. The helper child compiles it out of process, so
-/// a frame is never held up by it; its dispatches are skipped until this returns.
-fn build_raw_compute(job: &Slow, bytes: &[u8], env: &BuildEnv) -> Result<Built, String> {
+/// Translates a compute module deferred raw, on a compile thread: the replay thread never
+/// touches the module. What the draws need of it, without its pipeline, and the module to
+/// compile, which is queued again by its translated size.
+fn translate_raw(bytes: &[u8], env: &BuildEnv) -> Result<(Built, Work), String> {
     let mut required = 0u32;
     let mut full_subgroups = false;
     let (mut words, samplers, rows, pointers) = match &env.injected {
@@ -3532,8 +3360,7 @@ fn build_raw_compute(job: &Slow, bytes: &[u8], env: &BuildEnv) -> Result<Built, 
             module_cap()
         },
     )?;
-    let nwords = words.len();
-    let mut built = Built {
+    let built = Built {
         pipeline: vk::Pipeline::null(),
         mesh: false,
         task: false,
@@ -3546,19 +3373,15 @@ fn build_raw_compute(job: &Slow, bytes: &[u8], env: &BuildEnv) -> Result<Built, 
         strip_cut: false,
         topology_type: 0,
         topology: vk::PrimitiveTopology::POINT_LIST,
-        words: nwords,
+        words: words.len(),
     };
-    built.pipeline = compile_compute(
-        &job.device,
-        job.cache,
-        built.layouts.layout,
-        &words,
+    let work = Work::Compute {
+        words,
         required,
-        full_subgroups,
-        &samplers,
-        job.helper_slot,
-    )?;
-    Ok(built)
+        full: full_subgroups,
+        samplers,
+    };
+    Ok((built, work))
 }
 
 /// The state the backend refuses rather than approximates.
@@ -3891,14 +3714,24 @@ mod tests {
     }
 
     #[test]
-    fn a_long_graphics_pipeline_has_a_lane_of_its_own() {
-        assert_eq!(super::lane(true, 477_367), 2);
-        assert_eq!(super::lane(true, 380_000), 0);
-        assert_eq!(super::lane(false, 477_367), 0);
-        assert_eq!(super::lane(false, super::GIANT_WORDS + 1), 1);
+    fn a_job_is_routed_by_what_it_holds() {
+        use super::{route, Lane, GIANT_WORDS};
+        // console code is translated first, whatever its size and the helper
+        assert_eq!(route(true, false, 2155, true), Lane::Translate);
+        assert_eq!(route(true, false, GIANT_WORDS + 1, false), Lane::Translate);
+        // then the same module goes by its translated size
+        assert_eq!(route(false, false, 252_905, true), Lane::Helper);
+        assert_eq!(route(false, false, 252_905, false), Lane::Ordinary);
+        assert_eq!(route(false, false, GIANT_WORDS + 1, true), Lane::Helper);
+        assert_eq!(route(false, false, GIANT_WORDS + 1, false), Lane::Giant);
+        // a long graphics pipeline has a lane of its own
+        assert_eq!(route(false, true, 477_367, false), Lane::Long);
+        assert_eq!(route(false, true, 380_000, false), Lane::Ordinary);
+        assert_eq!(route(false, false, 477_367, false), Lane::Ordinary);
     }
 
-    use super::{join_limit_of, join_within};
+    use super::super::compilesched::join_within;
+    use super::join_limit_of;
     use std::time::{Duration, Instant};
 
     #[test]
@@ -3974,14 +3807,6 @@ mod tests {
         if std::env::var_os("NATIV64_ASYNC_MODULE_WORDS").is_none() {
             assert_eq!(super::max_async_words(), super::MAX_MODULE_WORDS);
         }
-    }
-
-    #[test]
-    fn a_module_over_the_budget_runs_alone_and_the_others_fit() {
-        assert!(super::CompileBudget::fits(0, 4 << 20, 512 * 1024));
-        assert!(super::CompileBudget::fits(100, 1000, 2000));
-        assert!(!super::CompileBudget::fits(1500, 1000, 2000));
-        assert!(!super::CompileBudget::fits(1, usize::MAX, 2000));
     }
 
     use super::constant_bias;
@@ -4106,7 +3931,7 @@ mod tests {
     }
 
     use super::super::tests::{gpu_changes_lock, gpu_or_skip};
-    use super::{CompileBudget, Key, Pipelines, Slow, Work, Worker, QUEUED, TEST_DESTROYS};
+    use super::{compile_threads, Key, Pipelines, Slow, Work, TEST_DESTROYS};
     use crate::backend::vk::compute::tests::WRITER;
     use ash::vk;
 
@@ -4240,32 +4065,37 @@ mod tests {
         }
     }
 
-    /// Queues one compute job in the worker and wakes it.
-    fn enqueue(w: &Worker, job: Slow) {
-        QUEUED[0].fetch_add(1, Ordering::Relaxed);
-        QUEUED[1].fetch_add(job.work.size(), Ordering::Relaxed);
-        w.queue
-            .jobs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .0
-            .push(job);
-        w.queue.wake.notify_all();
-    }
-
-    /// Waits until the worker took its job (it is then in flight).
-    fn until_taken(w: &Worker) {
+    /// Waits until the compile threads took every queued job.
+    fn until_taken(p: &Pipelines<'_>) {
         let t0 = Instant::now();
-        while !w
-            .queue
-            .jobs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .0
-            .is_empty()
-        {
+        while p.compile.as_ref().is_some_and(|c| c.waiting() != 0) {
             assert!(t0.elapsed() < Duration::from_secs(10), "never taken");
             std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// A compile gate, closed: the job taken next waits at its start until it is opened.
+    fn closed_gate(p: &mut Pipelines<'_>) -> Gate {
+        let gate: Gate =
+            std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        p.compile
+            .get_or_insert_with(compile_threads)
+            .set_gate(gate.clone());
+        gate
+    }
+
+    type Gate = std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>;
+
+    fn open(gate: &Gate) {
+        *gate.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        gate.1.notify_all();
+    }
+
+    fn until_destroyed(before: usize) {
+        let t0 = Instant::now();
+        while TEST_DESTROYS.load(Ordering::Relaxed) == before {
+            assert!(t0.elapsed() < Duration::from_secs(60), "never destroyed");
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 
@@ -4276,32 +4106,6 @@ mod tests {
         crate::backend::vk::bindless::Bindless::new(gpu).expect("the bindless layout")
     }
 
-    /// An urgent job is taken before a smaller plain one, the smallest among the urgent ones.
-    #[test]
-    fn next_job_takes_the_urgent_first_then_the_smallest() {
-        use super::next_job;
-        assert_eq!(next_job(&[]), None);
-        assert_eq!(next_job(&[(false, 10), (true, 900)]), Some(1));
-        assert_eq!(next_job(&[(false, 10), (true, 900), (true, 500)]), Some(2));
-        assert_eq!(next_job(&[(false, 30), (false, 10), (false, 20)]), Some(1));
-    }
-
-    /// A module deferred whole is ranked by what it becomes, not by its console code: 16,000
-    /// words of it make about 900,000, and pass after a translated module of 190,000. A small
-    /// one still goes first.
-    #[test]
-    fn a_raw_module_is_queued_by_its_translated_size() {
-        use super::{next_job, queue_cost};
-        let raw = |words| (false, queue_cost(words, true));
-        let translated = |words| (false, queue_cost(words, false));
-        assert_eq!(next_job(&[raw(16_247), translated(185_907)]), Some(1));
-        assert_eq!(next_job(&[translated(185_907), raw(341)]), Some(1));
-        // the same order among the jobs a dispatch waits for
-        let urgent = |(_, cost)| (true, cost);
-        let jobs = [urgent(raw(16_247)), urgent(translated(185_907)), raw(341)];
-        assert_eq!(next_job(&jobs), Some(1));
-    }
-
     fn compute_job(
         gpu: &super::Gpu,
         layout: vk::PipelineLayout,
@@ -4309,7 +4113,10 @@ mod tests {
         words: Vec<u32>,
     ) -> Slow {
         Slow {
-            helper_slot: false,
+            in_process: false,
+            built: None,
+            ms: 0,
+            grown: 0,
             urgent: false,
             key,
             work: Work::Compute {
@@ -4330,25 +4137,22 @@ mod tests {
     fn drop_past_the_join_budget_abandons_the_device() {
         let _changes = gpu_changes_lock();
         let Some(gpu) = gpu_or_skip() else { return };
+        let bindless = test_bindless(&gpu);
         let mut p = Pipelines::new(&gpu);
-        let w = Worker::spawn(1).expect("a compile thread");
+        let gate = closed_gate(&mut p);
         let key: Key = (0xA8A8, false, Vec::new(), 0);
-        enqueue(
-            &w,
-            compute_job(&gpu, vk::PipelineLayout::null(), key, WRITER.to_vec()),
-        );
-        // the whole budget is in flight, so the thread that took the job never starts compiling
-        let permit = CompileBudget::acquire(CompileBudget::limit());
-        until_taken(&w);
+        assert!(p.send(compute_job(&gpu, bindless.layout, key, WRITER.to_vec())));
+        until_taken(&p);
         std::thread::sleep(Duration::from_millis(50));
-        p.worker[0] = Some(w);
         assert!(!gpu.abandoned());
+        let before = TEST_DESTROYS.load(Ordering::Relaxed);
         drop(p); // joins up to the limit; the thread is still in flight
         assert!(
             gpu.abandoned(),
             "the device must be left abandoned (kept alive), not destroyed"
         );
-        drop(permit); // the thread now sees the halt and ends without touching the device
+        open(&gate); // the thread compiles on the kept device and destroys what it made
+        until_destroyed(before);
     }
 
     /// `drain` destroys a built pipeline whose key is no longer `Pending` (nobody waits for it).
@@ -4359,11 +4163,9 @@ mod tests {
         let bindless = test_bindless(&gpu);
         let layout = bindless.layout;
         let key: Key = (0xB0B0, false, Vec::new(), 0);
-        let w = Worker::spawn(1).expect("a compile thread");
-        enqueue(&w, compute_job(&gpu, layout, key.clone(), WRITER.to_vec()));
         let before = TEST_DESTROYS.load(Ordering::Relaxed);
         let mut p = Pipelines::new(&gpu);
-        p.worker[0] = Some(w);
+        assert!(p.send(compute_job(&gpu, layout, key.clone(), WRITER.to_vec())));
         // drain until the worker's answer is taken in (the key is in no outcome: destroyed)
         let t0 = Instant::now();
         while TEST_DESTROYS.load(Ordering::Relaxed) == before {
@@ -4380,7 +4182,7 @@ mod tests {
             !p.map.contains_key(&key),
             "nothing is inserted for a key that is not pending"
         );
-        drop(p); // stops and joins the idle worker
+        drop(p); // stops and joins the idle threads
     }
 
     /// A compile that finishes after the halt destroys its own pipeline and hands out nothing.
@@ -4391,40 +4193,28 @@ mod tests {
         let bindless = test_bindless(&gpu);
         let layout = bindless.layout;
         let key: Key = (0xC0C0, false, Vec::new(), 0);
-        let mut w = Worker::spawn(1).expect("a compile thread");
+        let mut p = Pipelines::new(&gpu);
         // hold the compile at its start until the halt has landed, whatever the load
-        let gate: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)> =
-            std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
-        *w.gate.lock().unwrap_or_else(|e| e.into_inner()) = Some(gate.clone());
-        enqueue(&w, compute_job(&gpu, layout, key, WRITER.to_vec()));
-        until_taken(&w);
+        let gate = closed_gate(&mut p);
+        assert!(p.send(compute_job(&gpu, layout, key, WRITER.to_vec())));
+        until_taken(&p);
+        std::thread::sleep(Duration::from_millis(50));
         let before = TEST_DESTROYS.load(Ordering::Relaxed);
-        w.stop.store(true, Ordering::Release);
-        // like `Pipelines::drop`: close the queue and wake the worker so it sees the halt
-        // even if it already went back to sleep after its compile
-        w.queue.jobs.lock().unwrap_or_else(|e| e.into_inner()).1 = true;
-        w.queue.wake.notify_all();
+        let threads = p.compile.as_ref().expect("the compile threads");
+        threads.halt();
         // the halt is set: let the compile run, it will finish after the halt
-        *gate.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
-        gate.1.notify_all();
-        let t0 = Instant::now();
-        while !w.threads.iter().all(|t| t.is_finished()) {
-            assert!(
-                t0.elapsed() < Duration::from_secs(60),
-                "the thread never ended"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        for t in w.threads.drain(..) {
-            t.join().expect("the compile thread panicked");
-        }
+        open(&gate);
+        assert!(
+            threads.join_within(Duration::from_secs(60)),
+            "the thread never ended"
+        );
         assert_eq!(
             TEST_DESTROYS.load(Ordering::Relaxed),
             before + 1,
             "the pipeline made after the halt must be destroyed by its own thread"
         );
         assert!(
-            w.done.try_recv().is_err(),
+            threads.try_done().is_none(),
             "nothing is handed out after the halt"
         );
     }

@@ -8,6 +8,7 @@
 mod bary_tests;
 pub(crate) mod bindless;
 mod capture;
+mod compilesched;
 mod composite;
 mod compute;
 mod debugview;
