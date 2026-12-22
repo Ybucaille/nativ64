@@ -1572,6 +1572,32 @@ impl<'g> VkBackend<'g> {
                 &[],
                 &b,
             );
+            // Fresh memory reads as zeros on the console; ours is recycled from other images. A
+            // target or storage image may be owned by the GPU before any upload fills it, and a
+            // first write that covers only part of it (its other writers still compiling) would
+            // leave the old texels to every reader.
+            if written && !info.compressed {
+                let all = range(
+                    info.aspect,
+                    0,
+                    vk::REMAINING_MIP_LEVELS,
+                    0,
+                    vk::REMAINING_ARRAY_LAYERS,
+                );
+                let general = vk::ImageLayout::GENERAL;
+                if info.aspect == vk::ImageAspectFlags::COLOR {
+                    d.cmd_clear_color_image(cb, image, general, &Default::default(), &[all]);
+                } else {
+                    d.cmd_clear_depth_stencil_image(
+                        cb,
+                        image,
+                        general,
+                        &Default::default(),
+                        &[all],
+                    );
+                }
+                global_barrier(d, cb);
+            }
             let layout = match Layout::new(&desc) {
                 Ok(l) => Some(l),
                 Err(e) => {
@@ -3036,6 +3062,61 @@ pub(super) mod tests {
         b.execute(&[vec![clear([0.0, 1.0, 0.0, 1.0])]]);
         let r = b.read_back(res).unwrap();
         assert!(r.bytes.chunks(4).all(|p| p == [0, 255, 0, 255]));
+    }
+
+    /// The memory of an image is recycled: a target the GPU owns before anything fills it holds
+    /// zeros, not the texels of an image destroyed before.
+    #[test]
+    fn a_new_target_does_not_hold_the_texels_of_a_destroyed_image() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        // a second image keeps the memory block alive: an empty one goes back to the driver
+        let neighbour = texture(64, 64, 28, 1);
+        g.submit_once(|d, cb| assert!(b.image(d, cb, neighbour).is_some()))
+            .unwrap();
+        // varied texels, copied: a clear may only write the metadata of a compressed image
+        let mut texels: Vec<u8> = (0..64 * 64u32)
+            .flat_map(|i| (i.wrapping_mul(0x9e37_79b1) | 0x0101_0101).to_le_bytes())
+            .collect();
+        let src = buffer(&mut texels);
+        let old = texture(64, 64, 28, 1);
+        b.execute(&[vec![Command::CopyTextureRegion {
+            dst: CopyLocation::Subresource {
+                resource: old,
+                index: 0,
+            },
+            x: 0,
+            y: 0,
+            z: 0,
+            src: CopyLocation::Footprint {
+                resource: src,
+                offset: 0,
+                format: 28,
+                width: 64,
+                height: 64,
+                depth: 1,
+                row_pitch: 256,
+            },
+            source_box: None,
+            flags: 0,
+        }]]);
+        assert_eq!(b.read_back(old).unwrap().bytes, texels);
+        let t = b.images.remove(&old).flatten().unwrap();
+        let place = |t: &TitleImage| (t.memory.memory, t.memory.offset);
+        let freed = place(&t);
+        // SAFETY: the GPU is idle between submissions.
+        unsafe { b.destroy(t) };
+        let new = texture(64, 64, 28, 1);
+        g.submit_once(|d, cb| {
+            assert!(b.image(d, cb, new).is_some());
+            b.own(new);
+        })
+        .unwrap();
+        let made = b.images[&new].as_ref().unwrap();
+        assert_eq!(place(made), freed, "the test needs the same memory");
+        let bytes = b.read_back(new).unwrap().bytes;
+        assert!(bytes.iter().all(|&x| x == 0), "{:?}", &bytes[..16]);
     }
 
     #[test]
