@@ -525,6 +525,7 @@ fn inputs(recipes: &Arc<Recipes>, reads: &Reads, draw: &Draw, key: &mut Vec<u64>
 
 /// The views `recipes` reach in the state of `draw`. Values that could be proved are kept when
 /// others cannot.
+#[cfg(test)]
 pub(super) fn evaluate<W: World>(
     recipes: &Recipes,
     draw: &Draw,
