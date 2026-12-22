@@ -799,11 +799,19 @@ for that submission: compiling its misses one after the other can hold it for te
   included, is compiled off the replay thread: the replay thread only translates.
   `NATIV64_ASYNC_COMPILE=0` keeps the compile on the replay thread under the 8 MiB cap
   (`MAX_MODULE_WORDS`); any value other than `0` and `1` defers only the modules of more than
-  1 MiB of SPIR-V (`ASYNC_WORDS`). The pipeline is `Outcome::Pending`; two lanes of threads
-  (`nativ64-compile-<n>`, unpinned, lowest priority), one thread for the modules above 4 MiB
-  (`GIANT_WORDS`) and up to four for the others, make the queued ones, the smallest module
-  first, and `get` / `prefetch` take in what they finished. A draw or dispatch of a pending
-  pipeline is skipped and counted as `compiling`, not as a refusal.
+  1 MiB of SPIR-V (`ASYNC_WORDS`). The pipeline is `Outcome::Pending`; the compile threads
+  (`compilesched.rs`, `nativ64-compile-<lane>.<n>`, unpinned, lowest priority) make the queued
+  ones, the urged and then the smallest first in each lane, and `get` / `prefetch` take in what
+  they finished. A draw or dispatch of a pending pipeline is skipped and counted as
+  `compiling`, not as a refusal. The lanes: console code deferred untranslated is translated
+  first and queued again by its translated size; a compute module the helper child takes has a
+  lane and a word budget of its own (`NATIV64_HELPER_WORDS`), and comes back to the in-process
+  lanes if the child fails; the in-process modules are in one lane, one thread apart for those
+  above 4 MiB (`GIANT_WORDS`), and the graphics pipelines above 1.6 MiB have a thread to
+  themselves. A job holds one budget at most, so no in-process permit is held while a child is
+  waited for. `NATIV64_COMPILE_LOG=1` prints a line per job at queue, start and end (serial,
+  kind, words, lane, milliseconds since the first line, and for the helper lane the wait for a
+  child slot).
   At shutdown `Pipelines::drop` waits `NATIV64_ASYNC_JOIN_MS` (default 3000) in total for the
   compile threads: a driver compile cannot be interrupted and can last over ten minutes. Past
   the limit the threads are left to end alone and the device, its cache and the layouts are not
@@ -831,12 +839,18 @@ for that submission: compiling its misses one after the other can hold it for te
   sampler list (`LayoutFactory::made`), so hundreds of deferred modules stay far below the
   device's sampler limit.
 - **Compile memory budget**: the driver's compiler holds many times a module's size in host
-  memory, so every compile thread first takes a permit from one budget of SPIR-V words in
-  flight, `NATIV64_COMPILE_WORDS` (default 524288, i.e. 2 MiB). A module bigger than the
-  budget runs alone; permits are granted in arrival order, so a big module is not overtaken
-  by a stream of small ones. A prefetch batch (above) uses at most
-  `NATIV64_PREFETCH_THREADS` threads (default 2). Without both, title runs were killed by the
-  10 GB cap around frame 3400; with them a run passed frame 4094 at a 9.8 GB peak. Measured on
+  memory, so an in-process compile first takes a permit. It starts beside those in flight
+  while their expected memory (2 KiB a word of SPIR-V plus 64 MiB each) fits in what is
+  available on the machine less 2 GiB and in what the cgroup limit leaves less 1 GiB (both
+  less 1 GiB for a helper child when the helper is on), and in 4 GiB at most; and while the
+  compiles are fewer than the processors less two, and less one per helper child. With nothing
+  else in flight a compile always starts, so short memory means one at a time.
+  `NATIV64_COMPILE_WORDS` bounds them by their words instead (a module bigger than that runs
+  alone). Permits are granted in arrival order, so a big module is not overtaken by a stream
+  of small ones. A prefetch batch (above) uses at most
+  `NATIV64_PREFETCH_THREADS` threads (default 1), each compile of it
+  alone. Without a budget and this bound, title runs were killed by the 10 GB cap around frame
+  3400; with a budget of 524288 words a run passed frame 4094 at a 9.8 GB peak. Measured on
   NVIDIA (RTX 2070, no cache, title run of 2026-12-03, before graphics pipelines were
   deferred): 26 of 27 deferred modules ready within the run, 3 to 56 s each up to 1M words, 35
   to 96 s for
