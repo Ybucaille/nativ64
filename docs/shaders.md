@@ -1188,7 +1188,14 @@ unless another import (a descriptor table, a pointer with a size) covers it. Eac
 logged once (`estimated span cut at the allocation border`); `NATIV64_VA_LOG=1` names the
 address of a fault.
 
-**Compute user data past 16.** When a compute layout puts parameters at user dword 16
+**Compute user data past 16.** These programs are translated as described below, but **the
+backend does not run them**: every compute dispatch, direct or indirect, whose layout spills user
+data this way is skipped as `the structure builder is disabled` (`compute.rs`, the `builder`
+column of the skip counts). The rule is wider than its name on purpose: the structure builder's
+stages use unchecked addresses that can lose the GPU, and nothing in the layout tells them from
+another program that spills.
+
+When a compute layout puts parameters at user dword 16
 or later and has no row at dwords 0-1, `s[0:1]` is the address of the spilled user data:
 byte zero names user dword 16, with the address's high dword optionally masked to 40 bits.
 `spirv/emit/user_data.rs` recognizes scalar and 64-bit copies, clearing the base's alignment
