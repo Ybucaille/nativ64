@@ -156,11 +156,12 @@ impl VkBackend<'_> {
             // budget (`writerwait.rs`); the rest, and what the budget cannot cover, is skipped.
             if self.writer_wait.on() && !self.stale_writes(pd).is_empty() {
                 self.draw.pipelines.urge(pd.serial);
-                let left = self.writer_wait.remaining();
+                let left = self.writer_wait.allow(pd.serial, self.frames);
                 if !left.is_zero() {
                     let t0 = std::time::Instant::now();
                     let ok = self.draw.pipelines.wait_built(pd, t0 + left);
-                    self.writer_wait.charge(t0.elapsed(), ok);
+                    self.writer_wait
+                        .charge(pd.serial, self.frames, t0.elapsed(), ok);
                     if ok {
                         let draw = &mut self.draw;
                         if let Some(Some(bl)) = draw.bindless.as_mut() {

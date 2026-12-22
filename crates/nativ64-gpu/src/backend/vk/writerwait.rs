@@ -7,7 +7,13 @@
 //! a program is moved to the front of the compile queue and waited for, instead of skipped;
 //! draws and image-only programs are still skipped freely. The wait of a frame is bounded:
 //! once its budget is spent the old behaviour (skip, and hold the stale writers) applies.
+//!
+//! The wait of a program is bounded too: it may wait up to one frame budget in all at full
+//! length; if it is still not built, it only gets a short wait ([`SHORT`]) every [`SPACING`]
+//! frames, and nothing past [`TOTAL_BUDGETS`] frame budgets. A program that compiles for
+//! a minute would otherwise cost a full budget in every one of its frames.
 
+use crate::fx::HashMap;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -21,6 +27,21 @@ pub(super) fn budget_ms() -> u64 {
             .and_then(|v| v.parse().ok())
             .unwrap_or(1000)
     })
+}
+
+/// The longest later wait of a program that already waited a full budget.
+const SHORT: Duration = Duration::from_millis(50);
+/// The frames between two short waits of one program.
+const SPACING: u64 = 30;
+/// The bound of all the waits of one program, in frame budgets.
+const TOTAL_BUDGETS: u32 = 2;
+
+/// What one program's waits came to so far.
+#[derive(Clone, Copy, Debug, Default)]
+struct Waited {
+    total: Duration,
+    /// The frame of its last wait.
+    last: u64,
 }
 
 /// What the waits of one frame came to.
@@ -45,6 +66,10 @@ pub(super) struct Budget {
     spent: Duration,
     /// This frame's counts.
     stats: Stats,
+    /// The waits of each program (by pipeline serial) not built yet.
+    programs: HashMap<u64, Waited>,
+    /// Waited so far in this run.
+    total: Duration,
 }
 
 impl Default for Budget {
@@ -60,6 +85,8 @@ impl Budget {
             per_frame,
             spent: Duration::ZERO,
             stats: Stats::default(),
+            programs: HashMap::default(),
+            total: Duration::ZERO,
         }
     }
 
@@ -73,8 +100,39 @@ impl Budget {
         self.per_frame.saturating_sub(self.spent)
     }
 
-    /// Records a wait of `took`, and whether the program was built in time.
-    pub(super) fn charge(&mut self, took: Duration, built: bool) {
+    /// How long the program `serial` may be waited for in `frame`: zero means skip it.
+    pub(super) fn allow(&self, serial: u64, frame: u64) -> Duration {
+        let left = self.remaining();
+        let Some(w) = self.programs.get(&serial) else {
+            return left;
+        };
+        if w.total < self.per_frame {
+            return left.min(self.per_frame - w.total);
+        }
+        if frame.saturating_sub(w.last) < SPACING {
+            return Duration::ZERO;
+        }
+        let bound = self.per_frame * TOTAL_BUDGETS;
+        left.min(SHORT).min(bound.saturating_sub(w.total))
+    }
+
+    /// The time waited so far in this run.
+    pub(super) fn total(&self) -> Duration {
+        self.total
+    }
+
+    /// Records a wait of `took` for the program `serial` in `frame`, and whether it was
+    /// built in time.
+    pub(super) fn charge(&mut self, serial: u64, frame: u64, took: Duration, built: bool) {
+        if built {
+            // a later rebuild of it starts afresh
+            self.programs.remove(&serial);
+        } else {
+            let w = self.programs.entry(serial).or_default();
+            w.total += took;
+            w.last = frame;
+        }
+        self.total += took;
         self.spent += took;
         self.stats.waits += 1;
         self.stats.ms += took.as_millis() as u64;
@@ -101,9 +159,9 @@ mod tests {
     fn remaining_shrinks_and_never_goes_negative() {
         let mut b = Budget::new(Duration::from_millis(100));
         assert_eq!(b.remaining(), Duration::from_millis(100));
-        b.charge(Duration::from_millis(40), true);
+        b.charge(1, 0, Duration::from_millis(40), true);
         assert_eq!(b.remaining(), Duration::from_millis(60));
-        b.charge(Duration::from_millis(500), false);
+        b.charge(2, 0, Duration::from_millis(500), false);
         assert_eq!(b.remaining(), Duration::ZERO);
     }
 
@@ -111,8 +169,8 @@ mod tests {
     #[test]
     fn a_new_frame_returns_the_stats_and_resets() {
         let mut b = Budget::new(Duration::from_millis(100));
-        b.charge(Duration::from_millis(30), true);
-        b.charge(Duration::from_millis(70), false);
+        b.charge(1, 0, Duration::from_millis(30), true);
+        b.charge(2, 0, Duration::from_millis(70), false);
         let s = b.new_frame();
         assert_eq!(
             s,
@@ -125,6 +183,76 @@ mod tests {
         );
         assert_eq!(b.remaining(), Duration::from_millis(100));
         assert_eq!(b.new_frame(), Stats::default());
+    }
+
+    /// One dispatch of the program `serial` per frame, built `left` of waiting from now
+    /// (compile threads are not modelled apart from the waits): the waits of each frame.
+    fn run(b: &mut Budget, serial: u64, frames: u64, mut left: Duration) -> Vec<(u64, Duration)> {
+        let mut waits = Vec::new();
+        for frame in 0..frames {
+            let allow = b.allow(serial, frame);
+            if !allow.is_zero() {
+                let took = allow.min(left);
+                let built = took == left;
+                left -= took;
+                b.charge(serial, frame, took, built);
+                waits.push((frame, took));
+                if built {
+                    break;
+                }
+            }
+            b.new_frame();
+        }
+        waits
+    }
+
+    const MS: Duration = Duration::from_millis(1);
+
+    #[test]
+    fn a_program_that_takes_77_s_costs_a_bounded_wait() {
+        let mut b = Budget::new(1000 * MS);
+        let waits = run(&mut b, 1, 10_000, 77_000 * MS);
+        assert_eq!(waits[0], (0, 1000 * MS), "one full budget");
+        assert!(waits[1..].iter().all(|w| w.1 <= SHORT));
+        assert!(waits.windows(2).all(|w| w[1].0 - w[0].0 >= SPACING));
+        assert_eq!(b.total(), 1000 * MS * TOTAL_BUDGETS);
+        assert_eq!(b.allow(1, 1_000_000), Duration::ZERO);
+        // another program still has its own full budget
+        b.new_frame();
+        assert_eq!(b.allow(2, 10_000), 1000 * MS);
+    }
+
+    #[test]
+    fn a_program_built_during_its_first_wait_is_not_held() {
+        let mut b = Budget::new(1000 * MS);
+        assert_eq!(run(&mut b, 1, 10, 300 * MS), [(0, 300 * MS)]);
+        assert_eq!(b.total(), 300 * MS);
+        // evicted and compiled again: a full budget again
+        b.new_frame();
+        assert_eq!(b.allow(1, 1), 1000 * MS);
+    }
+
+    /// A program that shares its first frame keeps the rest of its full budget.
+    #[test]
+    fn a_first_wait_cut_by_the_frame_budget_is_completed_later() {
+        let mut b = Budget::new(1000 * MS);
+        b.charge(1, 0, 900 * MS, false);
+        assert_eq!(b.allow(2, 0), 100 * MS);
+        b.charge(2, 0, 100 * MS, false);
+        assert_eq!(b.allow(2, 0), Duration::ZERO, "the frame's budget is spent");
+        b.new_frame();
+        assert_eq!(b.allow(2, 1), 900 * MS);
+    }
+
+    /// A failed program is not dispatched again (`get` says `Failed` before any wait): its
+    /// only cost is the wait it was in.
+    #[test]
+    fn a_failed_program_costs_only_the_wait_it_failed_in() {
+        let mut b = Budget::new(1000 * MS);
+        b.charge(1, 0, 200 * MS, false);
+        b.new_frame();
+        assert_eq!(b.total(), 200 * MS);
+        assert_eq!(b.allow(2, 1), 1000 * MS);
     }
 
     /// A zero budget is the rule off.

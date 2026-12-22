@@ -501,12 +501,13 @@ impl<'g> VkBackend<'g> {
         if waits.waits > 0 || expired > 0 {
             eprintln!(
                 "nativ64-gpu: writer waits at frame {}: {} waits, {} ran, {} gave up, {} ms; \
-                 {} stale entries expired in the run",
+                 in the run {} ms waited, {} stale entries expired",
                 self.frames,
                 waits.waits,
                 waits.ran,
                 waits.gave_up,
                 waits.ms,
+                self.writer_wait.total().as_millis(),
                 self.stale.expired()
             );
         }
