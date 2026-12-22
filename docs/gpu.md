@@ -839,9 +839,10 @@ for that submission: compiling its misses one after the other can hold it for te
   device's sampler limit.
 - **Order of the compiles** (`compilesched.rs` `Need`, `next_job`): said at the first dispatch or
   draw skipped for it. `Frame`, a pass of the frame itself: a dispatch whose group counts the
-  title gives, or a draw of one rectangle. Without it what was made before does not reach the
-  screen, so these go first. `State`, an indirect dispatch that writes memory other programs
-  read, and `Part`, the rest (an object, the tiles of one material), take turns; in each kind the
+  title gives, or a direct draw of one instance of 3 to 6 vertices (a triangle or a rectangle
+  over a whole image). Without it what was made before does not reach the screen, so these go
+  first. `State`, an indirect dispatch that writes memory other programs read (with the writer
+  wait below on), and `Part`, the rest (an object, the tiles of one material), take turns; in each kind the
   smallest goes first. A thread chooses when the memory for a compile is there, not before.
   Measured on an empty cache (RTX 2070, 45 min), when every program that writes memory went
   before all others: the helper lane started 219 of them and nothing else, 234 compute programs
@@ -849,10 +850,23 @@ for that submission: compiling its misses one after the other can hold it for te
   kind). The room stayed black in that run, but replays of the same room without those programs
   are lit: the cause of the black is not known. In a frame of that room the `Frame` programs above the
   helper's threshold are 60, for 23M words, the others 267, for 157M.
+- **Writers are waited for** (`writerwait.rs`): a pending compute program that writes a buffer
+  of 64 KiB at most through an unordered access view (a counter, an argument record) is moved
+  forward in the queue and waited for, instead of skipped, within `NATIV64_WRITER_WAIT_MS` per
+  frame (default 1000; 0: off). One program waits one such budget in all at full length, then at
+  most 50 ms every 30 frames, and two budgets in all. Draws and programs without such a buffer
+  are never waited for. A frame with waits logs their counts and milliseconds.
+- **Skipped writers chain** (`stale.rs`): while a program that writes such a buffer is skipped
+  as `compiling`, a later dispatch that would write the same memory is skipped too, and its own
+  small buffers join the chain, so no counter grows without its reset. Readers still run, on the
+  frozen state. The chain ends when its first program runs or is no longer pending, or 120
+  presents after its last skipped dispatch. Draws are not part of it. `NATIV64_STALE_CHAIN=0`
+  turns it off.
 - **Helper children**: each compiles about a million words in half a minute (RTX 2070) and holds
   1.4 KiB a word and 256 MiB. As many run together as fit in what is available on the machine
   less 5 GiB and under the cgroup limit less 1 GiB, at most half the title's spare processors and
-  4 (`NATIV64_HELPER_CHILDREN`), and always one. With the in-process compiles they are expected to
+  4 (`NATIV64_HELPER_CHILDREN`), and always one. The helper lane has one thread for each such
+  child (`NATIV64_HELPER_THREADS`). With the in-process compiles they are expected to
   hold 6 GiB at most. `NATIV64_HELPER_WORDS` bounds them by their words instead. When less than
   1 GiB is available on the machine, the largest of several is killed and tried again alone.
 - **Compile memory budget**: the driver's compiler holds many times a module's size in host
@@ -1098,6 +1112,7 @@ in the title run (pool peak, frame time).
 - `NATIV64_SPLIT=<from>[:<frames>]` (frames: 100 by default) says where the wall time of each presented frame goes, for frames `from` to `from + frames - 1` and 20 frames on each side. Each frame logs a `nativ64-split:` line, and a table of the mean and median of every column before, in and after the window follows the last one. The columns add up to `gap` (present to present on the GPU thread): `begin`, `prep`, `sync_*` (recording, `vkQueueSubmit`, fence wait, rest of the texture sync), `main_*` (recording of the lists, submit, fence wait for the GPU, `main_other`), `post` (after the wait), `exec_other`, `present`, `idle` (the GPU thread waiting for the title); `gpu` and `gpu_cmds` are the GPU time of the submissions and of the timed commands. With it, GPU timestamps (20 programs, as `NATIV64_GPU_TIMES=20`, unless that is set) are written only for the window frames and reported once at its end, so the margin frames show what timing costs (compare `gap` and `main_wait`). The counters cost a few clock reads per execute and per submission, and are off without the variable. The columns `chunks`, `ovl_rec` and `late` are the counters of `NATIV64_OVERLAP` (below).
 - `NATIV64_OVERLAP` (unset: on with a chunk every 5 ms when the driver is the NVIDIA proprietary one, off on any other, where a queue submission costs 22-27 ms; `0`: off; `1`: on, a chunk every 2 ms of recording; 100 or more: a chunk every that many microseconds, on any driver) lets the GPU run the first part of an execute's draw command buffer while the CPU records the rest: the buffer recorded so far is submitted without a fence and recording goes on in the next one, which opens with a full memory barrier. The execute still waits for the fence of its last chunk, so reaping, residency, texture passes, tables, readbacks and the title's signals keep their places. A cut is made only past the last command whose recording reads or writes title memory on the CPU (copies and fills, the indices of quad draws, texture footprints), with no dynamic rendering open and no indirect batch pending; it is off while a capture, inspection, replay selection, pass map, debug view, draw dump or the overlay panel is on. The `nativ64-split:` columns `chunks` (submitted before the last), `ovl_rec` (ms recorded while one was on the GPU) and `late` (CPU accesses to title memory made while one was on the GPU: must stay 0) show what it did; GPU timestamps are written at the first and last buffers, so `gpu` then includes the waits for the recording. `NATIV64_OVERLAP_ALT=<from>:<n>` (with `NATIV64_OVERLAP` on) alternates it in one run for an A/B under the same load: frames `from` to `from+n-1` off, then `n` on, `n` off, `n` on; outside those `4n` frames `NATIV64_OVERLAP` decides.
 - `NATIV64_GPU_WARMUP=watch` is for a title run: no load, no wait for a reading, no submission left out; the card's state is sampled every 250 ms and the range seen is in the report's `state:` line.
+- `NATIV64_SLOW_GPU` (on unless `0`): the first time the fence waits of an execute reach one second, every command of every later submission gets GPU timestamps on a query pool of its own, and each execute that slow prints its five longest commands (an indirect dispatch with its sanitized group counts) and the pipelines skipped in it while compiling.
 - `NATIV64_GPU_TIMES_CALLS=<hash>` also prints each timed command of the programs whose name contains the text: groups and milliseconds.
 - **Power state of the card.** A replay is mostly idle, and an idle card falls to its lowest core clock, memory clock and PCIe generation: a program timed there takes several times what it takes in the title, which keeps the card busy. Timings made in different states cannot be compared (an RTX 2070 replay: the same untouched program at 37.8 ms in one run and 6.6 ms in the next, with and without the VRAM mirror alike). So with `NATIV64_GPU_TIMES`, a timed submission that follows more than 100 ms of idleness (or one timed out of state) starts with a load in its own command buffer (arithmetic plus reads and writes of device and host-visible memory, 250 ms by default, `NATIV64_GPU_WARMUP_MS`), behind a full barrier and before its first timestamp: the card is busy until the timed commands begin (a load submitted earlier would be over before a long recording ends), and the load cannot overlap them. After the submission, a reading taken after its recording must show the card up: core and memory clocks at 80 % of their maximum (`NATIV64_GPU_STATE_MIN=<fraction>`) and the bus at its top generation. The reading needs no privilege: `nvidia-smi` in a loop (core and memory clocks, PCIe generation), or the `pp_dpm_*` and link-speed files of sysfs on AMD. A submission whose state is out of range, before or after it, is marked `INVALID (<state>)` on its `call` lines and left out of the report; each report starts with a `state:` line (submissions in and out of state, the ranges read, the loads made). No reader (no `nvidia-smi`, no AMD sysfs): the state is unknown, the lines say so. `NATIV64_GPU_WARMUP=0` turns all of it off. The load's code is `backend/vk/warmup.rs` (and `warmup.comp`, compiled to `warmup.spv`).
 - `NATIV64_GPU_TIMES_ISOLATE=1` (with `NATIV64_GPU_TIMES`) adds a full barrier before each timed compute command, so its span is its own execution; the same replay without it gives the span with the wait for the earlier commands, and the difference is the synchronization bubble.
