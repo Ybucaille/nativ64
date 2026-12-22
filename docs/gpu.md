@@ -6,9 +6,9 @@ APIs only (libc as its only dependency).
 
 ## Reported run status
 
-Not playable yet. On an RTX 2070 the run boots and reaches its first 3D frames, whose final
-image is not correct yet. A crash ends long runs: the title's own hang watchdog
-fires when its main thread stalls for 30 s (under investigation). Speed is a blocker.
+Not playable yet. On an RTX 2070 the run boots, the first room shows and the player can walk
+in it, at about 0.9 frame per second; the picture is not correct yet. The title's own hang
+watchdog ends a run when its main thread stalls for 30 s. Speed is a blocker.
 `spirv-val` validity of the shaders is not proof of correct rendering.
 
 At 1080p, the goal is under 10 GB RAM and 4 GB VRAM; runs are capped at 10 GB of RAM. The

@@ -1,7 +1,7 @@
 {
   "title": "nativ64 pipeline status",
-  "date": "2026-12-17",
-  "revision": "874ad9bf",
+  "date": "2026-12-22",
+  "revision": "f5dcc3de",
   "stages": [
     {
       "title": "Game code",
@@ -27,7 +27,7 @@
       "bars": [
         {
           "label": "compute",
-          "done": 2598,
+          "done": 2610,
           "total": 2734
         },
         {
@@ -48,18 +48,18 @@
       ],
       "total": {
         "label": "all programs",
-        "done": 18815,
+        "done": 18827,
         "total": 19101
       },
-      "note": "Corpus measured at 874ad9bf"
+      "note": "Corpus measured at f5dcc3de"
     },
     {
       "title": "GPU backend test suite",
       "bars": [
         {
           "label": "tests passing",
-          "done": 1448,
-          "total": 1448
+          "done": 1679,
+          "total": 1679
         }
       ],
       "note": "0 failures"
@@ -71,8 +71,8 @@
     },
     {
       "title": "On screen",
-      "status": "3D scenes render and respond to input; the picture is not correct yet",
-      "note": "Being fixed: colour cast on NVIDIA, missing meshes, block artefacts; under 1 frame per second"
+      "status": "The first room shows and the player can walk in it; the picture is not correct yet",
+      "note": "About 0.9 frame per second on an RTX 2070"
     }
   ]
 }

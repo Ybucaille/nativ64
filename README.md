@@ -83,13 +83,15 @@ documented behaviour and synthetic inputs, not against one program.
 
 Figures and how to regenerate the card: [`docs/status.md`](docs/status.md).
 
-Early, and **not playable yet**, but the picture is coming together: 3D scenes render and
-respond to input. State on 2026-12-17, ray tracing off:
+Early, and **not playable yet**. State on 2026-12-22, ray tracing off: the first room shows and
+the player can walk in it, at about 0.9 frame per second on an RTX 2070. The room has also been
+seen in colour and without square tiles on a first launch, with an empty cache. The picture is
+not correct yet: parts of characters can be missing and some surfaces look wrong.
 
 - **Geometry is mostly complete.** Whole surfaces were missing because the backend read too
   little of some descriptor heaps and buffers; that is fixed.
-- **Colours are right on NVIDIA cards.** A driver bug around some shader function calls gave
-  every surface a colour cast; the translator no longer emits these calls.
+- **No more colour cast on NVIDIA cards.** A driver bug around some shader function calls
+  gave every surface a cast; the translator no longer emits these calls.
 - **No more square tiles in the sky.** A compute program exchanged data between two halves of a
   wave with nothing ordering them on cards with 32-lane subgroups.
 - **Streamed textures arrive.** Thousands of streaming reads whose destination is a list of
@@ -98,7 +100,7 @@ respond to input. State on 2026-12-17, ray tracing off:
   coloured light blobs, temporal trails, some materials drawn black. Interiors are nearly black
   without ray tracing, which supplies their indirect light.
 - **Stability and speed.** An assert that stopped some runs came from very long frames; the
-  performance counter is now paced through them. 3D scenes run at less than one frame per
+  performance counter is now paced through them. 3D scenes run at about 0.9 frame per
   second on an RTX 2070: a correct picture comes first, speed after. `NATIV64_OVERLAY=1` shows
   a performance panel.
 
@@ -113,10 +115,10 @@ How it is built:
   snapshot; [refresh the map](docs/import-map.md#readme-chart) for current coverage.
 - **GPU layer.** `nativ64-gpu` implements the console's Direct3D 12 interface as recorded
   commands replayed on **Vulkan 1.3** (own backend, no vkd3d), with a Wayland swapchain
-  ([`docs/gpu.md`](docs/gpu.md)); its test suite is at **1,477 passing, 0 failing**.
+  ([`docs/gpu.md`](docs/gpu.md)); its test suite is at **1,679 passing, 0 failing**.
 - **Own shader translator.** RDNA2 (GFX10) programs become SPIR-V, including compute, mesh,
-  pixel and vertex stages. At `874ad9bf` (subgroup 32), **18,815 of 19,101 programs (98.5%)**
-  translate and pass `spirv-val`: **2,598 of 2,734 compute, 6,627 of 6,685 mesh, 8,430 of
+  pixel and vertex stages. At `f5dcc3de` (subgroup 32), **18,827 of 19,101 programs (98.6%)**
+  translate and pass `spirv-val`: **2,610 of 2,734 compute, 6,627 of 6,685 mesh, 8,430 of
   8,520 pixel and 1,160 of 1,162 vertex** ([details](docs/shaders.md#reported-corpus-snapshot)).
   Passing `spirv-val` is not proof of correct rendering.
 - **Memory budget.** At **1080p**, the goal is **under 10 GB RAM and 4 GB VRAM**; runs are
