@@ -682,12 +682,17 @@ impl<'g> VkBackend<'g> {
         self.view_present(window, dir.as_deref())
     }
 
-    /// The swapchain of `win` (made on first use), set up for images of `format`.
+    /// The swapchain of `win` (made on first use), set up for images of `format`. None when the
+    /// window cannot take a picture now.
     pub(super) fn window_swapchain(
         &mut self,
         win: Window,
         format: vk::Format,
     ) -> Option<&mut super::Swapchain<'g>> {
+        // A window that got no swapchain is tried again now and then, not at each frame.
+        if self.frames.is_multiple_of(120) && matches!(self.swapchains.get(&win.hwnd), Some(None)) {
+            self.swapchains.remove(&win.hwnd);
+        }
         if !self.swapchains.contains_key(&win.hwnd) {
             let sc = match self
                 .gpu
@@ -704,7 +709,7 @@ impl<'g> VkBackend<'g> {
         let sc = self.swapchains.get_mut(&win.hwnd)?.as_mut()?;
         sc.set_source_format(format);
         sc.resize(win.size.0, win.size.1);
-        Some(sc)
+        sc.follow_window(win.hwnd).then_some(sc)
     }
 
     /// Queue a whole dump (the frame and its planes) for the background writer, numbered at the

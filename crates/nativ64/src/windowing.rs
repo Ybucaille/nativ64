@@ -149,10 +149,33 @@ pub trait WindowBackend: Send {
     fn client_size(&self, _hwnd: usize) -> Option<(i32, i32)> {
         None
     }
+    /// Whether the surface of `hwnd` can take pictures now. Never blocks.
+    fn surface_state(&mut self, _hwnd: usize) -> SurfaceState {
+        SurfaceState::Ready { visible: false }
+    }
+    /// Replace the host window of `hwnd` by a new one (same size and title) whose surface has
+    /// nothing queued. The old `surface()` pointers die with this call: nothing may use them any
+    /// more. False when nothing was replaced (the old surface is still good).
+    fn renew_surface(&mut self, _hwnd: usize) -> bool {
+        false
+    }
+}
+
+/// What a host surface can take ([`WindowBackend::surface_state`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SurfaceState {
+    /// Pictures may be presented. `visible`: the host said the window is on a screen (false
+    /// when it did not say).
+    Ready { visible: bool },
+    /// The host has not configured the window yet: presenting would be a protocol error.
+    Waiting,
+    /// The title hid the window.
+    Hidden,
 }
 
 /// A host window surface as raw pointers, so `nativ64` needs no windowing-system crate. The
-/// pointers stay valid until `on_destroy` for that window (or the backend is dropped).
+/// pointers stay valid until `on_destroy` or `renew_surface` for that window (or the backend is
+/// dropped).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RawSurface {
     /// `wl_display *` and `wl_surface *` (libwayland objects).
@@ -322,6 +345,16 @@ pub fn top_level_windows() -> Vec<usize> {
 /// The host's current client size of `hwnd` (None when headless or unknown).
 pub fn window_client_size(hwnd: usize) -> Option<(i32, i32)> {
     with_backend(|b| b.client_size(hwnd))
+}
+
+/// Whether the host surface of `hwnd` can take pictures now.
+pub fn window_surface_state(hwnd: usize) -> SurfaceState {
+    with_backend(|b| b.surface_state(hwnd))
+}
+
+/// Replaces the host window of `hwnd` ([`WindowBackend::renew_surface`]).
+pub fn renew_window_surface(hwnd: usize) -> bool {
+    with_backend(|b| b.renew_surface(hwnd))
 }
 
 fn with_backend<R>(f: impl FnOnce(&mut dyn WindowBackend) -> R) -> R {

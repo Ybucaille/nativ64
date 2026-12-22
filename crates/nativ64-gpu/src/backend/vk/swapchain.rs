@@ -2,11 +2,26 @@
 //! `OUT_OF_DATE` and `SUBOPTIMAL`. G2.2 only clears and presents; replaying real frames comes
 //! with G3. A `Swapchain` borrows its `Gpu` and must be dropped before the window is destroyed.
 
+use super::refusals::{Refusals, Step, Why};
 use super::{vk_try, Gpu, Result, VkError};
 use ash::{khr, vk};
-use nativ64::windowing::RawSurface;
+use nativ64::windowing::{self, RawSurface, SurfaceState};
+use std::time::Instant;
 
 const FRAMES: usize = 2;
+
+/// How long an acquire waits for an image, and how long once several in a row gave none: a
+/// frozen window must not slow the title down.
+const ACQUIRE_NS: u64 = 100_000_000;
+const ACQUIRE_FROZEN_NS: u64 = 5_000_000;
+
+fn acquire_timeout(refused_in_a_row: u64) -> u64 {
+    if refused_in_a_row < 3 {
+        ACQUIRE_NS
+    } else {
+        ACQUIRE_FROZEN_NS
+    }
+}
 
 struct Frame {
     pool: vk::CommandPool,
@@ -17,6 +32,7 @@ struct Frame {
 
 pub struct Swapchain<'g> {
     gpu: &'g Gpu,
+    wl_fn: khr::wayland_surface::Instance,
     surf_fn: khr::surface::Instance,
     sc_fn: khr::swapchain::Device,
     surface: vk::SurfaceKHR,
@@ -31,6 +47,13 @@ pub struct Swapchain<'g> {
     /// The size the window wants (used when the surface does not dictate one).
     want: (u32, u32),
     stale: bool,
+    /// The next rebuild must not inherit the old swapchain's images.
+    fresh: bool,
+    /// The next `follow_window` replaces the host window and its surface.
+    renew: bool,
+    /// The host said the window is on a screen.
+    visible: bool,
+    refusals: Refusals,
     source_srgb: bool,
     /// One host-visible upload buffer per frame in flight (`present_rgba`).
     stages: Vec<Option<Stage>>,
@@ -111,7 +134,6 @@ impl Gpu {
         size: (u32, u32),
         source: vk::Format,
     ) -> Result<Swapchain<'_>> {
-        let RawSurface::Wayland { display, surface } = surface;
         if !self.wsi_instance || !self.wsi_device {
             return Err(VkError::NoDevice(
                 "no VK_KHR_surface/wayland_surface/swapchain on this Vulkan setup".into(),
@@ -120,15 +142,10 @@ impl Gpu {
         let wl_fn = khr::wayland_surface::Instance::new(&self.entry, &self.instance);
         let surf_fn = khr::surface::Instance::new(&self.entry, &self.instance);
         let sc_fn = khr::swapchain::Device::new(&self.instance, &self.device);
-        let info = vk::WaylandSurfaceCreateInfoKHR::default()
-            .display(display.cast())
-            .surface(surface.cast());
-        // SAFETY: the pointers come from a live `RawSurface` (contract of `surface()`).
-        let surface = vk_try("vkCreateWaylandSurfaceKHR", unsafe {
-            wl_fn.create_wayland_surface(&info, None)
-        })?;
+        let surface = create_surface(&wl_fn, surface)?;
         let mut sc = Swapchain {
             gpu: self,
+            wl_fn,
             surf_fn,
             sc_fn,
             surface,
@@ -141,27 +158,141 @@ impl Gpu {
             cur: 0,
             want: size,
             stale: true,
+            fresh: false,
+            renew: false,
+            visible: false,
+            refusals: Refusals::default(),
             source_srgb: super::format::is_srgb(source),
             stages: (0..FRAMES).map(|_| None).collect(),
         };
         // From here `Drop` cleans up whatever exists.
-        // SAFETY: valid handles.
-        let ok = unsafe {
-            sc.surf_fn
-                .get_physical_device_surface_support(self.phys, self.queue_family, surface)
-        };
-        if !vk_try("vkGetPhysicalDeviceSurfaceSupportKHR", ok)? {
-            return Err(VkError::NoDevice(
-                "the queue family cannot present to this window".into(),
-            ));
-        }
+        sc.check_support()?;
         sc.create_frames()?;
         sc.rebuild()?;
         Ok(sc)
     }
 }
 
+fn create_surface(
+    wl_fn: &khr::wayland_surface::Instance,
+    raw: RawSurface,
+) -> Result<vk::SurfaceKHR> {
+    let RawSurface::Wayland { display, surface } = raw;
+    let info = vk::WaylandSurfaceCreateInfoKHR::default()
+        .display(display.cast())
+        .surface(surface.cast());
+    // SAFETY: the pointers come from a live `RawSurface` (contract of `surface()`).
+    vk_try("vkCreateWaylandSurfaceKHR", unsafe {
+        wl_fn.create_wayland_surface(&info, None)
+    })
+}
+
+/// A failed present as a refusal reason.
+fn why(e: &VkError) -> Why {
+    match *e {
+        VkError::Vk(_, vk::Result::ERROR_SURFACE_LOST_KHR) => Why::SurfaceLost,
+        VkError::Vk(call, r) => Why::Failed(call, r),
+        _ => Why::Other,
+    }
+}
+
 impl Swapchain<'_> {
+    fn check_support(&self) -> Result<()> {
+        let g = self.gpu;
+        // SAFETY: valid handles.
+        let ok = unsafe {
+            self.surf_fn
+                .get_physical_device_surface_support(g.phys, g.queue_family, self.surface)
+        };
+        if !vk_try("vkGetPhysicalDeviceSurfaceSupportKHR", ok)? {
+            return Err(VkError::NoDevice(
+                "the queue family cannot present to this window".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Follow the host window `hwnd` this swapchain presents to; call it before each present.
+    /// Replaces the window when the refused presents asked for it. False when it cannot take a
+    /// picture now (hidden by the title, or not configured yet): skip the present.
+    pub fn follow_window(&mut self, hwnd: usize) -> bool {
+        if std::mem::take(&mut self.renew) {
+            // The Vulkan objects go before the host surface they stand on.
+            self.drop_surface();
+            if !windowing::renew_window_surface(hwnd) {
+                eprintln!("nativ64-gpu: the host window cannot be replaced: same surface again");
+            }
+        }
+        self.visible = match windowing::window_surface_state(hwnd) {
+            SurfaceState::Hidden => return false,
+            SurfaceState::Waiting => {
+                // At the start this is the normal order of things: no line, no count.
+                if self.refusals.in_a_row() > 0 {
+                    self.refused(Why::NotConfigured);
+                }
+                return false;
+            }
+            SurfaceState::Ready { visible } => visible,
+        };
+        if self.surface == vk::SurfaceKHR::null() {
+            let Some(raw) = windowing::window_surface(hwnd) else {
+                return false;
+            };
+            match create_surface(&self.wl_fn, raw) {
+                Ok(s) => self.surface = s,
+                Err(e) => {
+                    self.refused(why(&e));
+                    return false;
+                }
+            }
+            if let Err(e) = self.check_support() {
+                self.refused(why(&e));
+                self.drop_surface();
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Destroy the swapchain and its Vulkan surface; `follow_window` makes the next ones.
+    fn drop_surface(&mut self) {
+        // SAFETY: the device is idle; both handles are this swapchain's (null is ignored).
+        unsafe {
+            let _ = self.gpu.device.device_wait_idle();
+            self.sc_fn.destroy_swapchain(self.swapchain, None);
+            self.surf_fn.destroy_surface(self.surface, None);
+        }
+        self.swapchain = vk::SwapchainKHR::null();
+        self.surface = vk::SurfaceKHR::null();
+        self.images.clear();
+        self.stale = true;
+    }
+
+    /// Count a refused present, log it (rate limited) and plan what cures it.
+    fn refused(&mut self, why: Why) {
+        let (line, step) = self.refusals.refused(why, Instant::now(), self.visible);
+        if let Some(line) = line {
+            let memory = self
+                .gpu
+                .local_memory()
+                .map_or(String::new(), |(used, all)| {
+                    format!("; device memory {} of {} MiB", used >> 20, all >> 20)
+                });
+            eprintln!(
+                "nativ64-gpu: {line} (window {}x{}, {} images, visible: {}{memory})",
+                self.extent.width,
+                self.extent.height,
+                self.images.len(),
+                self.visible
+            );
+        }
+        match step {
+            Step::Nothing => {}
+            Step::NewSwapchain => (self.stale, self.fresh) = (true, true),
+            Step::NewSurface => self.renew = true,
+        }
+    }
+
     fn create_frames(&mut self) -> Result<()> {
         let d = &self.gpu.device;
         for _ in 0..FRAMES {
@@ -259,6 +390,11 @@ impl Swapchain<'_> {
                     "the surface cannot be a transfer/colour target".into(),
                 ));
             }
+            if std::mem::take(&mut self.fresh) {
+                let _ = g.device.device_wait_idle();
+                self.sc_fn.destroy_swapchain(self.swapchain, None);
+                self.swapchain = vk::SwapchainKHR::null();
+            }
             let old = self.swapchain;
             let info = vk::SwapchainCreateInfoKHR::default()
                 .surface(self.surface)
@@ -303,7 +439,30 @@ impl Swapchain<'_> {
             }
         }
         self.stale = false;
+        self.refusals.rebuilt();
         Ok(true)
+    }
+
+    /// After a failed submission: a fence nothing will signal and a semaphore nothing waited for.
+    /// The next present in this slot would wait for ever on the first.
+    fn renew_frame(&mut self, fi: usize) -> Result<()> {
+        let d = &self.gpu.device;
+        // SAFETY: the device is idle, so nothing uses the slot's old objects.
+        unsafe {
+            let _ = d.device_wait_idle();
+            let signaled = vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED);
+            let fence = vk_try("vkCreateFence", d.create_fence(&signaled, None))?;
+            d.destroy_fence(std::mem::replace(&mut self.frames[fi].fence, fence), None);
+            let acquire = vk_try(
+                "vkCreateSemaphore",
+                d.create_semaphore(&vk::SemaphoreCreateInfo::default(), None),
+            )?;
+            d.destroy_semaphore(
+                std::mem::replace(&mut self.frames[fi].acquire, acquire),
+                None,
+            );
+        }
+        Ok(())
     }
 
     /// Rebuild when the presented resource changes its transfer function.
@@ -540,8 +699,9 @@ impl Swapchain<'_> {
     }
 
     /// Acquire an image, clear it to `rgba` (each 0..1), present it. `Ok(false)` when nothing
-    /// was presented (zero-sized window, or no image became available within 100 ms because
-    /// the compositor is not consuming frames).
+    /// was presented (zero-sized window, or no image became available in time because the
+    /// compositor is not consuming frames); such refusals are counted, logged and, when they go
+    /// on, answered by a new swapchain, then a new window (`refusals.rs`).
     pub fn present_clear(&mut self, rgba: [f32; 4]) -> Result<bool> {
         self.present_with(|d, cb, image, range, _| {
             // SAFETY: `cb` is recording and `image` is in TRANSFER_DST_OPTIMAL.
@@ -570,6 +730,34 @@ impl Swapchain<'_> {
             vk::Extent2D,
         ),
     {
+        let r = self.try_present(record);
+        match &r {
+            Ok(None) => {
+                if let Some(line) = self.refusals.accepted(self.images.len(), Instant::now()) {
+                    eprintln!("nativ64-gpu: {line}");
+                }
+            }
+            Ok(Some(w)) => self.refused(*w),
+            Err(e) => {
+                // An image may be acquired and lost: only a new swapchain has it again.
+                self.stale = true;
+                self.refused(why(e));
+            }
+        }
+        r.map(|refused| refused.is_none())
+    }
+
+    /// `present_with` without the bookkeeping: why nothing was presented, or None.
+    fn try_present<F>(&mut self, record: F) -> Result<Option<Why>>
+    where
+        F: FnOnce(
+            &ash::Device,
+            vk::CommandBuffer,
+            vk::Image,
+            vk::ImageSubresourceRange,
+            vk::Extent2D,
+        ),
+    {
         let g = self.gpu;
         let d = &g.device;
         let fi = self.cur;
@@ -586,11 +774,11 @@ impl Swapchain<'_> {
             let mut tries = 0;
             let index = loop {
                 if self.stale && !self.rebuild()? {
-                    return Ok(false);
+                    return Ok(Some(Why::NoArea));
                 }
                 let r = self.sc_fn.acquire_next_image(
                     self.swapchain,
-                    100_000_000,
+                    acquire_timeout(self.refusals.in_a_row()),
                     self.frames[fi].acquire,
                     vk::Fence::null(),
                 );
@@ -604,14 +792,15 @@ impl Swapchain<'_> {
                         tries += 1;
                         self.stale = true;
                     }
-                    Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) => return Ok(false),
+                    Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) => {
+                        return Ok(Some(Why::NoImage))
+                    }
                     Err(e) => return Err(VkError::Vk("vkAcquireNextImageKHR", e)),
                 }
             };
             super::profile::present_step(super::profile::PresentStep::Acquire, t);
             let image = self.images[index as usize];
             let f = &self.frames[fi];
-            vk_try("vkResetFences", d.reset_fences(&[f.fence]))?;
             vk_try(
                 "vkResetCommandBuffer",
                 d.reset_command_buffer(f.cb, vk::CommandBufferResetFlags::empty()),
@@ -682,7 +871,12 @@ impl Swapchain<'_> {
             // of the title's pages across this one (taken before the queue lock, as `execute`)
             let remaps = crate::xmem::gpu_submission();
             let q = g.queue.lock().unwrap();
-            vk_try("vkQueueSubmit", d.queue_submit(*q, &sub, f.fence))?;
+            vk_try("vkResetFences", d.reset_fences(&[f.fence]))?;
+            if let Err(e) = d.queue_submit(*q, &sub, f.fence) {
+                drop(q);
+                self.renew_frame(fi)?;
+                return Err(VkError::Vk("vkQueueSubmit", e));
+            }
             drop(remaps);
             let chains = [self.swapchain];
             let indices = [index];
@@ -700,7 +894,7 @@ impl Swapchain<'_> {
             }
         }
         self.cur = (fi + 1) % FRAMES;
-        Ok(true)
+        Ok(None)
     }
 }
 
@@ -779,6 +973,24 @@ mod tests {
         let mut wrong_space = fmt(vk::Format::B8G8R8A8_UNORM);
         wrong_space.color_space = vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT;
         assert!(pick_format(&[wrong_space], false).is_none());
+    }
+
+    #[test]
+    fn a_frozen_window_costs_the_title_little() {
+        assert_eq!(acquire_timeout(0), ACQUIRE_NS);
+        // 100 refusals: under a second of waiting in all
+        assert!((0..100).map(acquire_timeout).sum::<u64>() < 1_000_000_000);
+    }
+
+    #[test]
+    fn a_lost_surface_is_told_from_other_failures() {
+        let e = |r| why(&VkError::Vk("vkAcquireNextImageKHR", r));
+        assert_eq!(e(vk::Result::ERROR_SURFACE_LOST_KHR), Why::SurfaceLost);
+        assert_eq!(
+            e(vk::Result::ERROR_OUT_OF_DATE_KHR),
+            Why::Failed("vkAcquireNextImageKHR", vk::Result::ERROR_OUT_OF_DATE_KHR)
+        );
+        assert_eq!(why(&VkError::NoMemoryType), Why::Other);
     }
 
     #[test]

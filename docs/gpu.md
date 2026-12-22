@@ -92,6 +92,15 @@ separate limits, not total process or device memory measurements.
   `Gpu::open` is unchanged). FIFO, two frames in flight, rebuilt on resize / out-of-date /
   suboptimal; `present_clear(rgba)`. `nativ64-vkdemo [--frames N]` runs it through the windowing
   API with a cycling colour.
+- `backend/vk/refusals.rs`: presents the window refuses are counted and logged (`present
+  refused: <why>`: the first, then ever fewer lines; `the window takes pictures again` at the
+  end). After 5 in a row over 2 s or more, the swapchain is made anew without the old one's
+  images; if the window stays frozen, a new host window and surface replace the old ones (3 at
+  most, and only when the compositor says the window is on a screen). The second step matters
+  because a compositor applies the commits of a surface in order: one it holds back stops every
+  later one, also those of a new swapchain, so a resize cures nothing. `nativ64-vkdemo --jam N`
+  makes that happen on purpose after N frames (needs `wp_commit_timing`; `--interval MS`,
+  `--seconds S`).
 - `xmem`: `XMemVirtualAlloc` (placement by XMem flags: 32-bit below 4 GiB, else 4 GiB up to
   2^40..2^46; 2 MiB alignment; reserve then commit), `XMemAllocDefault`, `XMemFreeDefault`,
   `XMemAlloc`, `XMemFree` (call the title's `__XMemAllocationHooks__` export when it has one;

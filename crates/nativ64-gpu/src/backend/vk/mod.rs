@@ -50,6 +50,7 @@ mod warmup;
 // no producer builds every node yet
 #[allow(dead_code)]
 mod recipe;
+mod refusals;
 mod replay;
 mod replay_select;
 mod residency;

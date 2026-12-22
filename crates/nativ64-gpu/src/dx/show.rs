@@ -162,6 +162,9 @@ fn with_chain(
     if let Some((cw, ch)) = size {
         sc.resize(cw, ch);
     }
+    if !sc.follow_window(hwnd) {
+        return;
+    }
     if let Err(e) = show(sc) {
         eprintln!("nativ64-gpu: present: {e}");
     }

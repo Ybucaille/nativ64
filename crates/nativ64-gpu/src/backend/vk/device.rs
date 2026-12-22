@@ -1244,6 +1244,28 @@ impl Gpu {
         largest.size / 5 * 3
     }
 
+    /// (used, budget) in bytes of the largest device-local heap, as `VK_EXT_memory_budget`
+    /// reports them for this process. None without the extension.
+    pub(super) fn local_memory(&self) -> Option<(u64, u64)> {
+        if !self.memory_budget {
+            return None;
+        }
+        let p = &self.mem_props;
+        let (at, _) = p.memory_heaps[..p.memory_heap_count as usize]
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+            .max_by_key(|(_, h)| h.size)?;
+        let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut p2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut b);
+        // SAFETY: a valid physical device of this instance, the extension is enabled.
+        unsafe {
+            self.instance
+                .get_physical_device_memory_properties2(self.phys, &mut p2)
+        };
+        Some((b.heap_usage[at], b.heap_budget[at]))
+    }
+
     /// Whether images of `format` can be storage images (optimal tiling).
     pub(super) fn storage_format(&self, format: vk::Format) -> bool {
         // SAFETY: a query on a physical device of this instance.

@@ -17,7 +17,9 @@
 //!
 //! One `xdg_toplevel` per HWND. We never attach a buffer ourselves: the window is mapped by the
 //! first buffer the Vulkan swapchain presents, and `on_show(false)` unmaps it by attaching a
-//! null buffer (the next present, after an initial commit and configure, maps it again).
+//! null buffer; `on_show(true)` then makes the initial commit again. `surface_state` says when the
+//! configure came and a present may map the window. `renew_surface` swaps the toplevel for a new
+//! one when the compositor holds the old surface's commits back (`backend/vk/refusals.rs`).
 //! The compositor's size hint (`xdg_toplevel.configure`) becomes `WM_SIZE`; the swapchain
 //! picks its extent from `client_size`. Server-side decorations are requested when
 //! `xdg-decoration` is offered, otherwise the window has none. Focus comes from the
@@ -36,8 +38,8 @@
 use nativ64::gameinput;
 use nativ64::keyboard;
 use nativ64::windowing::{
-    Msg, RawSurface, WindowBackend, SIZE_MAXIMIZED, SIZE_RESTORED, WA_ACTIVE, WM_ACTIVATE,
-    WM_CLOSE, WM_SIZE,
+    Msg, RawSurface, SurfaceState, WindowBackend, SIZE_MAXIMIZED, SIZE_RESTORED, WA_ACTIVE,
+    WM_ACTIVATE, WM_CLOSE, WM_SIZE,
 };
 use std::collections::HashMap;
 use std::os::fd::AsRawFd;
@@ -46,7 +48,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
 use wayland_client::protocol::{
-    wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_surface,
+    wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_surface,
 };
 use wayland_client::WEnum;
 use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, Proxy, QueueHandle};
@@ -82,17 +84,34 @@ fn makelong(lo: i32, hi: i32) -> isize {
     ((lo as u16 as u32) | ((hi as u16 as u32) << 16)) as isize
 }
 
-/// Toplevel states of an `xdg_toplevel.configure`: (activated, maximized).
-fn decode_states(states: &[u8]) -> (bool, bool) {
-    let mut out = (false, false);
+/// Toplevel states of an `xdg_toplevel.configure`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct States {
+    maximized: bool,
+    fullscreen: bool,
+    activated: bool,
+    /// The compositor does not show the window.
+    suspended: bool,
+}
+
+fn decode_states(states: &[u8]) -> States {
+    let mut out = States::default();
     for c in states.as_chunks::<4>().0 {
         match u32::from_ne_bytes(*c) {
-            1 => out.1 = true, // maximized
-            4 => out.0 = true, // activated
+            1 => out.maximized = true,
+            2 => out.fullscreen = true,
+            4 => out.activated = true,
+            9 => out.suspended = true,
             _ => {}
         }
     }
     out
+}
+
+/// Whether a window is surely on a screen: the compositor put it on an output or gave it the
+/// focus, and did not suspend it.
+fn on_screen(outputs: usize, states: States) -> bool {
+    !states.suspended && (outputs > 0 || states.activated)
 }
 
 /// The `WM_SIZE` for a compositor size hint, or None when it changes nothing. A hint of 0 on
@@ -172,8 +191,27 @@ struct Win {
     size: (i32, i32),
     /// Latest size hint and states from `xdg_toplevel.configure`, applied at the next
     /// `xdg_surface.configure`.
-    pending: Option<((i32, i32), bool, bool)>,
-    active: bool,
+    pending: Option<((i32, i32), States)>,
+    states: States,
+    title: String,
+    /// A first `xdg_surface.configure` was acknowledged: a buffer may be attached.
+    configured: bool,
+    /// False between `on_show(false)` and `on_show(true)`.
+    shown: bool,
+    /// The outputs the surface is on.
+    outputs: Vec<wl_output::WlOutput>,
+}
+
+impl Win {
+    /// Destroys the window's objects, the role before the surface.
+    fn destroy(self) {
+        if let Some(d) = &self.deco {
+            d.destroy();
+        }
+        self.top.destroy();
+        self.xdg.destroy();
+        self.surface.destroy();
+    }
 }
 
 /// State of the ping queue: `xdg_wm_base.ping` needs nothing but the object itself.
@@ -362,6 +400,12 @@ impl WaylandBackend {
             self.dead = true;
             return false;
         }
+        // Bound so that `wl_surface.enter` tells which output shows a window; the queue keeps them.
+        globals.contents().with_list(|l| {
+            for g in l.iter().filter(|g| g.interface == "wl_output") {
+                let _: wl_output::WlOutput = globals.registry().bind(g.name, 1, &qh, ());
+            }
+        });
         // The seat proxy is kept by the queue; its capability events create the keyboard.
         let _seat: Option<wl_seat::WlSeat> = globals.bind(&qh, 1..=5, ()).ok();
         let _ = queue.roundtrip(&mut state);
@@ -385,93 +429,14 @@ impl WaylandBackend {
         true
     }
 
-    fn fail(&mut self, what: &str, e: impl std::fmt::Display) {
-        eprintln!("nativ64-gpu: wayland: {what}: {e}");
-        self.dead = true;
-    }
-}
-
-impl WindowBackend for WaylandBackend {
-    fn on_create(&mut self, hwnd: usize, w: i32, h: i32, title: &str) {
-        if !self.ensure_live() {
-            return;
-        }
-        let live = self.live.as_mut().unwrap();
-        let qh = live.queue.handle();
-        let st = &mut live.state;
-        let (Some(comp), Some(base)) = (&st.compositor, &st.wm_base) else {
+    /// Read and dispatch what the compositor sent, without waiting. The messages for the title
+    /// stay in `State::out` until its next `poll_events`.
+    fn pump(&mut self) {
+        let Some(live) = self.live.as_mut().filter(|_| !self.dead) else {
             return;
         };
-        let surface = comp.create_surface(&qh, ());
-        let xdg = base.get_xdg_surface(&surface, &qh, hwnd);
-        let top = xdg.get_toplevel(&qh, hwnd);
-        top.set_title(title.to_string());
-        // `NATIV64_APP_ID` lets a compositor rule tell parallel runs apart (one workspace each)
-        top.set_app_id(std::env::var("NATIV64_APP_ID").unwrap_or_else(|_| "nativ64".into()));
-        let deco = st.deco_mgr.as_ref().map(|m| {
-            let d = m.get_toplevel_decoration(&top, &qh, ());
-            d.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
-            d
-        });
-        // Initial commit without a buffer: the compositor answers with a configure.
-        surface.commit();
-        st.wins.insert(
-            hwnd,
-            Win {
-                surface,
-                xdg,
-                top,
-                deco,
-                size: (w, h),
-                pending: None,
-                active: false,
-            },
-        );
-        if let Err(e) = flush(&self.conn) {
-            self.fail("flush", e);
-        }
-    }
-
-    fn on_show(&mut self, hwnd: usize, visible: bool) {
-        let Some(live) = self.live.as_mut() else {
-            return;
-        };
-        let Some(win) = live.state.wins.get(&hwnd) else {
-            return;
-        };
-        if !visible {
-            // A null buffer unmaps the toplevel.
-            win.surface.attach(None, 0, 0);
-            win.surface.commit();
-            let _ = flush(&self.conn);
-        }
-        // Showing needs nothing: the swapchain's next present maps the window.
-    }
-
-    fn on_destroy(&mut self, hwnd: usize) {
-        let Some(live) = self.live.as_mut() else {
-            return;
-        };
-        if let Some(w) = live.state.wins.remove(&hwnd) {
-            if let Some(d) = &w.deco {
-                d.destroy();
-            }
-            w.top.destroy();
-            w.xdg.destroy();
-            w.surface.destroy();
-            let _ = flush(&self.conn);
-        }
-    }
-
-    fn poll_events(&mut self) -> Vec<Msg> {
-        let Some(live) = self.live.as_mut() else {
-            return Vec::new();
-        };
-        if self.dead {
-            return Vec::new();
-        }
         let conn = &self.conn;
-        let pump = |live: &mut Live| -> Result<(), String> {
+        let step = |live: &mut Live| -> Result<(), String> {
             live.queue
                 .dispatch_pending(&mut live.state)
                 .map_err(|e| e.to_string())?;
@@ -499,11 +464,73 @@ impl WindowBackend for WaylandBackend {
                 .map(|_| ())
                 .map_err(|e| e.to_string())
         };
-        if let Err(e) = pump(live) {
+        if let Err(e) = step(live) {
             self.fail("connection lost", e);
-            return Vec::new();
         }
-        std::mem::take(&mut live.state.out)
+    }
+
+    fn fail(&mut self, what: &str, e: impl std::fmt::Display) {
+        eprintln!("nativ64-gpu: wayland: {what}: {e}");
+        self.dead = true;
+    }
+}
+
+impl WindowBackend for WaylandBackend {
+    fn on_create(&mut self, hwnd: usize, w: i32, h: i32, title: &str) {
+        if !self.ensure_live() {
+            return;
+        }
+        let live = self.live.as_mut().unwrap();
+        let qh = live.queue.handle();
+        let Some(win) = live.state.make_window(&qh, hwnd, (w, h), title) else {
+            return;
+        };
+        live.state.wins.insert(hwnd, win);
+        if let Err(e) = flush(&self.conn) {
+            self.fail("flush", e);
+        }
+    }
+
+    fn on_show(&mut self, hwnd: usize, visible: bool) {
+        let Some(live) = self.live.as_mut() else {
+            return;
+        };
+        let Some(win) = live.state.wins.get_mut(&hwnd) else {
+            return;
+        };
+        if !visible {
+            // A null buffer unmaps the toplevel.
+            win.surface.attach(None, 0, 0);
+            win.surface.commit();
+            win.shown = false;
+            win.configured = false;
+            win.outputs.clear();
+            let _ = flush(&self.conn);
+        } else if !win.shown {
+            // An unmapped toplevel starts over: a commit without a buffer, a configure, then the
+            // swapchain's next present maps it.
+            win.shown = true;
+            win.surface.commit();
+            let _ = flush(&self.conn);
+        }
+    }
+
+    fn on_destroy(&mut self, hwnd: usize) {
+        let Some(live) = self.live.as_mut() else {
+            return;
+        };
+        if let Some(w) = live.state.wins.remove(&hwnd) {
+            w.destroy();
+            let _ = flush(&self.conn);
+        }
+    }
+
+    fn poll_events(&mut self) -> Vec<Msg> {
+        self.pump();
+        match self.live.as_mut() {
+            Some(live) if !self.dead => std::mem::take(&mut live.state.out),
+            _ => Vec::new(),
+        }
     }
 
     fn surface(&self, hwnd: usize) -> Option<RawSurface> {
@@ -516,6 +543,51 @@ impl WindowBackend for WaylandBackend {
 
     fn client_size(&self, hwnd: usize) -> Option<(i32, i32)> {
         Some(self.live.as_ref()?.state.wins.get(&hwnd)?.size)
+    }
+
+    fn surface_state(&mut self, hwnd: usize) -> SurfaceState {
+        let win = |b: &Self| {
+            let w = b.live.as_ref()?.state.wins.get(&hwnd)?;
+            Some((w.shown, w.configured, on_screen(w.outputs.len(), w.states)))
+        };
+        // The configure may be waiting in the socket while the title does not poll.
+        if win(self).is_some_and(|(shown, configured, _)| shown && !configured) {
+            self.pump();
+        }
+        match win(self) {
+            Some((false, ..)) => SurfaceState::Hidden,
+            Some((_, false, _)) => SurfaceState::Waiting,
+            Some((.., visible)) => SurfaceState::Ready { visible },
+            None => SurfaceState::Ready { visible: false },
+        }
+    }
+
+    fn renew_surface(&mut self, hwnd: usize) -> bool {
+        let Some(live) = self.live.as_mut().filter(|_| !self.dead) else {
+            return false;
+        };
+        let qh = live.queue.handle();
+        let st = &mut live.state;
+        let Some(old) = st.wins.get(&hwnd).filter(|w| w.shown) else {
+            return false;
+        };
+        let Some(mut new) = st.make_window(&qh, hwnd, old.size, &old.title) else {
+            return false;
+        };
+        if old.states.fullscreen {
+            new.top.set_fullscreen(None);
+        } else if old.states.maximized {
+            new.top.set_maximized();
+        }
+        // The title keeps its focus: the new window's first configure says if that changed.
+        new.states.activated = old.states.activated;
+        if let Some(old) = st.wins.insert(hwnd, new) {
+            old.destroy();
+        }
+        if let Err(e) = flush(&self.conn) {
+            self.fail("flush", e);
+        }
+        true
     }
 }
 
@@ -534,7 +606,7 @@ fn flush(conn: &Connection) -> Result<(), String> {
 }
 
 delegate_noop!(State: ignore wl_compositor::WlCompositor);
-delegate_noop!(State: ignore wl_surface::WlSurface);
+delegate_noop!(State: ignore wl_output::WlOutput);
 delegate_noop!(State: ignore ZxdgDecorationManagerV1);
 delegate_noop!(State: ignore ZxdgToplevelDecorationV1);
 
@@ -551,6 +623,43 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
 }
 
 impl State {
+    /// A new toplevel, waiting for its first configure.
+    fn make_window(
+        &self,
+        qh: &QueueHandle<State>,
+        hwnd: usize,
+        size: (i32, i32),
+        title: &str,
+    ) -> Option<Win> {
+        let (comp, base) = (self.compositor.as_ref()?, self.wm_base.as_ref()?);
+        let surface = comp.create_surface(qh, hwnd);
+        let xdg = base.get_xdg_surface(&surface, qh, hwnd);
+        let top = xdg.get_toplevel(qh, hwnd);
+        top.set_title(title.to_string());
+        // `NATIV64_APP_ID` lets a compositor rule tell parallel runs apart (one workspace each)
+        top.set_app_id(std::env::var("NATIV64_APP_ID").unwrap_or_else(|_| "nativ64".into()));
+        let deco = self.deco_mgr.as_ref().map(|m| {
+            let d = m.get_toplevel_decoration(&top, qh, ());
+            d.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+            d
+        });
+        // Initial commit without a buffer: the compositor answers with a configure.
+        surface.commit();
+        Some(Win {
+            surface,
+            xdg,
+            top,
+            deco,
+            size,
+            pending: None,
+            states: States::default(),
+            title: title.to_string(),
+            configured: false,
+            shown: true,
+            outputs: Vec::new(),
+        })
+    }
+
     fn publish_keys(&self) {
         gameinput::set_keyboard_buttons(keys_mask(&self.pressed));
     }
@@ -719,6 +828,26 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
     }
 }
 
+impl Dispatch<wl_surface::WlSurface, usize> for State {
+    fn event(
+        st: &mut Self,
+        surface: &wl_surface::WlSurface,
+        event: wl_surface::Event,
+        hwnd: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some(win) = st.wins.get_mut(hwnd).filter(|w| w.surface == *surface) else {
+            return;
+        };
+        match event {
+            wl_surface::Event::Enter { output } => win.outputs.push(output),
+            wl_surface::Event::Leave { output } => win.outputs.retain(|o| *o != output),
+            _ => {}
+        }
+    }
+}
+
 impl Dispatch<XdgWmBase, ()> for Ping {
     fn event(
         _: &mut Self,
@@ -745,18 +874,19 @@ impl Dispatch<XdgSurface, usize> for State {
     ) {
         if let xdg_surface::Event::Configure { serial } = event {
             xdg.ack_configure(serial);
-            let Some(win) = st.wins.get_mut(&hwnd) else {
+            let Some(win) = st.wins.get_mut(&hwnd).filter(|w| w.xdg == *xdg) else {
                 return;
             };
-            if let Some((hint, active, maximized)) = win.pending.take() {
-                if let Some((m, new)) = size_msg(hwnd, win.size, hint, maximized) {
+            win.configured = win.shown;
+            if let Some((hint, states)) = win.pending.take() {
+                if let Some((m, new)) = size_msg(hwnd, win.size, hint, states.maximized) {
                     win.size = new;
                     st.out.push(m);
                 }
-                if let Some(m) = activate_msg(hwnd, win.active, active) {
+                if let Some(m) = activate_msg(hwnd, win.states.activated, states.activated) {
                     st.out.push(m);
                 }
-                win.active = active;
+                win.states = states;
             }
         }
     }
@@ -765,7 +895,7 @@ impl Dispatch<XdgSurface, usize> for State {
 impl Dispatch<XdgToplevel, usize> for State {
     fn event(
         st: &mut Self,
-        _: &XdgToplevel,
+        top: &XdgToplevel,
         event: xdg_toplevel::Event,
         &hwnd: &usize,
         _: &Connection,
@@ -777,9 +907,8 @@ impl Dispatch<XdgToplevel, usize> for State {
                 height,
                 states,
             } => {
-                if let Some(win) = st.wins.get_mut(&hwnd) {
-                    let (active, maximized) = decode_states(&states);
-                    win.pending = Some(((width, height), active, maximized));
+                if let Some(win) = st.wins.get_mut(&hwnd).filter(|w| w.top == *top) {
+                    win.pending = Some(((width, height), decode_states(&states)));
                 }
             }
             xdg_toplevel::Event::Close => {
@@ -805,9 +934,15 @@ mod tests {
     #[test]
     fn states_decode() {
         let bytes: Vec<u8> = [1u32, 4, 7].iter().flat_map(|v| v.to_ne_bytes()).collect();
-        assert_eq!(decode_states(&bytes), (true, true));
-        assert_eq!(decode_states(&[]), (false, false));
-        assert_eq!(decode_states(&3u32.to_ne_bytes()), (false, false));
+        let s = decode_states(&bytes);
+        assert!(s.activated && s.maximized && !s.fullscreen && !s.suspended);
+        assert_eq!(decode_states(&[]), States::default());
+        assert_eq!(decode_states(&3u32.to_ne_bytes()), States::default());
+        assert!(decode_states(&2u32.to_ne_bytes()).fullscreen);
+        // on an output or focused is visible, unless the compositor suspended the window
+        assert!(on_screen(1, States::default()) && on_screen(0, s));
+        assert!(!on_screen(0, States::default()));
+        assert!(!on_screen(1, decode_states(&9u32.to_ne_bytes())));
     }
 
     #[test]
