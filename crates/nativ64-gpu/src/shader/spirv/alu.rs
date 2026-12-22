@@ -2063,9 +2063,14 @@ impl<K: Backend> X<'_, K> {
             let last = *data.last().ok_or_else(|| self.un())?;
             data.push(last);
         }
+        // A lane read writes one scalar for the whole wave, whatever this lane's EXEC bit: a
+        // number, not the lane's bit of a compare.
+        let lane_read = ["v_readfirstlane", "v_readlane"]
+            .iter()
+            .any(|p| self.name.starts_with(p));
         for (j, d) in data.iter_mut().enumerate() {
             let reg = dsts[j].0;
-            if let Some(act) = self.c.active {
+            if let Some(act) = self.c.active.filter(|_| !lane_read) {
                 match reg {
                     Reg::V(_) => {
                         let new = match *d {

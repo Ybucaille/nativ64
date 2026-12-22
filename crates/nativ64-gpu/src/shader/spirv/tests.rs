@@ -3822,6 +3822,42 @@ fn v_movrels_in_a_waterfall_loop_reads_each_lanes_own_index() {
 }
 
 #[test]
+fn a_lane_loop_inside_another_reads_the_whole_index() {
+    // a sampler index and an image index that differ per lane: one loop inside the other. The
+    // inner read runs under the EXEC the outer compare left, which is not proved set.
+    let asm = [
+        "[w64] s_mov_b64 s[8:9], exec",
+        "[w64] s_mov_b64 s[10:11], exec",
+        "v_readfirstlane_b32 s4, v1",
+        "[w64] v_cmpx_eq_u32 s4, v1",
+        "[w64] s_mov_b64 s[12:13], exec",
+        "[w64] s_mov_b64 s[14:15], exec",
+        "v_mov_b32 v5, s4",
+        "v_readfirstlane_b32 s7, v3",
+        "[w64] v_cmpx_eq_u32 s7, v3",
+        "v_mov_b32 v2, s7",
+        "[w64] s_andn2_wrexec_b64 s[12:13], s[12:13]",
+        "[w64] s_cbranch_execnz -5",
+        "[w64] s_mov_b64 exec, s[14:15]",
+        "[w64] s_andn2_wrexec_b64 s[10:11], s[10:11]",
+        "s_cbranch_execnz -13",
+        "[w64] s_mov_b64 exec, s[8:9]",
+    ];
+    let ins = |k: u32, n: u32| [(Reg::V(1), k), (Reg::V(3), n)];
+    // an even index has a clear bit 0, an odd one above 1 is more than that bit
+    let (a, b, c) = (ins(16, 1024), ins(5, 7), ins(0, 1));
+    let (v2, v5) = (Reg::V(2), Reg::V(5));
+    check(
+        &asm,
+        &[
+            (&a, &[(v2, 1024), (v5, 16)]),
+            (&b, &[(v2, 7), (v5, 5)]),
+            (&c, &[(v2, 1), (v5, 0)]),
+        ],
+    );
+}
+
+#[test]
 fn v_movreld_writes_the_register_m0_past_its_destination() {
     let (v1, v2, v3, v4, v5) = (Reg::V(1), Reg::V(2), Reg::V(3), Reg::V(4), Reg::V(5));
     let ins = |m0: u32| {

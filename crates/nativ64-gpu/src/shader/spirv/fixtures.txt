@@ -3243,3 +3243,9 @@ f8ff84bf	s_cbranch_scc0 -8
 0f0800f806040406	exp mrt0, v6, v4, v4, v6 done
 8800a87d	[w64] v_cmpx_gt_u32 8, v0
 900800f800000000	exp null, off, off, off, off done
+7e048ebe	[w64] s_mov_b64 s[14:15], exec
+0e04febe	[w64] s_mov_b64 exec, s[14:15]
+0105087e	v_readfirstlane_b32 s4, v1
+03050e7e	v_readfirstlane_b32 s7, v3
+04020a7e	v_mov_b32 v5, s4
+0a3a8abe	[w64] s_andn2_wrexec_b64 s[10:11], s[10:11]
