@@ -51,7 +51,9 @@ use wayland_client::protocol::{
     wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_surface,
 };
 use wayland_client::WEnum;
-use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+use wayland_client::{
+    delegate_noop, Connection, Dispatch, DispatchError, EventQueue, Proxy, QueueHandle,
+};
 use wayland_protocols::xdg::decoration::zv1::client::{
     zxdg_decoration_manager_v1::ZxdgDecorationManagerV1,
     zxdg_toplevel_decoration_v1::{self, ZxdgToplevelDecorationV1},
@@ -112,6 +114,19 @@ fn decode_states(states: &[u8]) -> States {
 /// focus, and did not suspend it.
 fn on_screen(outputs: usize, states: States) -> bool {
     !states.suspended && (outputs > 0 || states.activated)
+}
+
+/// Dispatches what `step` has queued. An event naming a surface we have destroyed since (the
+/// keyboard or the pointer leaving a replaced window) cannot be decoded: `wayland-client`
+/// reports it as a bad message and drops it alone, the connection is good.
+fn dispatch_all(mut step: impl FnMut() -> Result<usize, DispatchError>) -> Result<(), String> {
+    loop {
+        match step() {
+            Ok(_) => return Ok(()),
+            Err(DispatchError::BadMessage { .. }) => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
 }
 
 /// The `WM_SIZE` for a compositor size hint, or None when it changes nothing. A hint of 0 on
@@ -437,9 +452,7 @@ impl WaylandBackend {
         };
         let conn = &self.conn;
         let step = |live: &mut Live| -> Result<(), String> {
-            live.queue
-                .dispatch_pending(&mut live.state)
-                .map_err(|e| e.to_string())?;
+            dispatch_all(|| live.queue.dispatch_pending(&mut live.state))?;
             flush(conn)?;
             if let Some(guard) = live.queue.prepare_read() {
                 let mut p = libc::pollfd {
@@ -459,10 +472,7 @@ impl WaylandBackend {
                     drop(guard);
                 }
             }
-            live.queue
-                .dispatch_pending(&mut live.state)
-                .map(|_| ())
-                .map_err(|e| e.to_string())
+            dispatch_all(|| live.queue.dispatch_pending(&mut live.state))
         };
         if let Err(e) = step(live) {
             self.fail("connection lost", e);
@@ -581,6 +591,8 @@ impl WindowBackend for WaylandBackend {
         }
         // The title keeps its focus: the new window's first configure says if that changed.
         new.states.activated = old.states.activated;
+        // The old surface's `leave` can no longer be read: let go of its keys and pointer here.
+        st.forget_focus(hwnd);
         if let Some(old) = st.wins.insert(hwnd, new) {
             old.destroy();
         }
@@ -670,6 +682,19 @@ impl State {
             .iter()
             .find(|(_, w)| w.surface == *surface)
             .map_or(0, |(&h, _)| h)
+    }
+
+    /// The window of `hwnd` loses the keyboard and the pointer; the next `enter` gives them back.
+    fn forget_focus(&mut self, hwnd: usize) {
+        if self.key_focus == hwnd {
+            self.pressed.clear();
+            self.publish_keys();
+            self.release_keys();
+            self.key_focus = 0;
+        }
+        if self.pointer_focus == hwnd {
+            self.pointer_focus = 0;
+        }
     }
 
     /// The keys still down go up for the window that had the keyboard.
@@ -923,6 +948,53 @@ impl Dispatch<XdgToplevel, usize> for State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_event_for_a_destroyed_surface_keeps_the_connection() {
+        let mut calls = 0;
+        let r = dispatch_all(|| {
+            calls += 1;
+            match calls {
+                1 => Err(DispatchError::BadMessage {
+                    sender_id: wayland_client::backend::ObjectId::null(),
+                    interface: "wl_keyboard",
+                    opcode: 2,
+                }),
+                _ => Ok(0),
+            }
+        });
+        assert_eq!(
+            (r, calls),
+            (Ok(()), 2),
+            "the events behind it are dispatched"
+        );
+    }
+
+    #[test]
+    fn a_replaced_window_lets_go_of_its_keys() {
+        let mut st = State {
+            wm_base: None,
+            compositor: None,
+            deco_mgr: None,
+            keyboard: None,
+            pointer: None,
+            key_focus: 7,
+            pointer_focus: 7,
+            pressed: vec![28],
+            wins: HashMap::new(),
+            out: Vec::new(),
+        };
+        st.forget_focus(8);
+        assert_eq!(
+            (st.key_focus, st.pointer_focus, st.pressed.len()),
+            (7, 7, 1)
+        );
+        st.forget_focus(7);
+        assert_eq!(
+            (st.key_focus, st.pointer_focus, st.pressed.len()),
+            (0, 0, 0)
+        );
+    }
 
     #[test]
     fn close_exit_is_armed_once() {

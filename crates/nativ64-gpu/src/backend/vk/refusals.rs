@@ -109,7 +109,8 @@ impl Refusals {
             quiet: FIRST_QUIET,
         });
         f.refused += 1;
-        f.since_step += 1;
+        // A window without area or configure cannot be cured: it does not lead to a rebuild.
+        f.since_step += u32::from(!matches!(why, Why::NoArea | Why::NotConfigured));
         f.accepted = 0;
         if f.next_line.is_none() && now - f.since >= FIRST_WAIT {
             f.next_line = Some(now);
@@ -297,6 +298,16 @@ mod tests {
         let mut r = Refusals::default();
         assert_eq!(r.refused(Why::SurfaceLost, now, false).1, Step::NewSurface);
         assert_eq!(r.refused(Why::SurfaceLost, now, false).1, Step::Nothing);
+    }
+
+    #[test]
+    fn waiting_for_a_configure_does_not_count_towards_a_rebuild() {
+        let (mut r, mut now) = (Refusals::default(), Instant::now());
+        for _ in 0..100 {
+            now += Duration::from_millis(100);
+            r.refused(Why::NotConfigured, now, true);
+        }
+        assert_eq!(r.refused(Why::NoImage, now, true).1, Step::Nothing);
     }
 
     #[test]
