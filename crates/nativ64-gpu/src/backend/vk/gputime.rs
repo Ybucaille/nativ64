@@ -651,6 +651,10 @@ impl GpuTimes {
         if valid {
             self.totals.submissions += 1;
             self.totals.submission_ticks += span(0);
+        }
+        // the `gpu` columns of `NATIV64_SPLIT` come from one instrument: the armed one times
+        // the same submissions again, and in the margin frames too
+        if valid && !self.armed {
             let cmds: u64 = (0..self.pending.len()).map(|i| span(2 + 2 * i)).sum();
             super::split::gpu(
                 (span(0) as f64 * self.period) as u64,
