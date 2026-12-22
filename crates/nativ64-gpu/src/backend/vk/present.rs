@@ -491,15 +491,23 @@ impl<'g> VkBackend<'g> {
         let remaps = crate::xmem::gpu_submission();
         self.draw.mem.drop_changed();
         self.frames += 1;
+        let mut expired = 0;
         if !self.stale.is_empty() {
+            expired = self.stale.expire(self.frames);
             let pending = self.draw.pipelines.pending_serials();
             self.stale.prune(|s| pending.contains(&s));
         }
         let waits = self.writer_wait.new_frame();
-        if waits.waits > 0 {
+        if waits.waits > 0 || expired > 0 {
             eprintln!(
-                "nativ64-gpu: writer waits at frame {}: {} waits, {} ran, {} gave up, {} ms",
-                self.frames, waits.waits, waits.ran, waits.gave_up, waits.ms
+                "nativ64-gpu: writer waits at frame {}: {} waits, {} ran, {} gave up, {} ms; \
+                 {} stale entries expired in the run",
+                self.frames,
+                waits.waits,
+                waits.ran,
+                waits.gave_up,
+                waits.ms,
+                self.stale.expired()
             );
         }
         self.draw.mem.end_frame();

@@ -300,14 +300,13 @@ impl VkBackend<'_> {
             return;
         }
         let writes = self.stale_writes(pd);
-        if writes.is_empty() {
-            return;
+        if !writes.is_empty() {
+            log_once(format!(
+                "dispatches that use memory pipeline {} writes are skipped while it compiles",
+                pd.serial
+            ));
         }
-        log_once(format!(
-            "dispatches that read memory pipeline {} writes are skipped while it compiles",
-            pd.serial
-        ));
-        self.stale.on_compiling(pd.serial, &writes);
+        self.stale.on_compiling(pd.serial, &writes, self.frames);
     }
 
     /// Skips a built pipeline's dispatch that would write memory a skipped program would
