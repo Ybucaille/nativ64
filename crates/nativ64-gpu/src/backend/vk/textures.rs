@@ -1357,18 +1357,10 @@ fn upload(
     }
     // The range changed and is uploaded: a hole page must read as zeros without being read (a
     // read would make the pool allocate it), so the copy is made only now, and only when a page
-    // of the range is a hole. The title may have filled the last hole since `any_holes` was
-    // read: no copy then, the range is read in place.
-    // SAFETY: as above.
-    let gathered = if any_holes && !holes {
-        unsafe { crate::xmem::copy_skipping_holes(at, size) }
-    } else {
-        None
-    };
-    // SAFETY: as above.
-    let data = gathered
-        .as_deref()
-        .unwrap_or_else(|| unsafe { std::slice::from_raw_parts(at as *const u8, size) });
+    // of the range is a hole.
+    // SAFETY: the range is committed and pinned until this returns.
+    let bytes = unsafe { crate::xmem::bytes_of(at, size, any_holes && !holes) };
+    let data = &*bytes;
     let tu = profile::start();
     let volume = t.desc.dimension == TEXTURE3D;
     let layers = if volume {

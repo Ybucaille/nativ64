@@ -1394,6 +1394,24 @@ pub unsafe fn copy_skipping_holes(at: usize, len: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// The bytes of `at..at + len`, `holes` telling whether a look at its pages (`holes_of`) found
+/// one. The title's threads write meanwhile: every hole of that look may hold data by now, and
+/// the memory is then read as it is.
+///
+/// # Safety
+/// The pages of `at..at + len` are readable, and stay so while the bytes are used.
+pub unsafe fn bytes_of<'a>(at: usize, len: usize, holes: bool) -> std::borrow::Cow<'a, [u8]> {
+    // SAFETY: as above.
+    let copy = holes
+        .then(|| unsafe { copy_skipping_holes(at, len) })
+        .flatten();
+    match copy {
+        Some(copy) => copy.into(),
+        // SAFETY: as above.
+        None => unsafe { std::slice::from_raw_parts(at as *const u8, len) }.into(),
+    }
+}
+
 /// The pool: bytes of the pages the title holds, and bytes the memfd really holds (`st_blocks`,
 /// holes excluded). The second stays above the first only while freed pages are not punched.
 pub fn pool_usage() -> (u64, u64) {
@@ -2652,6 +2670,30 @@ mod tests {
             // no hole: the memory is read as it is
             assert!(copy_skipping_holes(base + PHYSICAL_PAGE, PHYSICAL_PAGE).is_none());
             XMemFreePhysicalPages(3, pages.as_ptr());
+        }
+    }
+
+    #[test]
+    fn a_hole_filled_after_it_was_seen_is_read_from_memory() {
+        let _serial = serial();
+        unsafe {
+            let (base, pages) = region_with_pages(2, 2);
+            std::ptr::write_bytes(base as *mut u8, 0x11, PHYSICAL_PAGE);
+            let len = 2 * PHYSICAL_PAGE;
+            let seen = holes_of(base, len).unwrap().contains(&true);
+            assert!(seen);
+            let copy = bytes_of(base, len, seen);
+            assert!(copy[..PHYSICAL_PAGE].iter().all(|&b| b == 0x11));
+            assert!(copy[PHYSICAL_PAGE..].iter().all(|&b| b == 0));
+            drop(copy);
+            // a thread of the title writes the last hole between the look and the copy
+            std::ptr::write_bytes((base + PHYSICAL_PAGE) as *mut u8, 0x22, PHYSICAL_PAGE);
+            let bytes = bytes_of(base, len, seen);
+            assert_eq!(bytes.len(), len);
+            assert!(bytes[..PHYSICAL_PAGE].iter().all(|&b| b == 0x11));
+            assert!(bytes[PHYSICAL_PAGE..].iter().all(|&b| b == 0x22));
+            drop(bytes);
+            XMemFreePhysicalPages(2, pages.as_ptr());
         }
     }
 
