@@ -151,10 +151,16 @@ impl VkBackend<'_> {
             Outcome::Pending(_) => None,
             Outcome::Failed(w) => return Err(Skip::Pipeline(w.clone())),
         };
+        // The writes of a pending dispatch, computed once.
+        let mut writes = None;
         if pending.is_none() {
             // A program that writes persistent state is waited for, within the frame's
             // budget (`writerwait.rs`); the rest, and what the budget cannot cover, is skipped.
-            if self.writer_wait.on() && !self.stale_writes(pd).is_empty() {
+            let wait = self.writer_wait.on();
+            if wait || super::stale::enabled() {
+                writes = Some(self.stale_writes(pd));
+            }
+            if wait && writes.as_ref().is_some_and(|w| !w.is_empty()) {
                 self.draw.pipelines.urge(pd.serial);
                 let left = self.writer_wait.allow(pd.serial, self.frames);
                 if !left.is_zero() {
@@ -176,13 +182,17 @@ impl VkBackend<'_> {
             }
         }
         let Some(built) = pending else {
-            self.stale_start(pd);
+            self.stale_start(pd, &writes.unwrap_or_default());
             return Err(Skip::Compiling(
                 "the pipeline is still being compiled".into(),
             ));
         };
         if !self.stale.is_empty() {
-            self.stale_check(pd)?;
+            let writes = match writes {
+                Some(w) => w,
+                None => self.stale_writes(pd),
+            };
+            self.stale_check(pd.serial, &writes)?;
         }
         // A subset of the structure builder can compile even without ray tracing.
         // Its stages depend on each other and use unchecked addresses. Block both
@@ -296,25 +306,23 @@ impl VkBackend<'_> {
     }
 
     /// A dispatch is skipped while its pipeline compiles: what it would write is stale.
-    fn stale_start(&mut self, pd: &PipelineData) {
+    fn stale_start(&mut self, pd: &PipelineData, writes: &[Range]) {
         if !super::stale::enabled() {
             return;
         }
-        let writes = self.stale_writes(pd);
         if !writes.is_empty() {
             log_once(format!(
                 "dispatches that use memory pipeline {} writes are skipped while it compiles",
                 pd.serial
             ));
         }
-        self.stale.on_compiling(pd.serial, &writes, self.frames);
+        self.stale.on_compiling(pd.serial, writes, self.frames);
     }
 
     /// Skips a built pipeline's dispatch that would write memory a skipped program would
     /// have written.
-    fn stale_check(&mut self, pd: &PipelineData) -> Result<(), Skip> {
-        let writes = self.stale_writes(pd);
-        match self.stale.check(pd.serial, &writes) {
+    fn stale_check(&mut self, serial: u64, writes: &[Range]) -> Result<(), Skip> {
+        match self.stale.check(serial, writes) {
             Some(roots) => Err(Skip::Stale(format!(
                 "it uses memory written by skipped pipeline {roots:?}"
             ))),
